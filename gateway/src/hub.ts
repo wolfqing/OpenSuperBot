@@ -17,6 +17,8 @@ export type GatewayEvent =
   | { type: 'setup.browser'; browser: BrowserStatus }
   | { type: 'connectors_changed' }
   | { type: 'mcp_changed' }
+  | { type: 'channel_status_changed'; channelId?: string }
+  | { type: 'channel_qr_updated'; channelId: string; qr: string | null }
   | { type: 'vault_changed' }
   | { type: 'feed_changed' }
   | { type: 'goals_changed' }

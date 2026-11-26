@@ -15,6 +15,7 @@ import {
 import type { BackgroundTaskView } from './background-tasks.js'
 import { BROWSER_LEASE_TOOL_NAMES } from './browser-lease.js'
 import { checkBrowserUrl } from './browser-page.js'
+import { CHANNEL_READ_TOOL_NAMES, isChannelTool } from './channels/tools.js'
 import type { BotComputer, Shot } from './computer.js'
 import { CONNECTOR_READ_TOOL_NAMES, isConnectorTool } from './connectors/tools.js'
 import type { DispatchPlanView } from './dispatch-plans.js'
@@ -57,6 +58,7 @@ import type { ChatMsg, LLM, LlmPriority, ToolCall, ToolDef, Usage } from './llm.
 import {
   buildSystemPrompt,
   withStableTimeNotes,
+  type PromptChannel,
   type PromptConnector,
   type PromptGoal,
   type PromptMcpServer,
@@ -227,6 +229,14 @@ export type AgentDeps = {
     name: string
     args: Record<string, unknown>
     ruleBlock: RuleBlock | null
+    events: AgentEvents
+  }) => Promise<{ text: string; ok: boolean; tainted?: boolean }>
+  /** 这位同事已获授权的本机通讯渠道列表（进系统提示词）与动态工具清单 */
+  channels?: PromptChannel[]
+  channelTools?: ToolDef[]
+  onChannelTool?: (input: {
+    name: string
+    args: Record<string, unknown>
     events: AgentEvents
   }) => Promise<{ text: string; ok: boolean; tainted?: boolean }>
   /** 这位同事已获授权的 MCP 服务列表（进系统提示词）与动态工具清单 */
@@ -473,6 +483,7 @@ export async function runTurn(
       kind: deps.computer?.kind,
       operatorTurn: deps.origin === 'operator',
       connectorTools: deps.connectorTools,
+      channelTools: deps.channelTools,
       mcpTools: deps.mcpTools,
       mcpReadToolNames: deps.mcpReadToolNames,
       hasVaultItems: Boolean(deps.vaultItems?.length && deps.onVaultFill),
@@ -507,6 +518,7 @@ export async function runTurn(
         goals: deps.goals,
         spaces: deps.spaces,
         connectors: deps.connectors,
+        channels: deps.channels,
         mcpServers: deps.mcpServers,
         vaultItems: deps.vaultItems,
         skills: deps.onReadSkill ? deps.skills : undefined,
@@ -1299,6 +1311,29 @@ async function execToolCall(
       return failed(err)
     }
   }
+  if (isChannelTool(call.name)) {
+    if (CHANNEL_READ_TOOL_NAMES.has(call.name)) onOutsideDataRead?.()
+    if (!deps.onChannelTool) {
+      log(false)
+      return { text: 'Local messaging channels are not available on this gateway.' }
+    }
+    try {
+      const res = await deps.onChannelTool({ name: call.name, args, events })
+      if (res.tainted) onOutsideDataRead?.()
+      log(res.ok)
+      if (res.text.length > DEFAULT_SPILL_THRESHOLD_CHARS) {
+        const computer = deps.getComputer ? await deps.getComputer().catch(() => null) : null
+        const spilled = await spillToolOutput(res.text, {
+          toolName: call.name, computer, now: (deps.now ?? (() => new Date()))().getTime(),
+          thresholdChars: DEFAULT_SPILL_THRESHOLD_CHARS,
+        })
+        return { text: spilled.text }
+      }
+      return { text: res.text }
+    } catch (err) {
+      return failed(err)
+    }
+  }
   if (isMcpToolName(call.name)) {
     const loader = deps.mcpLoaders?.get(call.name)
     if (loader) {
@@ -1719,6 +1754,12 @@ function summarize(tool: string, args: Record<string, unknown>): string {
       return `channel ${pick('channelId')}${pick('threadTs') ? ` (${pick('threadTs')})` : ''}`
     case 'slack_send_message':
       return `to ${pick('channelId')}`
+    case 'channel_list_chats':
+      return pick('channel_id') || 'chats'
+    case 'channel_read_messages':
+      return `chat ${pick('chat')}`
+    case 'channel_send_message':
+      return `to ${pick('to')}`
     case 'wiki_search': {
       const qs = Array.isArray(args.queries)
         ? args.queries

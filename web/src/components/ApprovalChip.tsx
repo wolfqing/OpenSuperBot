@@ -76,6 +76,7 @@ type EditorDraft =
       modeError: string | null
     }
   | { kind: 'prompt'; action: string; detail: string }
+  | { kind: 'channel_send'; text: string }
 
 function isPlainObject(val: unknown): val is Record<string, unknown> {
   if (typeof val !== 'object' || val === null || Array.isArray(val)) return false
@@ -289,6 +290,9 @@ function createInitialDraft(editable: ApprovalEditable): EditorDraft {
   if (editable.kind === 'prompt') {
     return { kind: 'prompt', action: editable.action, detail: editable.detail }
   }
+  if (editable.kind === 'channel_send') {
+    return { kind: 'channel_send', text: editable.text }
+  }
   if (editable.kind === 'mcp') {
     const fields = extractMcpSchemaFields(editable)
     const canForm = fields !== null && argsMatchMcpFields(fields, editable.args)
@@ -372,6 +376,19 @@ function evaluateDraft(editable: ApprovalEditable, draft: EditorDraft, t: T): Ev
       ok: true,
       dirty,
       edit: { kind: 'prompt', action, detail: draft.detail },
+    }
+  }
+
+  if (editable.kind === 'channel_send' && draft.kind === 'channel_send') {
+    const text = draft.text
+    const dirty = text.trim() !== editable.text.trim()
+    if (!text.trim()) {
+      return { ok: false, error: t('approval.edit.requiredField', { field: t('approval.edit.message') }), dirty: true }
+    }
+    return {
+      ok: true,
+      dirty,
+      edit: { kind: 'channel_send', text },
     }
   }
 
@@ -829,6 +846,27 @@ function ApprovalEditorFields({
             />
           </div>
         )}
+      </>
+    )
+  }
+
+  if (editable.kind === 'channel_send' && draft.kind === 'channel_send') {
+    return (
+      <>
+        <div className="approval-edit-header">
+          <div><strong>{t('approval.edit.channel')}:</strong> {editable.channelLabel}</div>
+          <div><strong>{t('approval.edit.to')}:</strong> {editable.to}</div>
+        </div>
+        <div className="approval-edit-field">
+          <label htmlFor={`${baseId}-channel-msg`}>{t('approval.edit.message')}</label>
+          <textarea
+            id={`${baseId}-channel-msg`}
+            rows={5}
+            value={draft.text}
+            disabled={busy}
+            onChange={(e) => onChange({ kind: 'channel_send', text: e.target.value })}
+          />
+        </div>
       </>
     )
   }

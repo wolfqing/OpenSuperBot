@@ -100,6 +100,18 @@ import { defaultBuiltinSkillsDir, listMergedSkills, readMergedSkill, skillsDir }
 import type { Scheduler } from './scheduler.js'
 import { readBodyUpTo } from './body.js'
 import { mountConnections } from './connections-api.js'
+import { mountChannels } from './channels/api.js'
+import { createImessageAdapter } from './channels/imessage.js'
+import { createChannelManager, type ChannelManager } from './channels/manager.js'
+import {
+  getBotChannelGrant,
+  getChannelAccount,
+  listBotChannelGrants,
+  listBotChannelsWithGrants,
+  listChannelAccounts,
+} from './channels/store.js'
+import { buildChannelTools, executeChannelTool } from './channels/tools.js'
+import type { FrozenChannelExecution } from './channels/types.js'
 import { mountConnectors } from './connectors/api.js'
 import { catalogByApp } from './connectors/catalog.js'
 import { createComposioDriver } from './connectors/composio-driver.js'
@@ -250,6 +262,8 @@ export type AppDeps = {
   connectorDriver?: ConnectorDriver
   poleryDriver?: PoleryConnectorDriver
   mcpManager?: McpManager
+  channelManager?: ChannelManager
+  channelPlatform?: string
   webResearch?: WebResearchDeps
   /** 操作者对话结束后在后台自动提炼灵感、待办与目标（main.ts 默认开启） */
   autoDistill?: boolean
@@ -268,6 +282,7 @@ export type GatewayApp = {
   runRoutine(routine: RoutineRow, opts?: { force?: boolean; payload?: string }): Promise<'ran' | 'skipped' | 'gone'>
   runFeedTopic(topic: FeedTopicRow, opts?: { force?: boolean }): Promise<'ran' | 'skipped' | 'gone'>
   startFeedTopics(): void
+  startChannels(): Promise<void>
   isBusy(botId: string): boolean
   /** Quiet Hours 结束后投递积压的晨报；仍在静音时段内时返回 flushed: 0 */
   flushQuietDigestsIfDue(): QuietDigestFlushResult
@@ -464,6 +479,24 @@ export function createApp(deps: AppDeps): GatewayApp {
     hub,
     hostEnv: env,
     now: () => now().getTime(),
+  })
+  const channelPlatform = deps.channelPlatform ?? process.platform
+  const channelManager = deps.channelManager ?? createChannelManager({
+    db,
+    hub,
+    platform: channelPlatform,
+    now: () => now().getTime(),
+    createAdapter: (account) => {
+      if (account.kind === 'imessage' && account.driver === 'macos_local') {
+        return createImessageAdapter({
+          db,
+          channelId: account.id,
+          platform: channelPlatform,
+          now: () => now().getTime(),
+        })
+      }
+      return null
+    },
   })
   const app = new Hono()
   const browserLeases = createBrowserLeasePool()
@@ -937,6 +970,13 @@ export function createApp(deps: AppDeps): GatewayApp {
     secrets: mcpSecrets,
     manager: mcpManager,
     hub,
+    now: () => now().getTime(),
+  })
+  mountChannels(app, {
+    db,
+    manager: channelManager,
+    hub,
+    platform: channelPlatform,
     now: () => now().getTime(),
   })
   mountVault(app, {
@@ -1416,6 +1456,17 @@ export function createApp(deps: AppDeps): GatewayApp {
       status: c.status,
     }))
     const connectorTools = buildConnectorTools(activeConnectors, { watch: readOnlyExternal })
+    const botChannels = listBotChannelsWithGrants(db, bot.id)
+    const promptChannels = botChannels.map((c) => ({
+      id: c.account.id,
+      kind: c.account.kind,
+      label: c.account.label,
+      status: c.account.status,
+      canRead: c.canRead,
+      canSend: c.canSend,
+      allowlistCount: c.account.config.allowlist.length,
+    }))
+    const channelTools = buildChannelTools(botChannels, { watch: readOnlyExternal })
     let botMcpServers = listBotMcpServersAllStatuses(db, bot.id)
     const unprobedMcpServers = botMcpServers.filter(
       (s) => s.enabled && s.tools.length === 0 && s.status === 'disconnected',
@@ -1474,6 +1525,8 @@ export function createApp(deps: AppDeps): GatewayApp {
       spaces: promptSpaces,
       connectors: promptConnectors,
       connectorTools,
+      channels: promptChannels,
+      channelTools,
       mcpServers: promptMcpServers,
       mcpTools,
       mcpReadToolNames,
@@ -1659,6 +1712,18 @@ export function createApp(deps: AppDeps): GatewayApp {
           name,
           args,
           ruleBlock,
+          events: turnEvents,
+          readOnly: readOnlyExternal,
+          now: now().getTime(),
+        }),
+      onChannelTool: ({ name, args, events: turnEvents }) =>
+        executeChannelTool({
+          db,
+          manager: channelManager,
+          botId: bot.id,
+          threadId,
+          name,
+          args,
           events: turnEvents,
           readOnly: readOnlyExternal,
           now: now().getTime(),
@@ -2739,6 +2804,19 @@ Complete your step and post a concise summary of your findings or output in this
     if (remember && decision !== 'approve') {
       return { kind: 'unrememberable', reason: 'only an approval can be remembered' }
     }
+    if (remember && existing.execution_json) {
+      try {
+        const parsedKind = (JSON.parse(existing.execution_json) as { kind?: unknown })?.kind
+        if (parsedKind === 'channel_send') {
+          return {
+            kind: 'unrememberable',
+            reason: 'Local messaging channel sends always require explicit per-message approval.',
+          }
+        }
+      } catch {
+        // Ignore malformed execution_json; handled during execution
+      }
+    }
     if (workflowApproval && remember && !continuation?.rulesAllowed) {
       return { kind: 'unrememberable', reason: rememberBlock({ kind: existing.kind, target: effectiveTarget }) }
     }
@@ -3243,6 +3321,123 @@ Complete your step and post a concise summary of your findings or output in this
             browserLeases.release(approval.bot_id, approvalLease)
           }
         }
+      }
+
+      if ((parsedExec as { kind?: unknown }).kind === 'channel_send') {
+        const candidate = parsedExec as Partial<FrozenChannelExecution>
+        if (
+          typeof candidate.channelId !== 'string' ||
+          typeof candidate.to !== 'string' ||
+          typeof candidate.text !== 'string'
+        ) {
+          const failDetail = 'Invalid frozen channel send execution payload.'
+          recordApprovalExecution(db, approval.id, 'failed', failDetail)
+          patchChip({ executionStatus: 'failed', executionDetail: failDetail })
+          postNotice({ notice: 'connector_execution', params: { status: 'failed', action: approval.action, detail: failDetail } })
+          failWaitingStep(failDetail)
+          publishPresence(approval.bot_id)
+          return 'ok'
+        }
+        const frozenChannel = candidate as FrozenChannelExecution
+        const currentChannel = getChannelAccount(db, frozenChannel.channelId)
+        const currentGrant = getBotChannelGrant(db, approval.bot_id, frozenChannel.channelId)
+        if (!currentChannel || !currentGrant?.canSend) {
+          const failDetail = !currentChannel
+            ? 'Messaging channel was removed before approval.'
+            : `Messaging channel "${currentChannel.label}" is no longer authorized for sending by this teammate.`
+          recordApprovalExecution(db, approval.id, 'failed', failDetail)
+          patchChip({ executionStatus: 'failed', executionDetail: failDetail })
+          recordAction(db, {
+            botId: approval.bot_id,
+            threadId: approval.thread_id,
+            trigger: 'approval',
+            tool: 'channel_send_message',
+            summary: `blocked: ${failDetail}`,
+            ok: false,
+            ms: 0,
+            at: now().getTime(),
+          })
+          postNotice({ notice: 'connector_execution', params: { status: 'failed', action: approval.action, detail: failDetail } })
+          failWaitingStep(failDetail)
+          publishPresence(approval.bot_id)
+          return 'ok'
+        }
+
+        const execStarted = Date.now()
+        const execRes = await channelManager.executeSend(frozenChannel)
+        const execMs = Date.now() - execStarted
+        const execAt = now().getTime()
+
+        if (execRes.status === 'succeeded') {
+          recordApprovalExecution(db, approval.id, 'succeeded', execRes.summary)
+          patchChip({ executionStatus: 'succeeded', executionDetail: execRes.summary })
+          recordAction(db, {
+            botId: approval.bot_id,
+            threadId: approval.thread_id,
+            trigger: 'approval',
+            tool: 'channel_send_message',
+            summary: execRes.summary.slice(0, 200),
+            ok: true,
+            ms: execMs,
+            at: execAt,
+          })
+          if (bot) {
+            const editNote = edited ? ' (edited by your operator)' : ''
+            void startTurn(
+              bot,
+              approval.thread_id,
+              `Your operator approved #${approval.id} (${approval.action})${editNote} and the gateway sent the message: ${execRes.summary}`,
+              {
+                origin: waitingStep ? 'relay' : 'operator',
+                priority: 'interactive',
+                ...(waitingStepTainted ? { tainted: true } : {}),
+                persistUserMessage: false,
+                prewarm: false,
+                trigger: 'approval',
+                ...(group ? { group } : {}),
+                ...(waitingStep ? { isPipelineStep: true } : {}),
+                ...(waitingStep
+                  ? pipelineWaitTurnHooks({
+                      waitingStep,
+                      approvalId: approval.id,
+                      fallbackOutput: execRes.summary || 'Approved and sent.',
+                      failureError: 'Follow-up after channel send did not complete.',
+                    })
+                  : {}),
+              },
+            )
+          } else {
+            if (waitingStep) {
+              dispatchPlans.resumeStepAfterWait({
+                approvalId: approval.id,
+                outcome: 'completed',
+                output: execRes.summary || 'Approved and sent.',
+                tainted: waitingStepTainted,
+              })
+            }
+            publishPresence(approval.bot_id)
+          }
+          return 'ok'
+        }
+
+        const errStatus = execRes.status
+        const errDetail = execRes.status === 'failed' ? execRes.error : execRes.detail
+        recordApprovalExecution(db, approval.id, errStatus, errDetail)
+        patchChip({ executionStatus: errStatus, executionDetail: errDetail })
+        recordAction(db, {
+          botId: approval.bot_id,
+          threadId: approval.thread_id,
+          trigger: 'approval',
+          tool: 'channel_send_message',
+          summary: `${errStatus}: ${errDetail.split('\n')[0]!.slice(0, 180)}`,
+          ok: false,
+          ms: execMs,
+          at: execAt,
+        })
+        postNotice({ notice: 'connector_execution', params: { status: errStatus, action: approval.action, detail: errDetail } })
+        failWaitingStep(errDetail || 'Approved channel send did not succeed.')
+        publishPresence(approval.bot_id)
+        return 'ok'
       }
 
       if ((parsedExec as { kind?: unknown }).kind === 'mcp') {
@@ -3972,8 +4167,21 @@ Complete your step and post a concise summary of your findings or output in this
       icon: s.icon,
       role: botSpaceGrantMap.get(s.id) ?? null,
     }))
+    const botChannelGrantMap = new Map(listBotChannelGrants(db, botId).map((g) => [g.channelId, g]))
+    const channels = listChannelAccounts(db).map((ch) => {
+      const g = botChannelGrantMap.get(ch.id)
+      return {
+        id: ch.id,
+        kind: ch.kind,
+        label: ch.label,
+        status: ch.status,
+        allowlistCount: ch.config.allowlist.length,
+        canRead: g?.canRead ?? false,
+        canSend: g?.canSend ?? false,
+      }
+    })
     const base = {
-      botId, routines, usage, rules, memory, skills, actions, connectors, mcpServers, vaultItems, spaces,
+      botId, routines, usage, rules, memory, skills, actions, connectors, channels, mcpServers, vaultItems, spaces,
       workflowRecording: workflowRecordings.has(botId),
       workflowDraft: workflowDrafts.get(botId) ?? null,
       workflowRun: (() => {
@@ -4868,6 +5076,7 @@ Complete your step and post a concise summary of your findings or output in this
     runRoutine,
     runFeedTopic,
     startFeedTopics,
+    startChannels: () => channelManager.startAll(),
     isBusy: (botId) =>
       turns.isBusy(botId)
       || workflowRuns.has(botId)
@@ -4895,7 +5104,8 @@ Complete your step and post a concise summary of your findings or output in this
       const bgStop = backgroundTasks.stopAll()
       mcpApi.stop()
       const mcpClose = mcpManager.closeAll().catch(() => {})
-      return Promise.all([bgStop, dpStop, mcpClose, activeWikiSync, activeDreaming, ...workflowRecordingStops]).then(() => {})
+      const chClose = channelManager.stopAll().catch(() => {})
+      return Promise.all([bgStop, dpStop, mcpClose, chClose, activeWikiSync, activeDreaming, ...workflowRecordingStops]).then(() => {})
     },
   }
 }

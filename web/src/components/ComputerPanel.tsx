@@ -50,6 +50,8 @@ type PanelActions = {
   onWorkflowStopRun?: (runId: string) => void | Promise<void>
   /** 开关某个已连接外部账号对这位同事的访问授权 */
   onToggleConnector?: (connectorId: string, granted: boolean) => void | Promise<void>
+  /** 设置这位同事对某个本机通讯渠道的读写授权 */
+  onSetChannelAccess?: (channelId: string, access: 'none' | 'read' | 'send') => void | Promise<void>
   /** 开关某个已配置 MCP 服务对这位同事的访问授权 */
   onToggleMcpServer?: (serverId: string, granted: boolean) => void | Promise<void>
   /** 开关某条凭证库记录对这位同事的访问授权 */
@@ -356,7 +358,7 @@ export function ComputerPanel({ info, botName, onClose, ...actions }: {
   )
 }
 
-function PanelBody({ info, botName, onRoutine, onRevokeRule, onForgetRule, onWindowDone, onShell, onWorkflowStartRecording, onWorkflowStopRecording, onWorkflowCancelRecording, onWorkflowUpdateDraft, onWorkflowSaveDraft, onWorkflowDiscardDraft, onWorkflowDelete, onWorkflowRun, onWorkflowStopRun, onToggleConnector, onToggleMcpServer, onToggleVaultItem, onSetSpaceRole, onSteerBackgroundTask, onCancelBackgroundTask }: {
+function PanelBody({ info, botName, onRoutine, onRevokeRule, onForgetRule, onWindowDone, onShell, onWorkflowStartRecording, onWorkflowStopRecording, onWorkflowCancelRecording, onWorkflowUpdateDraft, onWorkflowSaveDraft, onWorkflowDiscardDraft, onWorkflowDelete, onWorkflowRun, onWorkflowStopRun, onToggleConnector, onSetChannelAccess, onToggleMcpServer, onToggleVaultItem, onSetSpaceRole, onSteerBackgroundTask, onCancelBackgroundTask }: {
   info: ComputerInfo
   botName: string
 } & PanelActions) {
@@ -365,13 +367,14 @@ function PanelBody({ info, botName, onRoutine, onRevokeRule, onForgetRule, onWin
   const memory = info.memory ?? []
   const skills = info.skills ?? []
   const connectors = info.connectors ?? []
+  const channels = info.channels ?? []
   const mcpServers = info.mcpServers ?? []
   const vaultItems = info.vaultItems ?? []
   const spaces = info.spaces ?? []
-  // 开关命令行、收回窗口、切连接器、MCP、凭证库或空间授权都要等网关响应：期间锁住控件，失败把原因写在旁边，不用 alert
-  const [busy, setBusy] = useState<'shell' | 'window' | `connector:${string}` | `mcp:${string}` | `vault:${string}` | `space:${string}` | null>(null)
+  // 开关命令行、收回窗口、切连接器、通讯渠道、MCP、凭证库或空间授权都要等网关响应：期间锁住控件，失败把原因写在旁边，不用 alert
+  const [busy, setBusy] = useState<'shell' | 'window' | `connector:${string}` | `channel:${string}` | `mcp:${string}` | `vault:${string}` | `space:${string}` | null>(null)
   const [problem, setProblem] = useState<string | null>(null)
-  const act = async (what: 'shell' | 'window' | `connector:${string}` | `mcp:${string}` | `vault:${string}` | `space:${string}`, run: () => void | Promise<void>) => {
+  const act = async (what: 'shell' | 'window' | `connector:${string}` | `channel:${string}` | `mcp:${string}` | `vault:${string}` | `space:${string}`, run: () => void | Promise<void>) => {
     setBusy(what)
     setProblem(null)
     try {
@@ -487,6 +490,44 @@ function PanelBody({ info, botName, onRoutine, onRevokeRule, onForgetRule, onWin
                     ) : null}
                   </span>
                 </label>
+              )
+            })}
+          </div>
+        </div>
+      ) : null}
+
+      {channels.length > 0 ? (
+        <div className="panel-section">
+          <div className="panel-section-title">{t('panel.channels')}</div>
+          <div className="panel-connectors-hint">{t('panel.channelsHint')}</div>
+          <div className="panel-connectors-list">
+            {channels.map((ch) => {
+              const level: 'none' | 'read' | 'send' = ch.canSend ? 'send' : ch.canRead ? 'read' : 'none'
+              return (
+                <div className="panel-space-row" key={ch.id}>
+                  <span className="panel-connector-body">
+                    <span className="panel-connector-label">{ch.label}</span>
+                    <span className="panel-connector-meta">
+                      <span>{t(`channels.status.${ch.status}` as MessageKey)}</span>
+                      <span aria-hidden="true"> · </span>
+                      <span>{t('channels.allowlistTitle', { count: ch.allowlistCount })}</span>
+                    </span>
+                  </span>
+                  <select
+                    className="panel-space-select"
+                    aria-label={ch.label}
+                    value={level}
+                    disabled={!onSetChannelAccess || busy !== null}
+                    onChange={(e) => {
+                      const next = e.target.value as 'none' | 'read' | 'send'
+                      void act(`channel:${ch.id}`, () => onSetChannelAccess?.(ch.id, next))
+                    }}
+                  >
+                    <option value="none">{t('channels.access.none')}</option>
+                    <option value="read">{t('channels.access.read')}</option>
+                    <option value="send">{t('channels.access.send')}</option>
+                  </select>
+                </div>
               )
             })}
           </div>

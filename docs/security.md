@@ -185,6 +185,26 @@ A local computer is weaker than a container in ways you should know before you g
 
 If a job needs a Linux of its own, software installed, or stronger isolation, give that teammate a Docker computer.
 
+## Local messaging channels
+
+Local messaging channels (starting with macOS iMessage under Connectors → Channels) run directly inside the gateway
+with zero public IP, tunnel, or cloud server, and enforce five invariants in code:
+
+- **Two-tier zero-default exposure.** Unlisted contacts never reach any model (an empty allowlist exposes nothing), and
+  teammates have zero channel access until you explicitly grant Read or Read & send.
+- **Read-only `chat.db` & argument-safe sending.** On macOS, iMessage opens `~/Library/Messages/chat.db` strictly
+  read-only (with `PRAGMA query_only = ON`) and sends approved replies via `execFile('osascript', ...)` positional
+  arguments — never shell-interpolated strings — restricted in v1 to verified existing 1:1 chats.
+- **2FA / OTP & security-link redaction.** Verification codes (including English/Chinese SMS formats like `G-482910`
+  and bank codes) and password-reset / magic-login URLs are redacted to `[redacted-otp]` / `[redacted-security-link]`
+  before message text enters model context.
+- **Outside-data taint & frozen per-message approvals.** Reading channel chats/messages always taints the turn.
+  `channel_send_message` always freezes the exact recipient and body in SQLite for explicit operator approval (with
+  inline editing), re-verifies grants and allowlist at send time, never creates standing wildcard rules, and marks
+  timeouts as `uncertain` without auto-retry.
+- **Echo & replay deduplication with minimal retention.** Outbound echoes (`is_from_me`) are ignored, message IDs are
+  deduplicated via `channel_dedup`, and full chat histories are never mirrored into gateway SQLite.
+
 ## What self-hosting buys you
 
 | Risk | Hosted (Grok Bot) | Self-hosted (this repo) |

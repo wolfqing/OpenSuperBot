@@ -25,9 +25,19 @@ names.
 - **Role-tailored bot starter tips.** Empty DM conversations now recommend 3 distinct starter prompts tailored to each
   built-in teammate (`Chief`, `Sorter`, `Ticker`, `Scout`) and dynamically classified custom teammate roles (both English
   and Chinese).
-- **Local iMessage & WhatsApp Channels design spec.** Recorded the local-first architecture, `outside-data` taint and OTP
-  redaction safeguards, and 3-phase rollout in
-  `docs/superpowers/specs/2026-11-26-imessage-whatsapp-channels-design.md`.
+- **Local Messaging Channels — Phase 1: Channel Core & macOS iMessage (`gateway/src/channels/`).**
+  - Added SQLite migration `v29` (`channel_accounts`, `bot_channels`, `channel_dedup`) with zero-default per-teammate
+    `can_read` / `can_send` grants, two-tier contact allowlists, echo suppression, and deduplication.
+  - Added local macOS iMessage adapter (`macos_local`): read-only `~/Library/Messages/chat.db` access (`PRAGMA query_only = ON`),
+    Ventura+ `NSArchiver` `typedstream` `attributedBody` decoder, `fs.watch` + fallback cursor catch-up, Full Disk Access
+    & Automation permission probes, and positional-argv `osascript` sending restricted to verified 1:1 chats.
+  - Added IM/SMS 2FA/OTP & security-link redaction (`sanitizeChannelText`), 3 unified tools (`channel_list_chats`,
+    `channel_read_messages`, `channel_send_message`) with `outside-data` taint and frozen inline-editable per-message
+    approvals (never creating standing rules; `uncertain` on timeout without auto-retry).
+  - Added REST endpoints (`/api/channels/*`, `/api/bots/:botId/channels`, hardcoded macOS System Settings opener),
+    the **Channels** tab inside the Connectors dialog (permissions diagnostics, recent-chat handle picker, allowlist
+    chips, teammate access matrix), **Messaging channels** selector in `ComputerPanel`, inline `channel_send` editor in
+    `ApprovalChip`, and bilingual EN/ZH copy.
 
 ### Changed
 

@@ -27,7 +27,8 @@
 | AI models | AI 模型 | 设置里管服务商和 key 的那一块 |
 | local model concurrency | 本地模型并发上限 | 仅对本机与局域网模型端点生效的并发限制，交互对话与审批会在步骤间优先插队；对应实时状态叫「本地队列」 |
 | (model) connection | 连接 | 一家服务商 + 一个 key + 默认模型；没选过的同事用「默认连接」 |
-| connector | 连接器 | Gmail、Outlook、Notion、Slack 这些外部应用的连接；总弹窗分「应用」和「MCP 服务」两栏 |
+| connector | 连接器 | Gmail、Outlook、Notion、Slack 这些外部应用的连接；总弹窗分「应用」「MCP 服务」和「通讯渠道」三栏 |
+| messaging channel | 通讯渠道 | 本机直连的即时通讯渠道（iMessage、WhatsApp、Telegram 等），按联系人白名单与同事读写权限隔离 |
 | MCP server | MCP 服务 | 通过 MCP 协议接入的工具服务（本机命令 stdio 或远程 HTTP）；不说「MCP 服务器」 |
 | vault | 凭证库 | 独立存放网站登录、API 密钥和个人常用资料的本地 0600 文件，网关按域名白名单零明文代填 |
 | allowed domains | 允许域名 | 凭证库条目允许浏览器代填的 HTTPS 域名白名单 |

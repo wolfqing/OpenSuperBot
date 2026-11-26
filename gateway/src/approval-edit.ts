@@ -6,6 +6,7 @@ import {
   type FrozenComputerGuardrailExecution,
 } from './action-guardrail.js'
 import { normalizeTarget, type ApprovalRow } from './approvals.js'
+import type { ChannelKind, FrozenChannelExecution } from './channels/types.js'
 import { catalogByApp } from './connectors/catalog.js'
 import type { FrozenExecution, ResolvedDraftSnapshot } from './connectors/types.js'
 import type { FrozenMcpExecution } from './mcp/types.js'
@@ -114,6 +115,15 @@ export type EditablePrompt = {
   detail: string
 }
 
+export type EditableChannelSend = {
+  kind: 'channel_send'
+  channelKind: ChannelKind
+  channelLabel: string
+  to: string
+  replyToId?: string
+  text: string
+}
+
 export type ApprovalEditable =
   | EditableMailSend
   | EditableMailReply
@@ -123,6 +133,7 @@ export type ApprovalEditable =
   | EditableCalendarCreateEvent
   | EditableCalendarUpdateEvent
   | EditableMcp
+  | EditableChannelSend
   | EditablePrompt
 
 export type MailSendEditInput = {
@@ -204,7 +215,12 @@ export type PromptEditInput = {
   detail: string
 }
 
-export type ApprovalEditInput = ConnectorEditInput | McpEditInput | PromptEditInput
+export type ChannelSendEditInput = {
+  kind: 'channel_send'
+  text: string
+}
+
+export type ApprovalEditInput = ConnectorEditInput | McpEditInput | ChannelSendEditInput | PromptEditInput
 
 export type DraftUpdateRequest = {
   draftId: string
@@ -684,6 +700,68 @@ export function buildPromptEditable(action: string, detail: string): EditablePro
     kind: 'prompt',
     action: trimmedAction,
     detail,
+  }
+}
+
+export function buildChannelEditable(frozen: FrozenChannelExecution): EditableChannelSend | undefined {
+  if (!frozen.to.trim() || typeof frozen.text !== 'string' || frozen.text.length > MAX_EDIT_TEXT_CHARS) {
+    return undefined
+  }
+  return {
+    kind: 'channel_send',
+    channelKind: frozen.channelKind,
+    channelLabel: frozen.channelLabel,
+    to: frozen.to,
+    ...(frozen.replyToId ? { replyToId: frozen.replyToId } : {}),
+    text: frozen.text,
+  }
+}
+
+function applyChannelSendEdit(
+  approval: ApprovalRow,
+  frozen: FrozenChannelExecution,
+  raw: Record<string, unknown>,
+): ApplyApprovalEditResult {
+  if (raw.kind !== 'channel_send') {
+    return { ok: false, error: 'Edit kind must be "channel_send" for this approval.' }
+  }
+  const keyErr = assertAllowedKeys(raw, ['kind', 'text'])
+  if (keyErr) return { ok: false, error: keyErr }
+
+  const textRes = validateMultilineText(raw.text, 'text', { requiredNonEmpty: true, trimOutput: true })
+  if (!textRes.ok) return textRes
+  if (textRes.value.length > 8_000) {
+    return { ok: false, error: '"text" must be at most 8000 characters.' }
+  }
+
+  const nextText = textRes.value
+  const changed = nextText !== frozen.text
+  const kindDisplay = frozen.channelKind === 'imessage' ? 'iMessage' : frozen.channelKind === 'whatsapp' ? 'WhatsApp' : 'Telegram'
+  const detailLines = [
+    `Channel: ${kindDisplay} · ${frozen.channelLabel} (${frozen.channelId})`,
+    `To: ${frozen.to}`,
+    ...(frozen.replyToId ? [`Reply-To: ${frozen.replyToId}`] : []),
+  ]
+  const nextDetail = `${detailLines.join('\n')}\n\n${truncateText(nextText, MAX_DETAIL_BODY_CHARS)}`
+  const nextFrozen: FrozenChannelExecution = { ...frozen, text: nextText }
+  const editable: EditableChannelSend = {
+    kind: 'channel_send',
+    channelKind: frozen.channelKind,
+    channelLabel: frozen.channelLabel,
+    to: frozen.to,
+    ...(frozen.replyToId ? { replyToId: frozen.replyToId } : {}),
+    text: nextText,
+  }
+  return {
+    ok: true,
+    applied: {
+      action: approval.action,
+      detail: changed ? nextDetail : approval.detail,
+      target: approval.target,
+      executionJson: changed ? JSON.stringify(nextFrozen) : (approval.execution_json ?? JSON.stringify(nextFrozen)),
+      editable,
+      changed,
+    },
   }
 }
 
@@ -1650,6 +1728,17 @@ export function applyApprovalEdit(approval: ApprovalRow, rawEdit: unknown): Appl
       return { ok: false, error: 'Invalid stored guardrail execution payload.' }
     }
     return applyComputerGuardrailEdit(approval, parsed as FrozenComputerGuardrailExecution, rawEdit)
+  }
+
+  if (parsed.kind === 'channel_send') {
+    if (
+      typeof parsed.channelId !== 'string' ||
+      typeof parsed.to !== 'string' ||
+      typeof parsed.text !== 'string'
+    ) {
+      return { ok: false, error: 'Invalid stored channel execution payload.' }
+    }
+    return applyChannelSendEdit(approval, parsed as FrozenChannelExecution, rawEdit)
   }
 
   if (parsed.kind === 'mcp') {

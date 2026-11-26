@@ -315,7 +315,7 @@ describe('schema migrations', () => {
   })
 
   it('migrates v27 databases to v28 with flashback_state table', () => {
-    expect(SCHEMA_VERSION).toBe(28)
+    expect(SCHEMA_VERSION).toBeGreaterThanOrEqual(28)
     const path = tempDb()
     const initial = openDb(path)
     initial.exec('DROP TABLE IF EXISTS flashback_state;')
@@ -324,8 +324,8 @@ describe('schema migrations', () => {
 
     const migrated: [number, number][] = []
     const upgraded = openDb(path, { onMigrate: (from, to) => migrated.push([from, to]) })
-    expect(migrated).toEqual([[27, 28]])
-    expect(schemaVersion(upgraded)).toBe(28)
+    expect(migrated).toEqual([[27, SCHEMA_VERSION]])
+    expect(schemaVersion(upgraded)).toBe(SCHEMA_VERSION)
 
     upgraded
       .prepare(
@@ -355,6 +355,38 @@ describe('schema migrations', () => {
         .run('dm:researcher', 'researcher', 1764000001000),
     ).toThrow()
 
+    upgraded.close()
+  })
+
+  it('migrates v28 databases to v29 with local messaging channel tables', () => {
+    expect(SCHEMA_VERSION).toBe(29)
+    const path = tempDb()
+    const initial = openDb(path)
+    initial.exec('DROP TABLE IF EXISTS channel_dedup; DROP TABLE IF EXISTS bot_channels; DROP TABLE IF EXISTS channel_accounts;')
+    initial.pragma('user_version = 28')
+    initial.close()
+
+    const migrated: [number, number][] = []
+    const upgraded = openDb(path, { onMigrate: (from, to) => migrated.push([from, to]) })
+    expect(migrated).toEqual([[28, 29]])
+    expect(schemaVersion(upgraded)).toBe(29)
+
+    upgraded
+      .prepare(
+        `INSERT INTO channel_accounts (id, kind, driver, label, status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run('ch-imsg-1', 'imessage', 'macos_local', 'Mac iMessage', 'connected', 1000, 1000)
+    upgraded
+      .prepare(`INSERT INTO bot_channels (bot_id, channel_id, can_read, can_send, created_at) VALUES (?, ?, ?, ?, ?)`)
+      .run('sorter', 'ch-imsg-1', 1, 0, 1000)
+    upgraded
+      .prepare(`INSERT INTO channel_dedup (channel_id, external_id, seen_at) VALUES (?, ?, ?)`)
+      .run('ch-imsg-1', 'msg-1', 1000)
+
+    expect(upgraded.prepare('SELECT COUNT(*) AS n FROM channel_accounts').get()).toEqual({ n: 1 })
+    expect(upgraded.prepare('SELECT COUNT(*) AS n FROM bot_channels').get()).toEqual({ n: 1 })
+    expect(upgraded.prepare('SELECT COUNT(*) AS n FROM channel_dedup').get()).toEqual({ n: 1 })
     upgraded.close()
   })
 })

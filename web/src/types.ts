@@ -111,6 +111,15 @@ export type EditablePrompt = {
   detail: string
 }
 
+export type EditableChannelSend = {
+  kind: 'channel_send'
+  channelKind: ChannelKind
+  channelLabel: string
+  to: string
+  replyToId?: string
+  text: string
+}
+
 export type ApprovalEditable =
   | EditableMailSend
   | EditableMailReply
@@ -120,6 +129,7 @@ export type ApprovalEditable =
   | EditableCalendarCreateEvent
   | EditableCalendarUpdateEvent
   | EditableMcp
+  | EditableChannelSend
   | EditablePrompt
 
 export type MailSendEditInput = {
@@ -201,7 +211,12 @@ export type PromptEditInput = {
   detail: string
 }
 
-export type ApprovalEditInput = ConnectorEditInput | McpEditInput | PromptEditInput
+export type ChannelSendEditInput = {
+  kind: 'channel_send'
+  text: string
+}
+
+export type ApprovalEditInput = ConnectorEditInput | McpEditInput | ChannelSendEditInput | PromptEditInput
 
 export type ApprovalPayload = {
   approvalId: number
@@ -407,6 +422,8 @@ export type ComputerInfo = {
   actions?: ActionEntry[]
   /** 已连接的外部账号，以及这位同事有没有获得访问授权 */
   connectors?: ComputerConnectorItem[]
+  /** 本机通讯渠道（iMessage / WhatsApp / Telegram）及这位同事的读写权限 */
+  channels?: BotChannelItem[]
   /** 已配置的 MCP 服务，以及这位同事有没有获得访问授权 */
   mcpServers?: BotMcpServerItem[]
   /** 凭证库条目，以及这位同事有没有获得访问授权 */
@@ -513,6 +530,8 @@ export type GatewayEvent =
   | { type: 'setup.browser'; browser: BrowserStatus }
   | { type: 'connectors_changed' }
   | { type: 'mcp_changed' }
+  | { type: 'channel_status_changed'; channelId?: string }
+  | { type: 'channel_qr_updated'; channelId: string; qr: string | null }
   | { type: 'vault_changed' }
   | { type: 'feed_changed' }
   | { type: 'goals_changed' }
@@ -761,6 +780,62 @@ export type McpServerView = {
 export type McpServersSnapshot = {
   servers: McpServerView[]
   botGrants: Record<string, string[]>
+}
+
+export type ChannelKind = 'imessage' | 'whatsapp' | 'telegram'
+export type ChannelDriverKind = 'macos_local' | 'baileys' | 'cloud_api' | 'bot_long_poll'
+export type ChannelStatus = 'connected' | 'disconnected' | 'needs_permission' | 'pairing' | 'error'
+export type ChannelPermissionState = 'granted' | 'denied' | 'unknown'
+
+export type ChannelPermissions = {
+  fullDiskAccess: ChannelPermissionState
+  automationMessages: ChannelPermissionState
+}
+
+export type ChannelAccountView = {
+  id: string
+  kind: ChannelKind
+  driver: ChannelDriverKind
+  label: string
+  status: ChannelStatus
+  allowlist: string[]
+  allowGroups: boolean
+  lastError: string | null
+  permissions?: ChannelPermissions
+  platformSupported: boolean
+  createdAt: number
+  updatedAt: number
+}
+
+export type BotChannelGrantEntry = {
+  channelId: string
+  canRead: boolean
+  canSend: boolean
+}
+
+export type ChannelsSnapshot = {
+  platform: string
+  channels: ChannelAccountView[]
+  botGrants: Record<string, BotChannelGrantEntry[]>
+}
+
+export type BotChannelItem = {
+  id: string
+  kind: ChannelKind
+  label: string
+  status: ChannelStatus
+  allowlistCount: number
+  canRead: boolean
+  canSend: boolean
+}
+
+export type ChannelDiscoveredChat = {
+  chatId: string
+  handle: string
+  displayName: string
+  isGroup: boolean
+  service?: string
+  lastMessageAt: number | null
 }
 
 export type BotMcpServerItem = {

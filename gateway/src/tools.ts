@@ -1,4 +1,5 @@
 import { APPROVAL_KINDS } from './approvals.js'
+import { CHANNEL_READ_TOOL_NAMES } from './channels/tools.js'
 import { CONNECTOR_READ_TOOL_NAMES } from './connectors/tools.js'
 import { PUBLISH_FEED_TOOL, PUBLISH_FEED_TOOL_NAME } from './feed/tools.js'
 import { MANAGE_GOAL_TOOL, MANAGE_GOAL_TOOL_NAME, UPDATE_GOAL_PROGRESS_TOOL } from './goals/tools.js'
@@ -469,6 +470,7 @@ export const WATCH_TOOL_NAMES: ReadonlySet<string> = new Set([
   WEB_SEARCH_TOOL_NAME, WEB_FETCH_TOOL_NAME,
   'browser_goto', 'browser_extract', 'browser_scroll', 'browser_back', 'browser_screenshot', 'ask_for_login',
   ...CONNECTOR_READ_TOOL_NAMES,
+  ...CHANNEL_READ_TOOL_NAMES,
   ...WIKI_READ_TOOL_NAMES,
 ])
 
@@ -617,6 +619,8 @@ export function buildTools(opts: {
   kind?: 'docker' | 'local'
   /** 这位同事已获授权的外部应用连接器工具 */
   connectorTools?: ToolDef[]
+  /** 这位同事已获授权的本机通讯渠道工具（iMessage / WhatsApp / Telegram） */
+  channelTools?: ToolDef[]
   /** 这位同事已获授权的 MCP 工具与其中只读工具的名字集合 */
   mcpTools?: ToolDef[]
   mcpReadToolNames?: ReadonlySet<string>
@@ -687,6 +691,7 @@ export function buildTools(opts: {
     ...(opts.hasComputer ? computerTools : []),
     ...(opts.hasComputer && opts.hasVaultItems ? [VAULT_FILL_TOOL] : []),
     ...(opts.connectorTools ?? []),
+    ...(opts.channelTools ?? []),
     ...(opts.mcpTools ?? []),
   ].filter((t) => {
     const name = t.function.name

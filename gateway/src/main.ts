@@ -156,6 +156,9 @@ schedulerBox.current = createScheduler({
 })
 schedulerBox.current.load(listRoutines(db))
 gateway.startFeedTopics()
+void gateway.startChannels().catch((err) => {
+  console.warn('[gateway] channel startup failed:', err instanceof Error ? err.message : String(err))
+})
 
 // Quiet Hours 结束后把积压的晨报投递到线程：启动时检查一次，之后每分钟检查一次
 const flushQuietDigests = () => {
