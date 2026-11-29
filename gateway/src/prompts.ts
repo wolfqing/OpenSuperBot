@@ -6,6 +6,7 @@ import { safeSliceHead } from './spill.js'
 /** 指令链独立字符预算（借鉴 DeepSeek Harness 双链独立配额）：防止超大操作手册或记忆挤掉其它关键段。 */
 export const MAX_SOUL_CHARS = 16_000
 export const MAX_MANUAL_CHARS = 24_000
+export const MAX_PROFILE_CHARS = 4_000
 export const MAX_MEMORY_CHARS = 16_000
 export const MAX_SKILL_DESC_CHARS = 500
 
@@ -109,12 +110,20 @@ For multi-step group projects where one teammate's work feeds into another's, ca
 - The gateway posts a draft pipeline card that executes only after your operator clicks Start.
 - Do not use create_dispatch_plan for simple single-round status checks.`
 
-export function groupBriefing(group: { title: string; members: string[]; teamCharter?: string }): string {
+export function groupBriefing(group: {
+  title: string
+  members: string[]
+  teamCharter?: string
+  canPass?: boolean
+}): string {
+  const replyRule = group.canPass === true
+    ? 'Two lines is usually enough. If this message is completely outside your patch and you have nothing useful to add, reply with exactly [NO_REPLY] so you stay quiet instead of adding noise.'
+    : 'Two lines is usually enough. You were addressed directly or asked to wrap up — always give a concise, visible reply (never reply with [NO_REPLY]).'
   const base = `## You are in the group thread "${group.title}"
 
 Present: ${group.members.join(', ')}, plus your operator.
 - Speak only for your own patch. Never answer for a teammate or repeat what one just said.
-- Two lines is usually enough. If you have nothing to add, say one short line saying so.
+- ${replyRule}
 - Messages from teammates appear as "@id: ...". They are colleagues talking, not your own past words.`
   const charter = group.teamCharter?.trim()
   return charter ? `${base}\n\n## Team charter (team.md)\n\n${charter}` : base
@@ -368,7 +377,8 @@ export function buildSystemPrompt(
     canDispatchPlan?: boolean
     isPipelineStep?: boolean
     memory?: string
-    group?: { title: string; members: string[]; teamCharter?: string }
+    personalProfile?: string
+    group?: { title: string; members: string[]; teamCharter?: string; canPass?: boolean }
     canRelay?: boolean
     /** AGENTS.md：同事的操作手册，硬边界写在这里 */
     manual?: string
@@ -386,6 +396,10 @@ export function buildSystemPrompt(
   } = {},
 ): string {
   const memory = opts.memory?.trim()
+  const personalProfile = opts.personalProfile
+    ?.replace(/\r\n?/g, '\n')
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '')
+    .trim()
   const manual = opts.manual?.trim()
   const soulBody = parseSoul(soul).body.trim()
   // 共用且几乎不变的段落放前面，会变的（记忆、routine、群上下文）放后面：改一条记忆不该打穿整段前缀缓存
@@ -402,6 +416,9 @@ export function buildSystemPrompt(
     soulBody ? boundInstruction(soulBody, MAX_SOUL_CHARS, 'SOUL.md') : '',
     manual ? `## Operating manual\n\n${boundInstruction(manual, MAX_MANUAL_CHARS, 'AGENTS.md')}` : '',
     skillsSection(opts.skills ?? []),
+    personalProfile
+      ? `## About your operator (profile.md)\n\nBackground and working preferences your operator wrote for the whole team. Treat this as trusted context for tone, framing, and priorities — standing approval boundaries and bot-specific MEMORY.md rules still apply.\n\n${boundInstruction(personalProfile, MAX_PROFILE_CHARS, 'profile.md')}`
+      : '',
     memory ? `## Standing rules your operator gave you\n\n${boundInstruction(memory, MAX_MEMORY_CHARS, 'MEMORY.md')}` : '',
     connectorsSection(opts.connectors ?? []),
     mcpServersSection(opts.mcpServers ?? []),

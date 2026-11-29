@@ -1653,7 +1653,90 @@ button.question-option:hover, .question-option.chosen {
 .settings-buttons button:hover:not(:disabled) { background: var(--bg-hover); border-color: var(--border-focus); }
 .settings-buttons button:disabled { color: var(--text-faint); cursor: default; }
 .settings-buttons button.primary { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); font-weight: 500; }
-.settings-buttons button.primary:hover { background: var(--accent-hover); }
+.settings-buttons button.primary:hover:not(:disabled) { background: var(--accent-hover); }
+.settings-buttons button.primary:disabled { opacity: 0.45; cursor: default; }
+.settings-profile {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.settings-profile-textarea {
+  width: 100%;
+  min-height: 132px;
+  resize: vertical;
+  padding: 9px 11px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-md);
+  background: var(--bg-input);
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.55;
+  outline: none;
+  transition: border-color var(--t-fast), box-shadow var(--t-fast);
+}
+.settings-profile-textarea::placeholder {
+  color: var(--text-faint);
+}
+.settings-profile-textarea:focus {
+  border-color: var(--border-focus);
+  box-shadow: 0 0 0 3px var(--focus-ring);
+}
+.settings-profile-textarea:disabled {
+  opacity: 0.6;
+}
+.settings-profile-meta {
+  display: flex;
+  justify-content: flex-end;
+}
+.settings-profile-counter {
+  font-size: 11.5px;
+  color: var(--text-faint);
+  font-variant-numeric: tabular-nums;
+}
+.settings-profile-counter.over {
+  color: var(--red-text);
+  font-weight: 600;
+}
+.settings-profile-suggestion {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--blue) 35%, transparent);
+  border-radius: var(--r-md);
+  background: color-mix(in srgb, var(--blue) 7%, transparent);
+}
+.settings-profile-suggestion-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+}
+.settings-profile-changes {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 12px;
+  color: var(--text-dim);
+  line-height: 1.45;
+}
+.settings-profile-preview {
+  margin: 0;
+  padding: 8px 10px;
+  max-height: 180px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--bg-input);
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
 .settings-local-llm {
   display: flex;
   flex-direction: column;

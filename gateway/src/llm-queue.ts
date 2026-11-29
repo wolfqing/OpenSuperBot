@@ -363,6 +363,10 @@ export function createLlmQueue(opts?: { concurrency?: number | (() => number) })
     wrapOpts?: { model?: string | (() => string) },
   ): LLM {
     return {
+      get isStub(): true | undefined {
+        const model = typeof wrapOpts?.model === 'function' ? wrapOpts.model() : wrapOpts?.model
+        return model === 'stub' || llm.isStub === true ? true : undefined
+      },
       chat(messages, tools, chatOpts?: ChatOptions) {
         const model = typeof wrapOpts?.model === 'function' ? wrapOpts.model() : wrapOpts?.model
         if (model === 'stub') return llm.chat(messages, tools, chatOpts)

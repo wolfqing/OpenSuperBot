@@ -138,6 +138,13 @@ import { buildMcpToolSet, runMcpToolCall, safeExecuteMcpWrite } from './mcp/tool
 import type { FrozenMcpExecution, McpManager } from './mcp/types.js'
 import { mountSettings, type SettingsDeps } from './settings-api.js'
 import { mountSetup, type SetupDeps } from './setup-api.js'
+import {
+  MAX_PROFILE_CHARS,
+  readPersonalProfile,
+  suggestPersonalProfile,
+  writePersonalProfile,
+} from './personal-profile.js'
+import type { RoomReplyGuard } from './room-reply-guard.js'
 import { readTeamCharter, writeTeamCharter } from './team-charter.js'
 import { createTurnQueue } from './turns.js'
 import { CLAIM_ERRORS, mountUploads } from './uploads-api.js'
@@ -370,7 +377,8 @@ type TurnOpts = {
   persistUserMessage?: boolean
   alreadyStored?: boolean
   hop?: number
-  group?: { title: string; members: string[]; teamCharter?: string }
+  group?: { title: string; members: string[]; teamCharter?: string; canPass?: boolean }
+  roomReplyGuard?: RoomReplyGuard
   /** 容器冷启动要十几秒：和第一次调模型并行地先把它拉起来 */
   prewarm?: boolean
   /** 排队期间又来的用户消息并进同一个回合 */
@@ -497,6 +505,15 @@ export function createApp(deps: AppDeps): GatewayApp {
   let activeWikiSync: Promise<void> = Promise.resolve()
   const dreamingAbort = new AbortController()
   let activeDreaming: Promise<void> = Promise.resolve()
+  const profileSuggestAbort = new AbortController()
+  let profileSuggestInFlight = false
+  let activeProfileSuggest: Promise<void> = Promise.resolve()
+  let profileWriteChain: Promise<void> = Promise.resolve()
+  function serializeProfileWrite<T>(fn: () => Promise<T>): Promise<T> {
+    const run = profileWriteChain.then(fn, fn)
+    profileWriteChain = run.then(() => {}, () => {})
+    return run
+  }
   const pacingCfg = normalizeProactivePacing(deps.proactivePacing)
   const markThreadTainted = (tid: string, at = now().getTime()) => {
     markWikiSyncThreadTainted(db, tid, at)
@@ -1356,7 +1373,8 @@ export function createApp(deps: AppDeps): GatewayApp {
     trigger: ActionTrigger
     effectiveMode: RoutineMode
     hop?: number
-    group?: { title: string; members: string[]; teamCharter?: string }
+    group?: { title: string; members: string[]; teamCharter?: string; canPass?: boolean }
+    roomReplyGuard?: RoomReplyGuard
     tainted?: boolean
     onTainted?: () => void
     quietBuffer?: boolean
@@ -1385,6 +1403,9 @@ export function createApp(deps: AppDeps): GatewayApp {
     const readOnlyExternal = isWatch || isPrepare
     const { soul, manual } = loadPersona(bot)
     const memory = dataDir ? await readMemory(dataDir, bot.id) : ''
+    const loadedProfile = dataDir
+      ? (await readPersonalProfile(dataDir).catch(() => ({ content: '', updatedAt: null }))).content
+      : ''
     const loadedCharter = params.group && params.group.teamCharter === undefined
       ? await loadTeamCharter(threadId)
       : ''
@@ -1394,6 +1415,7 @@ export function createApp(deps: AppDeps): GatewayApp {
           title: params.group.title,
           members: params.group.members,
           ...(effectiveCharter.trim() ? { teamCharter: effectiveCharter } : {}),
+          ...(params.group.canPass !== undefined ? { canPass: params.group.canPass } : {}),
         }
       : undefined
     const routines = listRoutines(db, bot.id)
@@ -1469,6 +1491,8 @@ export function createApp(deps: AppDeps): GatewayApp {
       soul,
       manual,
       memory,
+      ...(loadedProfile.trim() ? { personalProfile: loadedProfile } : {}),
+      ...(params.roomReplyGuard ? { roomReplyGuard: params.roomReplyGuard } : {}),
       routines,
       goals: promptGoals,
       spaces: promptSpaces,
@@ -2351,6 +2375,7 @@ Complete your step and post a concise summary of your findings or output in this
           effectiveMode,
           ...(opts.hop !== undefined ? { hop: opts.hop } : {}),
           ...(opts.group ? { group: opts.group } : {}),
+          ...(opts.roomReplyGuard ? { roomReplyGuard: opts.roomReplyGuard } : {}),
           ...(opts.tainted ? { tainted: true } : {}),
           onTainted: () => {
             turnTainted = true
@@ -2492,10 +2517,19 @@ Complete your step and post a concise summary of your findings or output in this
       const members = threadMembers(db, threadId)
         .map((id) => botById(id))
         .filter((b): b is BotRow => Boolean(b))
-      const group = { title, members: members.map((b) => b.name) }
-      const opts = { origin: 'operator', persistUserMessage: false, group, trigger: 'group' } as const
+      const baseGroup = { title, members: members.map((b) => b.name) }
+      const requiredGroup = { ...baseGroup, canPass: false }
+      const optionalGroup = { ...baseGroup, canPass: true }
       let roundTainted = false
-      const speakerOpts: TurnOpts = { ...opts, onTainted: () => { roundTainted = true } }
+      const makeRequiredOpts = (withTaintCallback: boolean): TurnOpts => ({
+        origin: 'operator',
+        persistUserMessage: false,
+        group: requiredGroup,
+        trigger: 'group',
+        roomReplyGuard: { mode: 'required' },
+        ...(withTaintCallback ? { onTainted: () => { roundTainted = true } } : {}),
+        ...(!withTaintCallback && roundTainted ? { tainted: true } : {}),
+      })
       if (mentions.length) {
         // 点了名：只叫被点到的人；Chief 只有自己也被点到才收尾，而且得有别人先答过才发分派表
         const named = members.filter((b) => mentions.includes(b.id))
@@ -2506,22 +2540,69 @@ Complete your step and post a concise summary of your findings or output in this
           const others = also(bot)
           return `Your operator asked you directly in the group: "${text}".${others.length ? ` They also asked ${others.join(', ')}; answer for your own part.` : ''} Reply in this thread.`
         }
+        const speakerOpts = makeRequiredOpts(true)
         await Promise.all(speakers.map((bot) => startTurn(bot, threadId, direct(bot), speakerOpts)))
         if (signal.aborted || !chief) return
-        const chiefOpts: TurnOpts = roundTainted ? { ...opts, tainted: true } : opts
+        const chiefOpts = makeRequiredOpts(false)
         await startTurn(chief, threadId, speakers.length
           ? `Your operator asked ${speakers.map((b) => `@${b.id}`).join(', ')} and you in the group: "${text}". They have answered above. Post the dispatch table now — one "✓ item → @bot · when" line each — then one sentence on what needs your operator today.`
           : direct(chief), chiefOpts)
         return
       }
       const chief = members.find((b) => b.id === chiefId)
-      await Promise.all(members.filter((b) => b.id !== chiefId).map((bot) => startTurn(bot, threadId,
-        `Your operator asked the group: "${text}". Answer for your own patch only, in two lines or less.`, speakerOpts)))
-      if (signal.aborted || !chief) return
-      const chiefOpts: TurnOpts = roundTainted ? { ...opts, tainted: true } : opts
-      await startTurn(chief, threadId,
-        `Your operator asked the group: "${text}". Everyone else has reported above. Post the dispatch table now — one "✓ item → @bot · when" line each — then one sentence on what needs your operator today.`,
-        chiefOpts)
+      const nonChiefs = members.filter((b) => b.id !== chiefId)
+      const passedIds = new Set<string>()
+      const repliedIds = new Set<string>()
+      await Promise.all(
+        nonChiefs.map((bot) =>
+          startTurn(
+            bot,
+            threadId,
+            `Your operator asked the group: "${text}". Answer for your own patch only, in two lines or less — or reply with exactly [NO_REPLY] if this is completely outside your patch.`,
+            {
+              origin: 'operator',
+              persistUserMessage: false,
+              group: optionalGroup,
+              trigger: 'group',
+              roomReplyGuard: {
+                mode: 'optional',
+                onPass: () => {
+                  passedIds.add(bot.id)
+                },
+              },
+              onTurnFinished: ({ outcome }) => {
+                if (outcome === 'replied') {
+                  repliedIds.add(bot.id)
+                }
+              },
+              onTainted: () => {
+                roundTainted = true
+              },
+            },
+          ),
+        ),
+      )
+      if (signal.aborted) return
+      const spokeCount = nonChiefs.filter((b) => repliedIds.has(b.id) && !passedIds.has(b.id)).length
+      if (chief) {
+        const chiefOpts = makeRequiredOpts(false)
+        const chiefPrompt = spokeCount > 0
+          ? `Your operator asked the group: "${text}". Everyone else has reported above. Post the dispatch table now — one "✓ item → @bot · when" line each — then one sentence on what needs your operator today.`
+          : `Your operator asked the group: "${text}". No other teammates had anything to add. Reply directly to your operator or explain next steps concisely.`
+        await startTurn(chief, threadId, chiefPrompt, chiefOpts)
+        return
+      }
+      if (spokeCount === 0 && passedIds.size > 0 && !signal.aborted) {
+        const fallbackBot = nonChiefs.find((b) => passedIds.has(b.id))
+        if (fallbackBot) {
+          await startTurn(
+            fallbackBot,
+            threadId,
+            `Your operator asked the group: "${text}". Everyone else passed, so please reply directly to your operator concisely (do not reply [NO_REPLY]).`,
+            makeRequiredOpts(false),
+          )
+        }
+      }
     })
   }
 
@@ -3828,6 +3909,99 @@ Complete your step and post a concise summary of your findings or output in this
     })
   })
 
+  app.get('/api/profile', async (c) => {
+    if (!dataDir) return c.json({ content: '', updatedAt: null, maxChars: MAX_PROFILE_CHARS })
+    const snapshot = await readPersonalProfile(dataDir)
+    return c.json({ content: snapshot.content, updatedAt: snapshot.updatedAt, maxChars: MAX_PROFILE_CHARS })
+  })
+
+  app.put('/api/profile', async (c) => {
+    if (!dataDir) {
+      return c.json({ error: 'personal profile storage is not available on this gateway', code: 'storage_unavailable' }, 503)
+    }
+    const body = (await c.req.json().catch(() => null)) as unknown
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return c.json({ error: 'JSON object body required', code: 'invalid_content' }, 400)
+    }
+    const content = (body as { content?: unknown }).content
+    if (typeof content !== 'string') {
+      return c.json({ error: 'content must be a string', code: 'invalid_content' }, 400)
+    }
+    try {
+      const res = await serializeProfileWrite(async () => {
+        const written = await writePersonalProfile(dataDir, content)
+        if (written.ok) {
+          hub.broadcast({ type: 'profile_changed', updatedAt: written.updatedAt })
+        }
+        return written
+      })
+      if (!res.ok) {
+        return c.json({ error: res.error, code: res.code }, 400)
+      }
+      return c.json({ content: res.content, updatedAt: res.updatedAt, maxChars: MAX_PROFILE_CHARS })
+    } catch (err) {
+      return c.json(
+        {
+          error: err instanceof Error ? err.message : 'Failed to save personal profile.',
+          code: 'profile_save_failed',
+        },
+        500,
+      )
+    }
+  })
+
+  app.post('/api/profile/suggest', async (c) => {
+    if (!dataDir) {
+      return c.json({ error: 'personal profile storage is not available on this gateway', code: 'storage_unavailable' }, 503)
+    }
+    if (gatewayStopping) {
+      return c.json({ error: 'gateway is shutting down', code: 'profile_suggest_failed' }, 503)
+    }
+    const suggestLlm = deps.llmFor?.(chiefId).llm ?? llm
+    if (suggestLlm.isStub === true) {
+      return c.json(
+        {
+          error: 'Profile suggestions require a real AI model connection.',
+          code: 'profile_suggest_demo_unsupported',
+        },
+        400,
+      )
+    }
+    if (profileSuggestInFlight) {
+      return c.json({ error: 'Profile suggestion is already running', code: 'profile_suggest_busy' }, 409)
+    }
+    profileSuggestInFlight = true
+    const reqSignal = c.req.raw?.signal
+    const signal = reqSignal
+      ? AbortSignal.any([profileSuggestAbort.signal, reqSignal])
+      : profileSuggestAbort.signal
+    let resolveActive!: () => void
+    activeProfileSuggest = new Promise<void>((resolve) => {
+      resolveActive = resolve
+    })
+    try {
+      const suggestion = await suggestPersonalProfile({
+        db,
+        dataDir,
+        llm: suggestLlm,
+        signal,
+        now: now().getTime(),
+      })
+      return c.json(suggestion)
+    } catch (err) {
+      return c.json(
+        {
+          error: err instanceof Error ? err.message : 'Profile suggestion failed',
+          code: 'profile_suggest_failed',
+        },
+        502,
+      )
+    } finally {
+      profileSuggestInFlight = false
+      resolveActive()
+    }
+  })
+
   app.get('/api/threads/:threadId/team', async (c) => {
     const threadId = c.req.param('threadId')
     if (!getGroupThread(threadId)) return c.json({ error: 'unknown group thread' }, 404)
@@ -4883,6 +5057,7 @@ Complete your step and post a concise summary of your findings or output in this
       gatewayStopping = true
       wikiSyncAbort.abort()
       dreamingAbort.abort()
+      profileSuggestAbort.abort()
       webhookCoalescer.stopAll()
       if (feedPollTimer) { clearInterval(feedPollTimer); feedPollTimer = null }
       if (feedStartupTimer) { clearTimeout(feedStartupTimer); feedStartupTimer = null }
@@ -4895,7 +5070,7 @@ Complete your step and post a concise summary of your findings or output in this
       const bgStop = backgroundTasks.stopAll()
       mcpApi.stop()
       const mcpClose = mcpManager.closeAll().catch(() => {})
-      return Promise.all([bgStop, dpStop, mcpClose, activeWikiSync, activeDreaming, ...workflowRecordingStops]).then(() => {})
+      return Promise.all([bgStop, dpStop, mcpClose, activeWikiSync, activeDreaming, activeProfileSuggest, profileWriteChain, ...workflowRecordingStops]).then(() => {})
     },
   }
 }

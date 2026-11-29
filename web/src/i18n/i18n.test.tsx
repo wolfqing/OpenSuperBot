@@ -14,6 +14,7 @@ import {
   fetchDispatchPlans,
   fetchLlmQueue,
   fetchMcpServers,
+  fetchPersonalProfile,
   fetchQuietDigest,
   fetchRuleProposals,
   fetchTeamCharter,
@@ -24,12 +25,14 @@ import {
   resolveApproval,
   resolveRuleProposal,
   revertWikiPage,
+  savePersonalProfile,
   saveTeamCharter,
   saveWikiPage,
   setBotMcpServers,
   setMcpServerBots,
   startDispatchPlan,
   steerBackgroundTask,
+  suggestPersonalProfile,
   syncWikiFromChats,
   testMcpServer,
   updateMcpServer,
@@ -55,6 +58,8 @@ import type {
   LlmQueueSnapshot,
   McpServerView,
   Message,
+  PersonalProfileSnapshot,
+  PersonalProfileSuggestion,
   QuietDigestFlushResponse,
   QuietDigestPayload,
   QuietDigestSummary,
@@ -1704,5 +1709,98 @@ describe('Team Charter & Dispatch Plans API client', () => {
     expect(err500).toMatchObject({ status: 500, code: 'internal' })
 
     await expect(fetchDiagnostics()).rejects.toBeInstanceOf(SignedOut)
+  })
+
+  it('includes Phase 14 personal profile keys in both languages and handles /api/profile endpoints and profile_changed event', async () => {
+    const profileKeys: MessageKey[] = [
+      'settings.profile.title',
+      'settings.profile.hint',
+      'settings.profile.label',
+      'settings.profile.placeholder',
+      'settings.profile.fillTemplate',
+      'settings.profile.template',
+      'settings.profile.suggest',
+      'settings.profile.suggesting',
+      'settings.profile.suggestTitle',
+      'settings.profile.applyDraft',
+      'settings.profile.dismissDraft',
+      'settings.profile.noChanges',
+      'settings.profile.suggestFailed',
+      'settings.profile.save',
+      'settings.profile.saving',
+      'settings.profile.saved',
+      'settings.profile.saveFailed',
+      'settings.profile.tooLong',
+      'settings.profile.loadFailed',
+      'settings.profile.retry',
+      'settings.profile.suggestBusy',
+      'settings.profile.suggestDemo',
+    ]
+    for (const key of profileKeys) {
+      expect(en[key]).toBeTruthy()
+      expect(zhCN[key]).toBeTruthy()
+      expect({ key, names: placeholders(zhCN[key]) }).toEqual({ key, names: placeholders(en[key]) })
+    }
+    expect(en['settings.profile.title']).toBe('Personal profile')
+    expect(zhCN['settings.profile.title']).toBe('个人工作画像')
+    expect(translate('en', 'settings.profile.tooLong', { max: 4000 })).toBe('Profile must be at most 4000 characters.')
+    expect(translate('zh-CN', 'settings.profile.tooLong', { max: 4000 })).toBe('画像内容不能超过 4000 个字符。')
+
+    const snapshot: PersonalProfileSnapshot = {
+      content: '## Role & Context\n- Engineering lead',
+      updatedAt: 1700000000000,
+      maxChars: 4000,
+    }
+    const suggestion: PersonalProfileSuggestion = {
+      draft: '## Role & Context\n- Engineering lead\n\n## Communication & Output Style\n- Conclusion first',
+      changes: ['Added communication preference'],
+      hasChanges: true,
+      sampledMessages: 10,
+    }
+
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify(snapshot), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ error: 'not found' }), { status: 404 }))
+      .mockResolvedValueOnce(new Response('unauthorized', { status: 401 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ ...snapshot, updatedAt: 1700000001000 }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ error: 'too long', code: 'invalid_content' }), { status: 400 }))
+      .mockResolvedValueOnce(new Response('unauthorized', { status: 401 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify(suggestion), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ error: 'llm error', code: 'profile_suggest_failed' }), { status: 502 }))
+      .mockResolvedValueOnce(new Response('unauthorized', { status: 401 }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    expect(await fetchPersonalProfile()).toEqual(snapshot)
+    expect(fetchMock.mock.calls[0]![0]).toBe('/api/profile')
+
+    const get404 = await fetchPersonalProfile().catch((e: unknown) => e)
+    expect(get404).toBeInstanceOf(ApiError)
+    expect(get404).toMatchObject({ status: 404 })
+    await expect(fetchPersonalProfile()).rejects.toBeInstanceOf(SignedOut)
+
+    expect(await savePersonalProfile(snapshot.content)).toEqual({ ...snapshot, updatedAt: 1700000001000 })
+    expect(fetchMock.mock.calls[3]![0]).toBe('/api/profile')
+    expect((fetchMock.mock.calls[3]![1] as RequestInit).method).toBe('PUT')
+    expect(JSON.parse(String((fetchMock.mock.calls[3]![1] as RequestInit).body))).toEqual({ content: snapshot.content })
+
+    const put400 = await savePersonalProfile('x'.repeat(5000)).catch((e: unknown) => e)
+    expect(put400).toBeInstanceOf(ApiError)
+    expect(put400).toMatchObject({ status: 400, code: 'invalid_content' })
+    await expect(savePersonalProfile('ok')).rejects.toBeInstanceOf(SignedOut)
+
+    const suggestController = new AbortController()
+    expect(await suggestPersonalProfile(suggestController.signal)).toEqual(suggestion)
+    expect(fetchMock.mock.calls[6]![0]).toBe('/api/profile/suggest')
+    expect((fetchMock.mock.calls[6]![1] as RequestInit).method).toBe('POST')
+    expect((fetchMock.mock.calls[6]![1] as RequestInit).signal).toBe(suggestController.signal)
+    expect(JSON.parse(String((fetchMock.mock.calls[6]![1] as RequestInit).body))).toEqual({})
+
+    const post502 = await suggestPersonalProfile().catch((e: unknown) => e)
+    expect(post502).toBeInstanceOf(ApiError)
+    expect(post502).toMatchObject({ status: 502, code: 'profile_suggest_failed' })
+    await expect(suggestPersonalProfile()).rejects.toBeInstanceOf(SignedOut)
+
+    const ev: GatewayEvent = { type: 'profile_changed', updatedAt: 1700000001000 }
+    expect(ev.type).toBe('profile_changed')
   })
 })

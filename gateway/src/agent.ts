@@ -78,6 +78,13 @@ import {
   type SpaceToolResult,
 } from './spaces/tools.js'
 import { validateReportPayload, type ReportPayload } from './report.js'
+import {
+  MAX_ROOM_REPLY_NUDGES,
+  buildRoomReplyNudge,
+  isRoomPassReply,
+  roomReplyFallbackText,
+  type RoomReplyGuard,
+} from './room-reply-guard.js'
 import type { Skill } from './skills.js'
 import { normalizeMode, normalizeSurface, type RoutineMode, type RoutineSurface } from './routines.js'
 import { DEFAULT_SPILL_THRESHOLD_CHARS, SHELL_SPILL_THRESHOLD_CHARS, detachSlice, spillToolOutput } from './spill.js'
@@ -128,6 +135,8 @@ export type AgentDeps = {
   computer?: { kind?: 'docker' | 'local'; shell?: boolean }
   saveShot?: (botId: string, shot: Shot) => Promise<{ url: string; width: number; height: number }>
   memory?: string
+  /** <data>/profile.md：操作者个人工作画像 */
+  personalProfile?: string
   /** AGENTS.md：操作手册（硬边界在这里） */
   manual?: string
   routines?: PromptRoutine[]
@@ -163,7 +172,9 @@ export type AgentDeps = {
   }) => Promise<{ id: number; name: string; cron: string; human: string; webhook: boolean; mode: RoutineMode }>
   onStopRoutine?: (id: number) => Promise<{ ok: boolean; name?: string; reason?: string }>
   hop?: number
-  group?: { title: string; members: string[]; teamCharter?: string }
+  group?: { title: string; members: string[]; teamCharter?: string; canPass?: boolean }
+  /** 群聊防漏回守卫：控制 [NO_REPLY] 礼让与必答场景单次纠偏兜底 */
+  roomReplyGuard?: RoomReplyGuard
   onMessageBot?: (input: { to: string; content: string; tainted?: boolean }) =>
     Promise<{ delivered: boolean; reason?: string; toName?: string }>
   onAskForLogin?: (input: { site: string; why: string }) => Promise<void>
@@ -500,6 +511,7 @@ export async function runTurn(
         isPipelineStep,
         computer: deps.computer,
         memory: deps.memory,
+        personalProfile: deps.personalProfile,
         group: deps.group,
         canRelay,
         manual: deps.manual,
@@ -642,6 +654,9 @@ export async function runTurn(
     let prefixModified = false
     let emptyRetries = 0
     const MAX_EMPTY_RESPONSE_RETRIES = 2
+    let ranToolCall = false
+    let roomReplyNudges = 0
+    let forceNoToolsNextStep = false
     const maxSteps = deps.maxSteps && deps.maxSteps > 0 ? Math.floor(deps.maxSteps) : DEFAULT_MAX_STEPS
     const turnMs = deps.turnTimeoutMs ?? DEFAULT_TURN_MS
     const priority = deps.priority ?? defaultPriority(deps.origin)
@@ -708,9 +723,12 @@ export async function runTurn(
           meter.resetAnchor()
         }
       }
+      const useNoTools = forceNoToolsNextStep
+      forceNoToolsNextStep = false
+      const stepToolChoice = useNoTools ? { toolChoice: 'none' as const } : {}
       let turn
       try {
-        turn = await llm.chat(messages, activeTools, { signal, priority, ...(prefixModified ? { prefixModified: true } : {}) })
+        turn = await llm.chat(messages, activeTools, { signal, priority, ...(prefixModified ? { prefixModified: true } : {}), ...stepToolChoice })
       } catch (err) {
         // 规范上下文溢出：原位激进剪枝旧工具结果后重试一次；若为 step-0 且挂载了临时 Flashback 块则剥离后重试
         if (!signal?.aborted && isContextOverflowError(err)) {
@@ -721,7 +739,7 @@ export async function runTurn(
             messages = pruned.messages
             prefixModified = true
             meter.resetAnchor()
-            turn = await llm.chat(messages, activeTools, { signal, priority, prefixModified: true })
+            turn = await llm.chat(messages, activeTools, { signal, priority, prefixModified: true, ...stepToolChoice })
           } else if (flashbackInjected) {
             messages = messages.filter(
               (m) => !(m.role === 'user' && /^<historical_context_[0-9a-f]+\b/i.test(String(m.content ?? ''))),
@@ -729,7 +747,7 @@ export async function runTurn(
             flashbackInjected = false
             prefixModified = true
             meter.resetAnchor()
-            turn = await llm.chat(messages, activeTools, { signal, priority, prefixModified: true })
+            turn = await llm.chat(messages, activeTools, { signal, priority, prefixModified: true, ...stepToolChoice })
           } else {
             throw err
           }
@@ -747,6 +765,7 @@ export async function runTurn(
       }
       if (signal?.aborted) return stopped(notify, silentStop)
       if (turn.toolCalls.length > 0) {
+        ranToolCall = true
         emptyRetries = 0
         messages.push(turn.raw)
         let latestImage: string | undefined
@@ -808,6 +827,47 @@ export async function runTurn(
         continue
       }
       const text = turn.content?.trim()
+      const isPass = Boolean(text && isRoomPassReply(text))
+      if (deps.roomReplyGuard && effectiveMode === 'act' && !llm.isStub) {
+        if (botPostedVisible) {
+          if (isPass) {
+            return 'replied'
+          }
+        } else if (deps.roomReplyGuard.mode === 'optional' && !ranToolCall && isPass) {
+          deps.roomReplyGuard.onPass?.()
+          return 'replied'
+        } else if ((deps.roomReplyGuard.mode === 'required' || ranToolCall) && (!text || isPass)) {
+          const timedOut = turnMs > 0 && Date.now() - startedAt >= turnMs
+          if (roomReplyNudges < MAX_ROOM_REPLY_NUDGES && !timedOut && !signal?.aborted) {
+            roomReplyNudges++
+            if (isPass && text) {
+              messages.push({ role: 'assistant', content: text })
+            }
+            messages.push({
+              role: 'user',
+              content: buildRoomReplyNudge({ ranToolCall, wasPassToken: isPass }),
+            })
+            if (step + 1 >= maxSteps) {
+              step--
+              forceNoToolsNextStep = true
+            }
+            continue
+          }
+          const fallback = roomReplyFallbackText(bot.name, ranToolCall)
+          deps.onFinalText?.(fallback)
+          say(fallback)
+          deps.onTurnTextReply?.(fallback)
+          return 'replied'
+        } else if (deps.roomReplyGuard.mode === 'optional' && !ranToolCall && !text) {
+          if (emptyRetries < MAX_EMPTY_RESPONSE_RETRIES) {
+            emptyRetries++
+            step--
+            continue
+          }
+          deps.roomReplyGuard.onPass?.()
+          return 'replied'
+        }
+      }
       // 非 stub 模型静默空回复（且本回合尚未投递过报告/审批/提问等卡片）：复用原前缀原位重试，不再静默吞掉
       if (!text && !botPostedVisible && effectiveMode === 'act' && !llm.isStub) {
         if (emptyRetries < MAX_EMPTY_RESPONSE_RETRIES) {
@@ -902,7 +962,8 @@ async function closeOut(
     const turn = await deps.llm.chat(messages, tools, { signal: deps.signal, toolChoice: 'none', priority })
     if (turn.usage) deps.onUsage?.(turn.usage)
     if (deps.signal?.aborted) return stopped(notify, deps.isBackgroundTask || deps.isPipelineStep)
-    const text = turn.content?.trim()
+    const rawText = turn.content?.trim()
+    const text = rawText && !(deps.roomReplyGuard && isRoomPassReply(rawText)) ? rawText : ''
     notify({ notice: 'paused', params: limit, ...(text ? { lead: text } : {}) })
   } catch {
     if (deps.signal?.aborted) return stopped(notify, deps.isBackgroundTask || deps.isPipelineStep)
@@ -1081,6 +1142,7 @@ async function execToolCall(
         return { text: res.error }
       }
       log(true)
+      deps.markBotOutput?.()
       return {
         text:
           `Draft dispatch plan "${res.plan.title}" (${res.plan.id}, ${res.plan.steps.length} steps) posted to the group thread. `
@@ -1825,6 +1887,7 @@ async function execBackgroundTool(
         ...(deps.turnTainted ? { tainted: true } : {}),
       })
       if (!res.ok) return { ok: false, text: res.error }
+      deps.markBotOutput?.()
       return {
         ok: true,
         text: JSON.stringify({
@@ -1970,6 +2033,7 @@ async function execWorkflowTool(
       const result = await deps.onProposeMemoryRule({ rule, reason, sourceTainted })
       if (result.created) {
         deps.proposedRuleThisTurn = true
+        deps.markBotOutput?.()
         return 'Proposed the rule to your operator for review. It will only be saved to MEMORY.md if they accept it.'
       }
       switch (result.reason) {

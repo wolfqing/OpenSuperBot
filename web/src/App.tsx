@@ -220,6 +220,8 @@ function Workspace({
   const [wikiOpen, setWikiOpen] = useState(false)
   const [wikiRefreshTick, setWikiRefreshTick] = useState(0)
   const [quietDigestTick, setQuietDigestTick] = useState(0)
+  const [profileTick, setProfileTick] = useState(0)
+  const [profileUpdatedAt, setProfileUpdatedAt] = useState<number | null | undefined>(undefined)
   const [charterOpen, setCharterOpen] = useState(false)
   const [teamCharterTick, setTeamCharterTick] = useState(0)
   const [pickerFor, setPickerFor] = useState<string | null>(null)
@@ -659,6 +661,8 @@ function Workspace({
         if (panelFor.current) void loadPanel(panelFor.current)
         setWikiRefreshTick((n) => n + 1)
         setQuietDigestTick((n) => n + 1)
+        setProfileUpdatedAt(undefined)
+        setProfileTick((n) => n + 1)
         setTeamCharterTick((n) => n + 1)
         return
       }
@@ -717,6 +721,11 @@ function Workspace({
       }
       if (e.type === 'team_charter_changed') {
         if (e.threadId === threadIdRef.current) setTeamCharterTick((n) => n + 1)
+        return
+      }
+      if (e.type === 'profile_changed') {
+        setProfileUpdatedAt(e.updatedAt)
+        setProfileTick((n) => n + 1)
         return
       }
       if (e.type === 'dispatch_plan_changed') {
@@ -1387,6 +1396,8 @@ function Workspace({
           onModels={() => setModelsOpen(true)}
           onWizard={() => void reopenWizard()}
           quietDigestTick={quietDigestTick}
+          profileTick={profileTick}
+          profileUpdatedAt={profileUpdatedAt}
           onSignedOut={signOut}
           onClose={() => setSettingsOpen(false)}
         />

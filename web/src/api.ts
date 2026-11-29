@@ -3,7 +3,7 @@ import type {
   AboutInfo, AppKey, ApprovalEditInput, AttachmentPayload, BackgroundTaskActionResponse, BackgroundTaskView, Bot, BotLlm, BrowserStatus, CheckResult, ComputerInfo, ConnectionsState, ConnectorsSnapshot,
   Conversation, CreateGoalInput, CreateMcpServerInput, CreateSpaceInput, CreateVaultItemInput, DiagnosticsBundle, DispatchPlanActionResponse, DispatchPlanView, FeedItemStatus, FeedSnapshot, FeedTopic, FieldError, GatewayEvent, GoalMilestone,
   GoalsSnapshot, GoalUpdateItem, GoalView, IdeaItem, IdeaStatus, ImportMcpServersInput, ImportMcpServersResult, LlmPriority, LlmQueueEndpointView, LlmQueueSnapshot, McpServersSnapshot,
-  McpServerView, Message, MilestoneStatus, ProviderPreset, QuietDigestBotSummary, QuietDigestFlushResponse, QuietDigestSummary, ResolveRuleProposalResponse, RoutineAction, RuleDuration, RuleProposalStatus, RuleProposalView,
+  McpServerView, Message, MilestoneStatus, PersonalProfileSnapshot, PersonalProfileSuggestion, ProviderPreset, QuietDigestBotSummary, QuietDigestFlushResponse, QuietDigestSummary, ResolveRuleProposalResponse, RoutineAction, RuleDuration, RuleProposalStatus, RuleProposalView,
   ServerEvent, SettingsView, SetupInfo, SpaceGrant, SpaceItem, SpaceItemData, SpaceRole, SpacesSnapshot, SpaceView, TeamCharterView, TodoItem, TodoStatus, UpdateGoalPatch, UpdateMcpServerPatch, UpdateSpacePatch, UpdateVaultItemPatch,
   VaultItemView, VaultSnapshot, WikiCreateInput, WikiKind, WikiListResponse, WikiPageResponse, WikiSaveInput, WikiSyncResponse, WorkflowDraft, WorkflowTrace, SavedWorkflowTrace,
 } from './types'
@@ -30,6 +30,8 @@ export type {
   LlmPriority,
   LlmQueueEndpointView,
   LlmQueueSnapshot,
+  PersonalProfileSnapshot,
+  PersonalProfileSuggestion,
   QuietDigestBotSummary,
   QuietDigestFlushResponse,
   QuietDigestSummary,
@@ -106,11 +108,12 @@ async function getApiJson<T>(path: string): Promise<T> {
  * 默认 409 不算失败：审批被别处先定了、问题已经答过，这种「晚了一步」不值得报错。
  * strict 时 409 也抛：开命令行被拒（没沙箱、自检失败）回的就是 409，原因要摆到面板上。
  */
-async function send(method: string, path: string, body?: unknown, opts: { strict?: boolean } = {}): Promise<Response> {
+async function send(method: string, path: string, body?: unknown, opts: { strict?: boolean; signal?: AbortSignal } = {}): Promise<Response> {
   const res = await request(path, {
     method,
     headers: { 'Content-Type': 'application/json' },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    ...(opts.signal ? { signal: opts.signal } : {}),
   })
   if (!res.ok && (opts.strict || res.status !== 409)) {
     const data = (await res.json().catch(() => ({}))) as {
@@ -772,6 +775,23 @@ export function fetchTeamCharter(threadId: string): Promise<TeamCharterView> {
 export async function saveTeamCharter(threadId: string, content: string): Promise<TeamCharterView> {
   const res = await send('PUT', `/api/threads/${encodeURIComponent(threadId)}/team`, { content }, { strict: true })
   return res.json() as Promise<TeamCharterView>
+}
+
+/** 读取操作者个人工作画像（profile.md） */
+export function fetchPersonalProfile(): Promise<PersonalProfileSnapshot> {
+  return getApiJson<PersonalProfileSnapshot>('/api/profile')
+}
+
+/** 保存操作者个人工作画像（profile.md） */
+export async function savePersonalProfile(content: string): Promise<PersonalProfileSnapshot> {
+  const res = await send('PUT', '/api/profile', { content }, { strict: true })
+  return res.json() as Promise<PersonalProfileSnapshot>
+}
+
+/** 基于近期干净对话整理个人工作画像建议（后端只读不写盘） */
+export async function suggestPersonalProfile(signal?: AbortSignal): Promise<PersonalProfileSuggestion> {
+  const res = await send('POST', '/api/profile/suggest', {}, { strict: true, ...(signal ? { signal } : {}) })
+  return res.json() as Promise<PersonalProfileSuggestion>
 }
 
 /** 查询某个群聊的协作流水线列表 */

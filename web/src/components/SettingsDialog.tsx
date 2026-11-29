@@ -1,12 +1,12 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import {
-  ApiError, FieldErrors, SignedOut, downloadBrowser, fetchAbout, fetchDiagnostics, fetchLlmQueue, fetchQuietDigest, fetchSettings, fetchSetup, flushQuietDigest, saveSettings,
+  ApiError, FieldErrors, SignedOut, downloadBrowser, fetchAbout, fetchDiagnostics, fetchLlmQueue, fetchPersonalProfile, fetchQuietDigest, fetchSettings, fetchSetup, flushQuietDigest, savePersonalProfile, saveSettings, suggestPersonalProfile,
 } from '../api'
 import { desktopApi, type DesktopInfo } from '../desktop'
 import { useT, type MessageKey } from '../i18n'
 import { errorText } from '../i18n/describe'
 import type {
-  AboutInfo, BrowserStatus, ConnectionsState, FieldError, LlmQueueSnapshot, ProviderPreset, QuietDigestSummary, SettingsView, SetupInfo, ThemeSetting,
+  AboutInfo, BrowserStatus, ConnectionsState, FieldError, LlmQueueSnapshot, PersonalProfileSnapshot, PersonalProfileSuggestion, ProviderPreset, QuietDigestSummary, SettingsView, SetupInfo, ThemeSetting,
 } from '../types'
 import { connectionLabel, fieldText, isDefaultConnection } from './ModelsDialog'
 import { BrowserLine, type LanguageSetting } from './SetupWizard'
@@ -18,6 +18,7 @@ type Computers = SettingsView['values']['computers']
 const COMPUTERS: Computers[] = ['auto', 'local', 'docker']
 const THEMES: ThemeSetting[] = ['dark', 'light', 'system']
 const LOCAL_LLM_PRESETS = [1, 2, 4, 8] as const
+const DEFAULT_PROFILE_MAX_CHARS = 4_000
 
 function localLlmOptions(current: number): number[] {
   const set = new Set<number>(LOCAL_LLM_PRESETS)
@@ -48,7 +49,7 @@ function Section({ title, children }: { title: string; children: ReactNode }) {
  * 被环境变量定死的项只读，说清楚去哪改；改了要重启才生效的，写明。
  * 桌面版多一块「桌面版」：开机自启（浏览器里打开没有这块）。
  */
-export function SettingsDialog({ llms, providers, browser, language, onLanguage, theme, onTheme, onBrowser, onModels, onWizard, quietDigestTick, onSignedOut, onClose }: {
+export function SettingsDialog({ llms, providers, browser, language, onLanguage, theme, onTheme, onBrowser, onModels, onWizard, quietDigestTick, profileTick, profileUpdatedAt, onSignedOut, onClose }: {
   llms: ConnectionsState | null
   providers: ProviderPreset[]
   /** 浏览器此刻的状态（经 /ws 实时更新）；null = 还没收到过，用拉回来的那份 */
@@ -63,6 +64,10 @@ export function SettingsDialog({ llms, providers, browser, language, onLanguage,
   onWizard: () => void
   /** 经 /ws 推送的免打扰待投递变化计数 */
   quietDigestTick?: number
+  /** 经 /ws 推送的个人工作画像变化计数 */
+  profileTick?: number
+  /** 最近一次 profile_changed 事件携带的时间戳（用于跳过本端保存的自回声拉取） */
+  profileUpdatedAt?: number | null | undefined
   onSignedOut: () => void
   onClose: () => void
 }) {
@@ -88,22 +93,50 @@ export function SettingsDialog({ llms, providers, browser, language, onLanguage,
   const [diagBusy, setDiagBusy] = useState<'copy' | 'download' | null>(null)
   const [diagMessage, setDiagMessage] = useState<string | null>(null)
   const [diagError, setDiagError] = useState<string | null>(null)
+  const [profileSupported, setProfileSupported] = useState(false)
+  const [profileLoadFailed, setProfileLoadFailed] = useState(false)
+  const [profileRetrying, setProfileRetrying] = useState(false)
+  const [profileSaved, setProfileSaved] = useState('')
+  const [profileDraft, setProfileDraft] = useState('')
+  const [profileMaxChars, setProfileMaxChars] = useState(DEFAULT_PROFILE_MAX_CHARS)
+  const [profileSaving, setProfileSaving] = useState(false)
+  const [profileSuggesting, setProfileSuggesting] = useState(false)
+  const [profileSuggestion, setProfileSuggestion] = useState<PersonalProfileSuggestion | null>(null)
+  const [profileNotice, setProfileNotice] = useState<string | null>(null)
+  const [profileError, setProfileError] = useState<string | null>(null)
 
   const mountedRef = useRef(true)
   const digestReqSeqRef = useRef(0)
   const llmQueueReqSeqRef = useRef(0)
+  const profileReqSeqRef = useRef(0)
   const deliveringRef = useRef(false)
   const diagBusyRef = useRef(false)
+  const profileSavingRef = useRef(false)
+  const profileSuggestBusyRef = useRef(false)
+  const profileSuggestAbortRef = useRef<AbortController | null>(null)
+  const profileSavedRef = useRef(profileSaved)
+  profileSavedRef.current = profileSaved
+  const profileDirty = profileDraft !== profileSaved
+  const profileDirtyRef = useRef(profileDirty)
+  profileDirtyRef.current = profileDirty
+  const lastSavedProfileUpdatedAtRef = useRef<number | null | undefined>(undefined)
+  const profileUpdatedAtRef = useRef(profileUpdatedAt)
+  profileUpdatedAtRef.current = profileUpdatedAt
 
   useEffect(() => {
     mountedRef.current = true
-    return () => { mountedRef.current = false }
+    return () => {
+      mountedRef.current = false
+      profileSuggestAbortRef.current?.abort()
+      profileSuggestAbortRef.current = null
+    }
   }, [])
 
   useEffect(() => {
     let live = true
     const digestSeq = ++digestReqSeqRef.current
     const queueSeq = ++llmQueueReqSeqRef.current
+    const profileSeq = ++profileReqSeqRef.current
     const api = desktopApi()
     const desktopPromise: Promise<DesktopInfo | null> = api
       ? Promise.resolve(api.info()).catch(() => null)
@@ -120,8 +153,14 @@ export function SettingsDialog({ llms, providers, browser, language, onLanguage,
         if (err instanceof SignedOut) throw err
         return { ok: false as const, notFound: err instanceof ApiError && err.status === 404 }
       })
-    Promise.all([fetchSettings(), fetchSetup(), fetchAbout(), desktopPromise, digestPromise, queuePromise])
-      .then(([s, su, a, d, qd, lq]) => {
+    const profilePromise: Promise<{ ok: true; value: PersonalProfileSnapshot } | { ok: false; notFound: boolean }> = fetchPersonalProfile()
+      .then((value) => ({ ok: true as const, value }))
+      .catch((err: unknown) => {
+        if (err instanceof SignedOut) throw err
+        return { ok: false as const, notFound: err instanceof ApiError && err.status === 404 }
+      })
+    Promise.all([fetchSettings(), fetchSetup(), fetchAbout(), desktopPromise, digestPromise, queuePromise, profilePromise])
+      .then(([s, su, a, d, qd, lq, prof]) => {
         if (!live) return
         setSettings(s)
         setMirror(s.values.browserMirror)
@@ -138,6 +177,23 @@ export function SettingsDialog({ llms, providers, browser, language, onLanguage,
           if (lq.ok) setLlmQueue(lq.value)
           else if (lq.notFound) setLlmQueue(null)
         }
+        if (profileSeq === profileReqSeqRef.current) {
+          if (prof.ok) {
+            setProfileSupported(true)
+            setProfileLoadFailed(false)
+            setProfileSaved(prof.value.content)
+            profileSavedRef.current = prof.value.content
+            setProfileDraft(prof.value.content)
+            profileDirtyRef.current = false
+            setProfileMaxChars(prof.value.maxChars > 0 ? prof.value.maxChars : DEFAULT_PROFILE_MAX_CHARS)
+          } else if (prof.notFound) {
+            setProfileSupported(false)
+            setProfileLoadFailed(false)
+          } else {
+            setProfileSupported(true)
+            setProfileLoadFailed(true)
+          }
+        }
       })
       .catch((err: unknown) => {
         if (err instanceof SignedOut) onSignedOut()
@@ -145,6 +201,50 @@ export function SettingsDialog({ llms, providers, browser, language, onLanguage,
       })
     return () => { live = false }
   }, [onSignedOut])
+
+  const prevProfileTick = useRef(profileTick)
+  useEffect(() => {
+    if (prevProfileTick.current === profileTick) return
+    prevProfileTick.current = profileTick
+    if (profileDirtyRef.current || profileSavingRef.current || profileSuggestBusyRef.current) return
+    const eventUpdatedAt = profileUpdatedAtRef.current
+    if (
+      eventUpdatedAt !== undefined
+      && lastSavedProfileUpdatedAtRef.current !== undefined
+      && eventUpdatedAt === lastSavedProfileUpdatedAtRef.current
+    ) {
+      lastSavedProfileUpdatedAtRef.current = undefined
+      return
+    }
+    lastSavedProfileUpdatedAtRef.current = undefined
+    let live = true
+    const seq = ++profileReqSeqRef.current
+    void fetchPersonalProfile()
+      .then((prof) => {
+        if (!live || !mountedRef.current || seq !== profileReqSeqRef.current) return
+        if (profileDirtyRef.current || profileSavingRef.current || profileSuggestBusyRef.current) return
+        const changed = prof.content !== profileSavedRef.current
+        setProfileSupported(true)
+        setProfileLoadFailed(false)
+        setProfileSaved(prof.content)
+        profileSavedRef.current = prof.content
+        setProfileDraft(prof.content)
+        profileDirtyRef.current = false
+        setProfileMaxChars(prof.maxChars > 0 ? prof.maxChars : DEFAULT_PROFILE_MAX_CHARS)
+        if (changed) {
+          setProfileSuggestion(null)
+          setProfileNotice(null)
+        }
+      })
+      .catch((err: unknown) => {
+        if (err instanceof SignedOut) onSignedOut()
+        else if (live && mountedRef.current && seq === profileReqSeqRef.current && err instanceof ApiError && err.status === 404) {
+          setProfileSupported(false)
+          setProfileLoadFailed(false)
+        }
+      })
+    return () => { live = false }
+  }, [profileTick, onSignedOut])
 
   const prevDigestTick = useRef(quietDigestTick)
   useEffect(() => {
@@ -346,6 +446,119 @@ export function SettingsDialog({ llms, providers, browser, language, onLanguage,
   const localConcurrency = settings?.values.localLlmConcurrency ?? 1
   const llmQueueActive = llmQueue ? llmQueue.endpoints.reduce((sum, ep) => sum + ep.active, 0) : 0
   const llmQueueQueued = llmQueue ? llmQueue.endpoints.reduce((sum, ep) => sum + ep.queued, 0) : 0
+  const normalizedProfileLength = profileDraft.replace(/\r\n?/g, '\n').length
+  const profileOverLimit = normalizedProfileLength > profileMaxChars
+  const profileLocale = t.locale ?? 'en-US'
+  const profileCharCountLabel = `${normalizedProfileLength.toLocaleString(profileLocale)} / ${profileMaxChars.toLocaleString(profileLocale)}`
+  const profileDisplayError = profileLoadFailed
+    ? t('settings.profile.loadFailed')
+    : profileOverLimit
+      ? t('settings.profile.tooLong', { max: profileMaxChars })
+      : profileError
+
+  const retryLoadProfile = async () => {
+    if (profileRetrying) return
+    const seq = ++profileReqSeqRef.current
+    setProfileRetrying(true)
+    setProfileError(null)
+    try {
+      const prof = await fetchPersonalProfile()
+      if (!mountedRef.current || seq !== profileReqSeqRef.current) return
+      setProfileSupported(true)
+      setProfileLoadFailed(false)
+      setProfileSaved(prof.content)
+      profileSavedRef.current = prof.content
+      setProfileDraft(prof.content)
+      profileDirtyRef.current = false
+      setProfileMaxChars(prof.maxChars > 0 ? prof.maxChars : DEFAULT_PROFILE_MAX_CHARS)
+      setProfileError(null)
+    } catch (err: unknown) {
+      if (err instanceof SignedOut) { onSignedOut(); return }
+      if (!mountedRef.current || seq !== profileReqSeqRef.current) return
+      if (err instanceof ApiError && err.status === 404) {
+        setProfileSupported(false)
+        setProfileLoadFailed(false)
+      } else {
+        setProfileSupported(true)
+        setProfileLoadFailed(true)
+      }
+    } finally {
+      if (mountedRef.current) setProfileRetrying(false)
+    }
+  }
+
+  const saveProfile = async () => {
+    if (profileLoadFailed || profileRetrying || profileSavingRef.current || profileSaving || profileSuggestBusyRef.current || profileSuggesting || !profileDirty || profileOverLimit) return
+    profileSavingRef.current = true
+    setProfileSaving(true)
+    setProfileNotice(null)
+    setProfileError(null)
+    try {
+      const res = await savePersonalProfile(profileDraft)
+      if (!mountedRef.current) return
+      profileReqSeqRef.current += 1
+      lastSavedProfileUpdatedAtRef.current = res.updatedAt
+      setProfileSaved(res.content)
+      profileSavedRef.current = res.content
+      setProfileDraft(res.content)
+      profileDirtyRef.current = false
+      setProfileMaxChars(res.maxChars > 0 ? res.maxChars : DEFAULT_PROFILE_MAX_CHARS)
+      setProfileSuggestion(null)
+      setProfileNotice(t('settings.profile.saved'))
+    } catch (err: unknown) {
+      if (err instanceof SignedOut) { onSignedOut(); return }
+      if (!mountedRef.current) return
+      setProfileError(t('settings.profile.saveFailed'))
+    } finally {
+      profileSavingRef.current = false
+      if (mountedRef.current) setProfileSaving(false)
+    }
+  }
+
+  const requestProfileSuggestion = async () => {
+    if (demo || profileLoadFailed || profileRetrying || profileSuggestBusyRef.current || profileSuggesting || profileSavingRef.current || profileSaving) return
+    profileSuggestBusyRef.current = true
+    const controller = new AbortController()
+    profileSuggestAbortRef.current = controller
+    setProfileSuggesting(true)
+    setProfileNotice(null)
+    setProfileError(null)
+    setProfileSuggestion(null)
+    try {
+      const res = await suggestPersonalProfile(controller.signal)
+      if (!mountedRef.current || controller.signal.aborted) return
+      if (res.hasChanges) {
+        setProfileSuggestion(res)
+      } else {
+        setProfileSuggestion(null)
+        setProfileNotice(t('settings.profile.noChanges'))
+      }
+    } catch (err: unknown) {
+      if (
+        controller.signal.aborted
+        || (err instanceof DOMException && err.name === 'AbortError')
+        || (err instanceof Error && err.name === 'AbortError')
+      ) {
+        return
+      }
+      if (err instanceof SignedOut) { onSignedOut(); return }
+      if (!mountedRef.current) return
+      if (err instanceof ApiError && err.code === 'profile_suggest_busy') {
+        setProfileError(t('settings.profile.suggestBusy'))
+      } else if (err instanceof ApiError && err.code === 'profile_suggest_demo_unsupported') {
+        setProfileError(t('settings.profile.suggestDemo'))
+      } else {
+        setProfileError(t('settings.profile.suggestFailed'))
+      }
+    } finally {
+      if (profileSuggestAbortRef.current === controller) {
+        profileSuggestAbortRef.current = null
+      }
+      profileSuggestBusyRef.current = false
+      if (mountedRef.current) setProfileSuggesting(false)
+    }
+  }
+
   const scrimDown = useRef(false)
 
   return (
@@ -450,6 +663,119 @@ export function SettingsDialog({ llms, providers, browser, language, onLanguage,
               </div>
               {errorFor('theme')}
             </Section>
+
+            {profileSupported ? (
+              <Section title={t('settings.profile.title')}>
+                <div className="settings-profile">
+                  <p className="setup-hint">{t('settings.profile.hint')}</p>
+                  <textarea
+                    className="settings-profile-textarea"
+                    aria-label={t('settings.profile.label')}
+                    placeholder={t('settings.profile.placeholder')}
+                    rows={7}
+                    value={profileDraft}
+                    disabled={profileLoadFailed || profileRetrying || profileSaving || profileSuggesting}
+                    onChange={(e) => {
+                      profileReqSeqRef.current += 1
+                      profileDirtyRef.current = true
+                      setProfileDraft(e.target.value)
+                      if (profileNotice) setProfileNotice(null)
+                      if (profileError) setProfileError(null)
+                    }}
+                  />
+                  <div className="settings-profile-meta">
+                    <span className={`settings-profile-counter${profileOverLimit ? ' over' : ''}`}>
+                      {profileCharCountLabel}
+                    </span>
+                  </div>
+                  <div className="settings-buttons">
+                    {!profileDraft.trim() ? (
+                      <button
+                        type="button"
+                        disabled={profileLoadFailed || profileRetrying || profileSaving || profileSuggesting}
+                        onClick={() => {
+                          profileReqSeqRef.current += 1
+                          profileDirtyRef.current = true
+                          setProfileDraft(t('settings.profile.template'))
+                          setProfileNotice(null)
+                          setProfileError(null)
+                        }}
+                      >
+                        {t('settings.profile.fillTemplate')}
+                      </button>
+                    ) : null}
+                    <button
+                      type="button"
+                      disabled={demo || profileLoadFailed || profileRetrying || profileSuggesting || profileSaving}
+                      title={demo ? t('settings.profile.suggestDemo') : undefined}
+                      onClick={() => void requestProfileSuggestion()}
+                    >
+                      {profileSuggesting ? t('settings.profile.suggesting') : t('settings.profile.suggest')}
+                    </button>
+                    {profileLoadFailed ? (
+                      <button
+                        type="button"
+                        disabled={profileRetrying}
+                        onClick={() => void retryLoadProfile()}
+                      >
+                        {t('settings.profile.retry')}
+                      </button>
+                    ) : null}
+                    <span className="spacer" />
+                    <button
+                      type="button"
+                      className="primary"
+                      disabled={profileLoadFailed || profileRetrying || profileSaving || profileSuggesting || !profileDirty || profileOverLimit}
+                      onClick={() => void saveProfile()}
+                    >
+                      {profileSaving ? t('settings.profile.saving') : t('settings.profile.save')}
+                    </button>
+                  </div>
+                  {demo && !profileLoadFailed ? (
+                    <p className="setup-hint">{t('settings.profile.suggestDemo')}</p>
+                  ) : null}
+                  {profileSuggestion && profileSuggestion.hasChanges ? (
+                    <div className="settings-profile-suggestion">
+                      <div className="settings-profile-suggestion-title">{t('settings.profile.suggestTitle')}</div>
+                      {profileSuggestion.changes.length > 0 ? (
+                        <ul className="settings-profile-changes">
+                          {profileSuggestion.changes.map((item, idx) => (
+                            <li key={`${idx}-${item}`}>{item}</li>
+                          ))}
+                        </ul>
+                      ) : null}
+                      <pre className="settings-profile-preview">{profileSuggestion.draft}</pre>
+                      <div className="settings-buttons">
+                        <button
+                          type="button"
+                          className="primary"
+                          disabled={profileLoadFailed || profileRetrying || profileSaving || profileSuggesting}
+                          onClick={() => {
+                            profileReqSeqRef.current += 1
+                            profileDirtyRef.current = true
+                            setProfileDraft(profileSuggestion.draft)
+                            setProfileSuggestion(null)
+                            setProfileNotice(null)
+                            setProfileError(null)
+                          }}
+                        >
+                          {t('settings.profile.applyDraft')}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={profileSaving || profileSuggesting}
+                          onClick={() => setProfileSuggestion(null)}
+                        >
+                          {t('settings.profile.dismissDraft')}
+                        </button>
+                      </div>
+                    </div>
+                  ) : null}
+                  {profileNotice ? <p className="settings-quiet-delivered" role="status">{profileNotice}</p> : null}
+                  {profileDisplayError ? <div className="form-error" role="alert">{profileDisplayError}</div> : null}
+                </div>
+              </Section>
+            ) : null}
 
             <Section title={t('settings.quietHours.title')}>
               <div className="settings-quiet-hours">

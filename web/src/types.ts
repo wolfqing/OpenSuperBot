@@ -522,6 +522,7 @@ export type GatewayEvent =
   | { type: 'background_task_changed'; botId: string; task: BackgroundTaskView }
   | { type: 'dispatch_plan_changed'; threadId: string; plan: DispatchPlanView }
   | { type: 'team_charter_changed'; threadId: string }
+  | { type: 'profile_changed'; updatedAt: number | null }
 
 export type ServerEvent = GatewayEvent
 
@@ -1515,4 +1516,17 @@ export type TeamCharterView = {
   threadId: string
   content: string
   updatedAt: number | null
+}
+
+export type PersonalProfileSnapshot = {
+  content: string
+  updatedAt: number | null
+  maxChars: number
+}
+
+export type PersonalProfileSuggestion = {
+  draft: string
+  changes: string[]
+  hasChanges: boolean
+  sampledMessages: number
 }
