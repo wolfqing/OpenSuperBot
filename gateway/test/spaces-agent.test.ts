@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { listGoalActions } from '../src/actions.js'
 import { createFakeComputer } from '../src/computer.js'
 import { listMessages, openDb } from '../src/db.js'
@@ -8,7 +8,7 @@ import type { Pool } from '../src/pool.js'
 import { MAX_SPACES_PROMPT_CHARS, spacesSection, type PromptSpace } from '../src/prompts.js'
 import { createRoutine } from '../src/routines.js'
 import { createApp } from '../src/server.js'
-import { createSpace, listSpaceItems, upsertSpaceItem } from '../src/spaces/store.js'
+import { createSpace, listSpaceItems, listSpaces, upsertSpaceItem } from '../src/spaces/store.js'
 import { buildTemplateSchema } from '../src/spaces/templates.js'
 
 function scriptedLlm(steps: Array<{ content?: string; toolCalls?: ToolCall[] }>): {
@@ -67,6 +67,68 @@ function seedDb() {
 }
 
 describe('spaces agent integration: zero-default isolation, role split, watch read-only, taint & budget', () => {
+  it('creates an NBA Space with verified matchup and conference records from a chat turn', async () => {
+    const db = seedDb()
+    const now = new Date('2026-11-26T19:00:00Z')
+    const event = (status: 'post' | 'pre') => ({
+      id: status === 'post' ? '101' : '102',
+      date: status === 'post' ? '2026-11-26T00:30Z' : '2026-11-28T00:00Z',
+      status: { type: { state: status, completed: status === 'post' } },
+      competitions: [{ competitors: [
+        { homeAway: 'home', team: { displayName: 'New York Knicks', abbreviation: 'NY' }, score: status === 'post' ? '111' : '0' },
+        { homeAway: 'away', team: { displayName: 'Miami Heat', abbreviation: 'MIA' }, score: status === 'post' ? '104' : '0' },
+      ] }],
+    })
+    const table = (conference: string, teams: string[]) => `<table><caption>${conference} Conference · Standings</caption>
+      <tr class="league-band"><td>Playoff positions</td></tr>
+      ${teams.map((team, index) => `<tr data-team-id="${index + 1}">
+        <td>${index + 1}</td><th scope="row"><img src="/images/teams/96/${index + 1}.webp">${team}</th>
+        <td>15</td><td>4</td><td>.789</td><td>-</td>
+      </tr>`).join('')}</table>`
+    const rankings = '<script type="application/ld+json">{"dateModified":"2026-11-26T09:00:00Z"}</script>' +
+      table('Eastern', ['76ers', 'Celtics', 'Knicks', 'Hawks']) +
+      table('Western', ['Lakers', 'Spurs', 'Timberwolves', 'Rockets'])
+    const fetchSources = vi.fn(async (url: string) => {
+      if (url.endsWith('dates=20261125')) return Response.json({ events: [event('post')] })
+      if (url.endsWith('dates=20261127')) return Response.json({ events: [event('pre')] })
+      if (url === 'https://www.nbaschedule.info/standings') return new Response(rankings)
+      return new Response(null, { status: 404 })
+    })
+    const operator = scriptedLlm([
+      { toolCalls: [{ id: 'nba', name: 'create_nba_space', args: {
+        title: 'NBA 赛程与比分', time_zone: 'America/Los_Angeles', results_count: 1, schedule_count: 1,
+        standings_as_of: '2026-11-26',
+      } }] },
+      { content: 'Space ready.' },
+    ])
+    const gateway = createApp({ db, llm: operator.llm, now: () => now, webResearch: { fetch: fetchSources } })
+    await gateway.app.request('/api/threads/dm:chief/messages', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ text: '搭个 NBA 空间，放真实比分和预告、两队 Logo，还有东西部各前三。' }),
+    })
+    await vi.waitFor(() => expect(listMessages(db, 'dm:chief').at(-1)?.content).toBe('Space ready.'))
+    expect(operator.seenTools[0]).toContain('create_nba_space')
+    const [space] = listSpaces(db)
+    expect(space?.schema.blocks).toContainEqual(expect.objectContaining({ id: 'games', variant: 'matchup' }))
+    expect(operator.seenToolResults).toContainEqual(expect.stringContaining(`#space=${space!.id}`))
+    expect(listSpaceItems(db, space!.id, { blockId: 'games' })).toEqual([
+      expect.objectContaining({ status: 'final', data: expect.objectContaining({
+        awayScore: 104, homeScore: 111, startsAt: '2026-11-26T00:30:00.000Z',
+        awayLogo: 'https://a.espncdn.com/i/teamlogos/nba/500/mia.png',
+        homeLogo: 'https://a.espncdn.com/i/teamlogos/nba/500/ny.png',
+      }) }),
+      expect.objectContaining({ status: 'scheduled', data: expect.objectContaining({
+        awayScore: null, homeScore: null, startsAt: '2026-11-28T00:00:00.000Z', timeZone: 'America/Los_Angeles',
+      }) }),
+    ])
+    const standings = listSpaceItems(db, space!.id, { blockId: 'standings' })
+    expect(standings.map((item) => [item.data.conference, item.data.rank, item.title])).toEqual([
+      ['East', 1, '76ers'], ['East', 2, 'Celtics'], ['East', 3, 'Knicks'],
+      ['West', 1, 'Lakers'], ['West', 2, 'Spurs'], ['West', 3, 'Timberwolves'],
+    ])
+    expect(fetchSources).toHaveBeenCalledTimes(3)
+  })
+
   it('enforces MAX_SPACES_PROMPT_CHARS budget on spacesSection', () => {
     const many: PromptSpace[] = Array.from({ length: 12 }, (_, i) => ({
       id: `space-0000000${i}`,

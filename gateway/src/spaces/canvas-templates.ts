@@ -48,6 +48,7 @@ const CANVAS_STYLE = `
   .standings { display: grid; gap: 10px; }
   .standings[hidden] { display: none; }
   .standings h2 { font-size: 19px; }
+  .standing-source { display: flex; flex-wrap: wrap; gap: 8px; font-size: 12px; }
   .table-wrap { max-width: 100%; overflow: auto; border: 1px solid var(--border); border-radius: 12px; background: var(--canvas-raised); }
   table { width: 100%; min-width: 480px; border-collapse: collapse; font-variant-numeric: tabular-nums; }
   th, td { padding: 9px 12px; text-align: right; border-bottom: 1px solid var(--border); }
@@ -80,9 +81,11 @@ const CANVAS_SCRIPT = String.raw`
   const records = document.querySelector('.records');
   let selected = '';
   let conference = '';
-  const day = new Intl.DateTimeFormat('en-CA', { year: 'numeric', month: '2-digit', day: '2-digit' });
-  const dateLabel = new Intl.DateTimeFormat(locale, { month: 'short', day: 'numeric', weekday: 'short' });
-  const timeLabel = new Intl.DateTimeFormat(locale, { hour: 'numeric', minute: '2-digit' });
+  const dayOptions = { year: 'numeric', month: '2-digit', day: '2-digit' };
+  const timeOptions = { hour: 'numeric', minute: '2-digit' };
+  const dateLabel = new Intl.DateTimeFormat(locale, { timeZone: 'UTC', month: 'short', day: 'numeric', weekday: 'short' });
+  let day;
+  let timeLabel;
   const updateLabel = new Intl.DateTimeFormat(locale, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
   document.documentElement.lang = locale;
   document.querySelector('h1').textContent = scoreboard ? labels.games : labels.radar;
@@ -123,6 +126,18 @@ const CANVAS_SCRIPT = String.raw`
     if (typeof raw !== 'string' || !raw) return null;
     const date = new Date(raw);
     return Number.isFinite(date.getTime()) ? date : null;
+  }
+  function configureClock(items) {
+    const zone = items.find(item => typeof item.data.timeZone === 'string' && item.data.timeZone)?.data.timeZone;
+    if (zone) {
+      try {
+        day = new Intl.DateTimeFormat('en-CA', { ...dayOptions, timeZone: zone });
+        timeLabel = new Intl.DateTimeFormat(locale, { ...timeOptions, timeZone: zone, timeZoneName: 'short' });
+        return;
+      } catch {}
+    }
+    day = new Intl.DateTimeFormat('en-CA', dayOptions);
+    timeLabel = new Intl.DateTimeFormat(locale, timeOptions);
   }
   function groupOf(item) {
     if (!scoreboard) return String(item.data.eyebrow || labels.other);
@@ -227,10 +242,23 @@ const CANVAS_SCRIPT = String.raw`
       body.append(row);
     }
     section.querySelector('h2').textContent = rankings.title;
+    const source = section.querySelector('.standing-source');
+    source.replaceChildren();
+    if (rows.length) {
+      const link = linkFor(rows[0]);
+      if (link) source.append(link);
+      const asOf = new Date(rows[0].data.asOf || '');
+      if (Number.isFinite(asOf.getTime())) {
+        const stamp = element('time', 'meta', labels.updated + ' ' + dateKey(asOf) + ' ' + timeLabel.format(asOf));
+        stamp.dateTime = asOf.toISOString();
+        source.append(stamp);
+      }
+    }
     section.hidden = !rows.length;
   }
   function render(state) {
     const items = state.items.filter(item => item.blockId === blockId);
+    if (scoreboard) configureClock(items);
     items.sort((a, b) => scoreboard
       ? (startOf(a)?.getTime() ?? Infinity) - (startOf(b)?.getTime() ?? Infinity) || a.sortOrder - b.sortOrder
       : b.updatedAt - a.updatedAt || a.sortOrder - b.sortOrder);
@@ -242,7 +270,7 @@ const CANVAS_SCRIPT = String.raw`
     filters.replaceChildren();
     if (allGroups.length) {
       for (const key of ['', ...allGroups]) {
-        const date = new Date(key + 'T12:00:00');
+        const date = new Date(key + 'T00:00:00Z');
         const label = scoreboard && Number.isFinite(date.getTime())
           ? (key === dateKey(new Date()) ? labels.today : dateLabel.format(date)) : key;
         const button = element('button', '', label || labels.all);
@@ -281,7 +309,7 @@ function buildCanvas(layout: 'radar' | 'scoreboard'): string {
     <header class="overview"><div><h1></h1><p></p></div><span class="updated"></span></header>
     <div class="filters"></div>
     <div class="records"></div>
-    ${layout === 'scoreboard' ? '<section class="standings" hidden><h2></h2><div class="filters"></div><div class="table-wrap"><table><thead><tr></tr></thead><tbody></tbody></table></div></section>' : ''}
+    ${layout === 'scoreboard' ? '<section class="standings" hidden><h2></h2><div class="filters"></div><div class="table-wrap"><table><thead><tr></tr></thead><tbody></tbody></table></div><div class="standing-source"></div></section>' : ''}
   </main>
   <script>${CANVAS_SCRIPT}</script>
 </body>

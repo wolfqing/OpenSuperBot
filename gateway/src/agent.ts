@@ -69,6 +69,7 @@ import { createRepeatGuard } from './loop-guard.js'
 import { recallFlashbackContext } from './flashback.js'
 import { formatHistorySearchResult, searchBotHistory } from './history-search.js'
 import type { CreateRuleProposalResult } from './proactive/rule-proposals.js'
+import { CREATE_NBA_SPACE_TOOL_NAME } from './spaces/nba.js'
 import {
   MANAGE_SPACE_TOOL_NAME,
   MAX_SPACE_WRITES_PER_TURN,
@@ -267,6 +268,7 @@ export type AgentDeps = {
   /** 声明式活看板（Spaces）：按同事授权目录与读写执行钩子 */
   spaces?: PromptSpace[]
   onManageSpace?: (input: { args: Record<string, unknown> }) => SpaceToolResult
+  onCreateNbaSpace?: (input: { args: Record<string, unknown>; signal?: AbortSignal | undefined }) => Promise<SpaceToolResult>
   onSpaceRead?: (input: { args: Record<string, unknown> }) => { ok: boolean; text: string; spaceId?: string; goalId?: string | null; tainted?: boolean }
   onSpaceUpsertItem?: (input: { args: Record<string, unknown>; ruleBlock: RuleBlock | null }) => SpaceToolResult
   onSpaceDeleteItem?: (input: { args: Record<string, unknown>; ruleBlock: RuleBlock | null }) => SpaceToolResult
@@ -485,6 +487,7 @@ export async function runTurn(
       hasGoals: Boolean(deps.onManageGoal),
       hasActiveGoals: Boolean(deps.goals?.length && deps.onUpdateGoalProgress),
       hasSpaces: Boolean(deps.onManageSpace),
+      hasNbaSpace: Boolean(deps.onCreateNbaSpace),
       hasReadableSpaces: Boolean(deps.spaces?.length && deps.onSpaceRead),
       hasEditableSpaces: Boolean(deps.spaces?.some((s) => s.role === 'editor') && deps.onSpaceUpsertItem),
       hasWebResearch: Boolean(deps.onWebSearch || deps.onWebFetch),
@@ -1247,6 +1250,23 @@ async function execToolCall(
     log(res.ok, res.goalId ? { goalId: res.goalId } : undefined)
     return { text: res.text }
   }
+  if (call.name === CREATE_NBA_SPACE_TOOL_NAME) {
+    if (!deps.onCreateNbaSpace) return failed('NBA Spaces are not available on this gateway.')
+    const step = activity.start(call.name, summarize(call.name, args))
+    const result = await deps.onCreateNbaSpace({ args, signal: deps.signal })
+    activity.finish(step, result.ok, Date.now() - started)
+    if (result.ok) onOutsideDataRead?.()
+    if (result.chip) {
+      events.onMessage(insertMessage(deps.db, {
+        threadId: deps.threadId,
+        sender: deps.bot.id,
+        kind: 'space_updated',
+        payload: result.chip,
+      }))
+    }
+    log(result.ok)
+    return { text: result.text }
+  }
   if (call.name === MANAGE_SPACE_TOOL_NAME) {
     if (!deps.onManageSpace) {
       log(false)
@@ -1755,6 +1775,7 @@ function summarize(tool: string, args: Record<string, unknown>): string {
       const note = pick('note')
       return `${gid ? `${gid}: ` : ''}${note}`.slice(0, 120)
     }
+    case CREATE_NBA_SPACE_TOOL_NAME: return pick('title')
     case MANAGE_SPACE_TOOL_NAME: {
       const action = pick('action') || 'update'
       const detail = pick('title') || pick('space_id')

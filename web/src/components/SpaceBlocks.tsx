@@ -1068,7 +1068,7 @@ function ChartBlockView({
 
 const RESERVED_CARD_KEYS = new Set(['image', 'eyebrow', 'subtitle', 'badge', 'summary', 'metric', 'metricLabel', 'tags', 'url', 'urlLabel'])
 const MATCH_FIELDS = ['awayTeam', 'homeTeam', 'awayLogo', 'homeLogo', 'awayScore', 'homeScore', 'startsAt'] as const
-const MATCH_CARD_KEYS = new Set([...MATCH_FIELDS, 'awayRecord', 'homeRecord'])
+const MATCH_CARD_KEYS = new Set([...MATCH_FIELDS, 'awayRecord', 'homeRecord', 'timeZone'])
 const MATCH_STATUSES = ['scheduled', 'live', 'final'] as const
 type MatchStatus = typeof MATCH_STATUSES[number]
 type MatchDraft = Record<typeof MATCH_FIELDS[number], string>
@@ -1084,6 +1084,17 @@ function localDateInput(value: unknown): string {
   const date = dateValue(value)
   if (!date) return ''
   return new Date(date.getTime() - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 16)
+}
+
+function formatMatchTime(date: Date, locale: string | undefined, value: unknown): string {
+  if (typeof value === 'string' && value) {
+    try {
+      return new Intl.DateTimeFormat(locale, {
+        timeZone: value, month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZoneName: 'short',
+      }).format(date)
+    } catch { /* An older record may contain an invalid time zone. */ }
+  }
+  return new Intl.DateTimeFormat(locale, { dateStyle: 'medium', timeStyle: 'short' }).format(date)
 }
 
 function CardLogo({ name, source }: { name: string; source: unknown }) {
@@ -1117,7 +1128,7 @@ function MatchupCard({ item }: { item: SpaceItem }) {
   return (
     <>
       {start ? <time className="space-match-time" dateTime={start.toISOString()}>
-        {new Intl.DateTimeFormat(t.locale, { dateStyle: 'medium', timeStyle: 'short' }).format(start)}
+        {formatMatchTime(start, t.locale, item.data.timeZone)}
       </time> : null}
       <div className="space-matchup">
         {team('away')}

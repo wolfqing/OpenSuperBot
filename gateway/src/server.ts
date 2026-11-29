@@ -159,6 +159,7 @@ import {
   WorkflowReplayValidationError, WorkflowVaultError, type WorkflowApprovalRequest,
 } from './workflow-runner.js'
 import { mountFeed } from './feed/api.js'
+import { createNbaSpace } from './spaces/nba.js'
 import {
   countRecentCustomFeedItems,
   createFeedItem,
@@ -1665,6 +1666,10 @@ export function createApp(deps: AppDeps): GatewayApp {
           args,
           now: now().getTime(),
         }),
+      onCreateNbaSpace: ({ args, signal }) => createNbaSpace({
+        db, hub, botId: bot.id, args, signal, now: now(),
+        ...(deps.webResearch?.fetch ? { fetchSource: deps.webResearch.fetch } : {}),
+      }),
       onSpaceRead: ({ args }) =>
         runSpaceReadCall({
           db,

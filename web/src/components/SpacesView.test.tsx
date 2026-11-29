@@ -381,6 +381,7 @@ describe('SpacesView', () => {
       awayTeam: 'Away Team', homeTeam: 'Home Team',
       awayLogo: 'https://league.example/away.svg', homeLogo: 'https://league.example/home.svg',
       awayScore: 0, homeScore: 17, awayRecord: '5–3', startsAt: '2026-11-26T20:00:00Z',
+      timeZone: 'America/Los_Angeles',
     }
     const game = { ...SPACE_FULL.items[0]!, blockId: 'games', title: 'Away Team @ Home Team', status: 'live', data }
     const space: SpaceView = {
@@ -396,13 +397,16 @@ describe('SpacesView', () => {
     expect(container.querySelector('img[src="https://league.example/away.svg"]')).toBeInTheDocument()
     expect(container.querySelector('img[src="https://league.example/home.svg"]')).toBeInTheDocument()
     expect(screen.getByText('0 : 17')).toBeVisible()
+    expect(screen.getByText(/12:00\s*PM PST/)).toHaveAttribute('datetime', '2026-11-26T20:00:00.000Z')
     await userEvent.click(screen.getByRole('button', { name: /^Edit$/ }))
     const score = screen.getByLabelText('Away score')
     await userEvent.clear(score)
     await userEvent.type(score, '22')
     await userEvent.click(screen.getByRole('button', { name: 'Save card' }))
     expect(update).toHaveBeenCalledWith(space.id, game.id, expect.objectContaining({
-      data: expect.objectContaining({ awayScore: 22, awayLogo: data.awayLogo, homeLogo: data.homeLogo, awayRecord: '5–3' }),
+      data: expect.objectContaining({
+        awayScore: 22, awayLogo: data.awayLogo, homeLogo: data.homeLogo, awayRecord: '5–3', timeZone: data.timeZone,
+      }),
     }))
     update.mockRestore()
   })

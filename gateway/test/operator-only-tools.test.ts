@@ -30,6 +30,7 @@ const ATTEMPTS: [string, unknown][] = [
   ['forget_memory', { rule: 'Never email Globex on Fridays.' }],
   ['manage_goal', { action: 'create', title: 'Hijacked Goal' }],
   ['manage_space', { action: 'create', title: 'Hijacked Space' }],
+  ['create_nba_space', { title: 'Hijacked NBA Space' }],
 ]
 
 describe('tools that change your standing setup, at the agent', () => {
@@ -57,6 +58,7 @@ describe('tools that change your standing setup, at the agent', () => {
       onStopRoutine: async () => { calls.push('stop'); return { ok: true, name: 'r' } },
       onManageGoal: () => { calls.push('goal'); return { ok: true, text: 'ok' } },
       onManageSpace: () => { calls.push('space'); return { ok: true, text: 'ok' } },
+      onCreateNbaSpace: async () => { calls.push('nba'); return { ok: true, text: 'ok' } },
       onAction: (a) => logged.push({ tool: a.tool, ok: a.ok }),
     }, 'go', { onMessage: () => {}, onStatus: () => {} })
     return { run, db, threadId, offered, replies, calls, logged }

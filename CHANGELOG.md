@@ -9,6 +9,16 @@ names.
 
 ### Added
 
+- **Verified NBA Scoreboard & Standings Space tool (`create_nba_space`), zoned match times & `#space` links.**
+  - Added operator-only `create_nba_space` (`gateway/src/spaces/nba.ts`) to populate a live `scoreboard` Space directly
+    from public ESPN scoreboard and Eastern/Western Conference standings feeds (`redirect: 'error'`, bounded body reads,
+    automatic `outside-data` taint propagation) with verified team logos, scores, zoned tipoff times (`timeZone`), and
+    standings snapshot timestamps (`asOf`).
+  - Updated scoreboard `MatchupCard` (`web/src/components/SpaceBlocks.tsx`) and the sandboxed `scoreboard` HTML canvas
+    (`gateway/src/spaces/canvas-templates.ts`) to format dates/tipoffs in the space's configured IANA `timeZone` and
+    render standings source links + `asOf` timestamps.
+  - Allowed validated `#space=space-<hex8>` links in chat Markdown (`web/src/components/Markdown.tsx`) to open Spaces in
+    the current window while keeping all other fragments inert and external `http(s)` / `mailto` links `noopener`.
 - **Browser-only agent handoff on workflow page drift (#40).** When deterministic workflow replay hits genuine page or
   locator drift (`target_not_found` timeout or `url_mismatch`), the gateway hands the workflow's pinned page to a
   browser-only agent continuation with sanitized workflow title and workflow/step `intent`. Handoff runs with
