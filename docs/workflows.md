@@ -1,8 +1,8 @@
 # Recorded workflow traces
 
 Recorded workflows can be recorded, reviewed, edited, saved, deleted, and replayed deterministically from each
-teammate's computer panel or through the gateway HTTP API. Replay does not yet trigger from a routine schedule or hand
-drifted pages to the agent.
+teammate's computer panel or through the gateway HTTP API. When a recorded target or expected URL drifts, replay hands
+the pinned page to a browser-only agent continuation; routine schedule triggers are not wired yet.
 
 Recordings attach to the page already owned by the teammate's shared `BrowserSession`. They do not launch a second
 browser or replace its logged-in context. In local-computer mode, `showWindow()` and `hideWindow()` relaunch
@@ -98,12 +98,24 @@ discarded approval stops the run.
 
 The v1 runner rejects a trace before any browser action if it is truncated, has an unrecorded popup, or references a
 page/frame. It resolves locator candidates in order, but once an action is attempted it never retries another
-candidate; this avoids repeating an action whose completion is uncertain. An expected-URL mismatch (polled for up to
-five seconds), an unrecorded popup (which is closed immediately), or a browser error stops the workflow before later
-steps run.
+candidate; this avoids repeating an action whose completion is uncertain.
 
-The computer status response includes `workflowRecording` during capture and `workflowDraft` while review is
-pending. An active workflow run or recording prevents idle computer cleanup until it finishes or is stopped.
+When deterministic playback stops on genuine page drift (`target_not_found` from a locator timeout, or `url_mismatch`
+after polling up to five seconds), the gateway continues on the workflow's pinned page with a browser-only agent
+handoff (`browser_goto`, `browser_extract`, `browser_click`, `browser_type`, `browser_press`, `browser_scroll`, and
+`browser_back`) seeded with the sanitized workflow title, workflow/step `intent`, and locator/URL context. The handoff
+runs with `tainted: true` and `allowStandingRules: false` (blocking standing-rule auto-approvals), preserves
+deterministic computer action guardrails while re-verifying `expectedOrigin` on the pinned page before executing any
+approved browser action, disables Vault secrets, screenshots, shell, and non-browser tools, and redacts runtime
+`bindings` and resolved Vault values across prompts, URLs, native replay blocks, repeat-guard previews, persisted
+approvals, messages, and action logs (rejecting guardrail approvals whose arguments contain private runtime values).
+An unrecorded popup (closed immediately, including popups opened during locator waits), Vault domain/grant failures,
+cancellation, a closed or replaced pinned page, or browser/action errors still fail closed immediately without invoking
+the agent.
+
+The computer status response includes `workflowRecording` during capture, `workflowDraft` while review is pending, and
+`workflowRun` (without runtime `bindings`) while replay or drift handoff is active. An active workflow run or recording
+prevents idle computer cleanup until it finishes or is stopped.
 
 ## Trace format v1
 

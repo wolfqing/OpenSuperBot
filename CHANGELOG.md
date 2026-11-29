@@ -9,6 +9,13 @@ names.
 
 ### Added
 
+- **Browser-only agent handoff on workflow page drift (#40).** When deterministic workflow replay hits genuine page or
+  locator drift (`target_not_found` timeout or `url_mismatch`), the gateway hands the workflow's pinned page to a
+  browser-only agent continuation with sanitized workflow title and workflow/step `intent`. Handoff runs with
+  `tainted: true` and `allowStandingRules: false`, keeps deterministic browser action guardrails with `expectedOrigin`
+  re-verification, disables Vault/screenshot/shell/non-browser tools, redacts runtime `bindings` and resolved Vault
+  values across prompts, URLs, native replay blocks, repeat-guard previews, persisted approvals, messages, and action
+  logs, and still fails closed immediately on popups, Vault errors, cancellation, closed pages, or action failures.
 - **Six built-in starter playbooks & shared skill merger.** Gateway ships six read-only starter playbooks out of the box
   (`gateway/skills/*.md`: `meeting-minutes`, `research-brief`, `spreadsheet-analysis`, `doc-drafting`, `slide-outline`,
   and `careful-browsing`, verified in `desktop/scripts/stage.mjs`) alongside the embedded `space-design` playbook
