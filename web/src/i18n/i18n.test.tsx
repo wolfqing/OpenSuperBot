@@ -12,6 +12,7 @@ import {
   fetchBackgroundTasks,
   fetchDiagnostics,
   fetchDispatchPlans,
+  fetchHardwareAutopilot,
   fetchLlmQueue,
   fetchMcpServers,
   fetchPersonalProfile,
@@ -53,6 +54,7 @@ import type {
   DispatchPlanView,
   DispatchStepStatus,
   GatewayEvent,
+  HardwareAutopilotReport,
   LlmPriority,
   LlmQueueEndpointView,
   LlmQueueSnapshot,
@@ -1802,5 +1804,121 @@ describe('Team Charter & Dispatch Plans API client', () => {
 
     const ev: GatewayEvent = { type: 'profile_changed', updatedAt: 1700000001000 }
     expect(ev.type).toBe('profile_changed')
+  })
+
+  it('includes Phase 15 hardware autopilot & concurrency keys in both languages and fetches /api/hardware/autopilot', async () => {
+    const autopilotKeys: MessageKey[] = [
+      'settings.localLlm.optionRecommended',
+      'settings.localLlm.autopilotSummary',
+      'settings.localLlm.applyRecommended',
+      'autopilot.title',
+      'autopilot.loading',
+      'autopilot.refresh',
+      'autopilot.refreshing',
+      'autopilot.retry',
+      'autopilot.error',
+      'autopilot.hw.unified',
+      'autopilot.hw.discrete',
+      'autopilot.hw.discreteMulti',
+      'autopilot.hw.cpuOnly',
+      'autopilot.hw.cpuFallback',
+      'autopilot.tier.cloud_recommended',
+      'autopilot.tier.entry',
+      'autopilot.tier.balanced',
+      'autopilot.tier.high',
+      'autopilot.tier.workstation',
+      'autopilot.ollama.running',
+      'autopilot.ollama.runningVersion',
+      'autopilot.ollama.versionWarning',
+      'autopilot.ollama.unreachable',
+      'autopilot.ollama.remoteSkipped',
+      'autopilot.preferCloud',
+      'autopilot.role.primary',
+      'autopilot.role.vision',
+      'autopilot.role.fast',
+      'autopilot.role.quality',
+      'autopilot.reason.balanced_vision_tools',
+      'autopilot.reason.lightweight_fallback',
+      'autopilot.reason.entry_text_tools',
+      'autopilot.reason.fast_text_tools',
+      'autopilot.reason.strong_text_tools',
+      'autopilot.reason.fast_moe_tools',
+      'autopilot.reason.flagship_local_tools',
+      'autopilot.badge.vision',
+      'autopilot.badge.installed',
+      'autopilot.sizeApprox',
+      'autopilot.useModel',
+      'autopilot.selected',
+      'autopilot.copyPull',
+      'autopilot.copied',
+      'autopilot.manualPullHint',
+      'autopilot.otherInstalled',
+      'autopilot.otherMore',
+      'autopilot.concurrencyHint',
+      'setup.ollama.testModel',
+      'setup.ollama.applyConcurrency',
+    ]
+    for (const key of autopilotKeys) {
+      expect(en[key]).toBeTruthy()
+      expect(zhCN[key]).toBeTruthy()
+      expect({ key, names: placeholders(zhCN[key]) }).toEqual({ key, names: placeholders(en[key]) })
+    }
+    expect(translate('en', 'settings.localLlm.optionRecommended', { count: 2 })).toBe('2 concurrent (Recommended)')
+    expect(translate('zh-CN', 'settings.localLlm.optionRecommended', { count: 2 })).toBe('2 并发（推荐）')
+
+    const report: HardwareAutopilotReport = {
+      detectedAt: '2026-11-29T12:00:00.000Z',
+      hardware: {
+        platform: 'darwin',
+        arch: 'arm64',
+        cpuModel: 'Apple M4 Pro',
+        cpuCores: 14,
+        totalRamGiB: 36,
+        memoryKind: 'unified',
+        effectiveVramGiB: 27,
+        gpus: [{ name: 'Apple M4 Pro', vendor: 'apple', vramGiB: null, unified: true }],
+      },
+      ollama: {
+        status: 'running',
+        origin: 'http://localhost:11434',
+        version: '0.13.1',
+        versionWarning: null,
+        installedModels: [],
+      },
+      recommendation: {
+        tier: 'high',
+        preferCloud: false,
+        recommendedConcurrency: 2,
+        primaryModelId: 'qwen3:30b-a3b',
+        models: [],
+      },
+      localLlm: { currentConcurrency: 1, locked: false },
+    }
+
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify(report), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify(report), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ error: 'invalid_base_url' }), { status: 400 }))
+      .mockResolvedValueOnce(new Response('unauthorized', { status: 401 }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    expect(await fetchHardwareAutopilot()).toEqual(report)
+    expect(fetchMock.mock.calls[0]![0]).toBe('/api/hardware/autopilot')
+    expect(fetchMock.mock.calls[0]![1]).toBeUndefined()
+
+    const controller = new AbortController()
+    expect(await fetchHardwareAutopilot({
+      baseURL: ' http://localhost:11434/v1 ',
+      refresh: true,
+      signal: controller.signal,
+    })).toEqual(report)
+    expect(fetchMock.mock.calls[1]![0]).toBe('/api/hardware/autopilot?baseURL=http%3A%2F%2Flocalhost%3A11434%2Fv1&refresh=1')
+    expect((fetchMock.mock.calls[1]![1] as RequestInit).signal).toBe(controller.signal)
+
+    const err400 = await fetchHardwareAutopilot({ baseURL: 'ftp://bad' }).catch((e: unknown) => e)
+    expect(err400).toBeInstanceOf(ApiError)
+    expect(err400).toMatchObject({ status: 400, message: 'invalid_base_url' })
+
+    await expect(fetchHardwareAutopilot()).rejects.toBeInstanceOf(SignedOut)
   })
 })

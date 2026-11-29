@@ -1,12 +1,15 @@
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { hostname, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { Hono } from 'hono'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { loadConfig } from '../src/config.js'
 import { openDb } from '../src/db.js'
+import { createHardwareAutopilot } from '../src/hardware-probe.js'
 import {
   SETTING_DEFAULTS, applySettings, currentConfig, needsSetup, readApiKey, readSavedSettings, resolveApiKey, resolveSettings, saveApiKey, saveSettings,
 } from '../src/settings.js'
+import { mountSettings } from '../src/settings-api.js'
 
 describe('settings', () => {
   it('starts from defaults that match what the gateway uses without any env', () => {
@@ -208,6 +211,208 @@ describe('needsSetup', () => {
     const db = openDb(':memory:')
     for (const env of [{ OPENSUPERBOT_API_KEY: 'sk-x' }, { OPENSUPERBOT_MODEL: 'stub' }, { OPENSUPERBOT_API_BASE: 'http://localhost:11434/v1' }]) {
       expect(needsSetup(env, db, dir)).toBe(false)
+    }
+  })
+})
+
+describe('GET /api/hardware/autopilot', () => {
+  let dir: string
+  beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'ogb-hw-api-')) })
+  afterEach(() => rmSync(dir, { recursive: true, force: true }))
+
+  it('returns full autopilot report with live localLlm concurrency, locked state, and zero hostname leakage', async () => {
+    const db = openDb(':memory:')
+    saveSettings(db, { localLlmConcurrency: 2 })
+    const fetchImpl = vi.fn(async (input: string | URL | Request) => {
+      const url = String(input)
+      if (url.endsWith('/api/version')) {
+        return new Response(JSON.stringify({ version: '0.12.8' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      return new Response(JSON.stringify({
+        models: [{ name: 'qwen3:14b', size: 9_300_000_000, details: { parameter_size: '14B', quantization_level: 'Q4_K_M', family: 'qwen3' } }],
+      }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    }) as unknown as typeof fetch
+
+    const app = new Hono()
+    const env = {}
+    mountSettings(app, {
+      db,
+      env,
+      startedWith: loadConfig({ OPENSUPERBOT_DATA: dir }),
+      hardwareAutopilot: createHardwareAutopilot({
+        platform: 'darwin',
+        arch: 'arm64',
+        totalmem: () => 32 * 1024 ** 3,
+        cpus: () => Array.from({ length: 12 }, () => ({ model: 'Apple M3 Pro' })),
+        env,
+        fetchImpl,
+      }),
+    })
+
+    const res = await app.request('/api/hardware/autopilot')
+    expect(res.status).toBe(200)
+    const body = await res.json()
+    expect(body).toMatchObject({
+      hardware: {
+        platform: 'darwin',
+        arch: 'arm64',
+        cpuModel: 'Apple M3 Pro',
+        cpuCores: 12,
+        totalRamGiB: 32,
+        memoryKind: 'unified',
+        effectiveVramGiB: 24,
+      },
+      ollama: {
+        status: 'running',
+        origin: 'http://localhost:11434',
+        version: '0.12.8',
+        versionWarning: null,
+      },
+      recommendation: {
+        tier: 'high',
+        preferCloud: false,
+        recommendedConcurrency: 2,
+        primaryModelId: 'qwen3:14b',
+      },
+      localLlm: {
+        currentConcurrency: 2,
+        locked: false,
+      },
+    })
+    const host = hostname()
+    if (host.length > 3) {
+      expect(JSON.stringify(body)).not.toContain(host)
+    }
+  })
+
+  it('reports localLlm.locked=true when OPENSUPERBOT_LOCAL_LLM_CONCURRENCY is set in env', async () => {
+    const db = openDb(':memory:')
+    const env = { OPENSUPERBOT_LOCAL_LLM_CONCURRENCY: '3' }
+    const app = new Hono()
+    mountSettings(app, {
+      db,
+      env,
+      startedWith: loadConfig({ ...env, OPENSUPERBOT_DATA: dir }),
+      hardwareAutopilot: createHardwareAutopilot({
+        platform: 'darwin',
+        arch: 'arm64',
+        totalmem: () => 64 * 1024 ** 3,
+        cpus: () => [{ model: 'Apple M2 Ultra' }],
+        env,
+        fetchImpl: vi.fn(async () => new Response('down', { status: 503 })) as unknown as typeof fetch,
+      }),
+    })
+
+    const res = await app.request('/api/hardware/autopilot')
+    expect(res.status).toBe(200)
+    const body = await res.json()
+    expect(body.localLlm).toEqual({ currentConcurrency: 3, locked: true })
+    expect(body.recommendation.tier).toBe('workstation')
+    expect(body.recommendation.recommendedConcurrency).toBe(4)
+  })
+
+  it('returns 400 invalid_base_url for malformed/userinfo URLs, remote_skipped for LAN/metadata, and honors refresh=1', async () => {
+    const db = openDb(':memory:')
+    let tagCalls = 0
+    const fetchImpl = vi.fn(async (input: string | URL | Request) => {
+      const url = String(input)
+      if (url.endsWith('/api/tags')) {
+        tagCalls += 1
+        return new Response(JSON.stringify({ models: [] }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ version: '0.12.7' }), { status: 200 })
+    }) as unknown as typeof fetch
+
+    const env = {}
+    const app = new Hono()
+    mountSettings(app, {
+      db,
+      env,
+      startedWith: loadConfig({ OPENSUPERBOT_DATA: dir }),
+      hardwareAutopilot: createHardwareAutopilot({
+        platform: 'darwin',
+        arch: 'arm64',
+        totalmem: () => 16 * 1024 ** 3,
+        cpus: () => [{ model: 'Apple M3' }],
+        env,
+        fetchImpl,
+      }),
+    })
+
+    const invalidRes = await app.request('/api/hardware/autopilot?baseURL=http%3A%2F%2Fuser%3Apass%40localhost%3A11434')
+    expect(invalidRes.status).toBe(400)
+    expect(await invalidRes.json()).toEqual({ error: 'invalid_base_url' })
+
+    const lanRes = await app.request('/api/hardware/autopilot?baseURL=http%3A%2F%2F192.168.1.50%3A11434%2Fv1')
+    expect(lanRes.status).toBe(200)
+    expect((await lanRes.json()).ollama).toEqual({
+      status: 'remote_skipped',
+      origin: null,
+      version: null,
+      versionWarning: null,
+      installedModels: [],
+    })
+
+    const metaRes = await app.request('/api/hardware/autopilot?baseURL=http%3A%2F%2F169.254.169.254%2Flatest%2Fmeta-data')
+    expect(metaRes.status).toBe(200)
+    expect((await metaRes.json()).ollama.status).toBe('remote_skipped')
+    expect(tagCalls).toBe(0)
+
+    // Loopback hit + cache + refresh=1 bypass
+    const ok1 = await app.request('/api/hardware/autopilot?baseURL=http%3A%2F%2Flocalhost%3A11434%2Fv1')
+    expect(ok1.status).toBe(200)
+    expect(tagCalls).toBe(1)
+
+    const ok2 = await app.request('/api/hardware/autopilot?baseURL=http%3A%2F%2Flocalhost%3A11434%2Fv1')
+    expect(ok2.status).toBe(200)
+    expect(tagCalls).toBe(1)
+
+    const ok3 = await app.request('/api/hardware/autopilot?baseURL=http%3A%2F%2Flocalhost%3A11434%2Fv1&refresh=1')
+    expect(ok3.status).toBe(200)
+    expect(tagCalls).toBe(2)
+
+    const ok4 = await app.request('/api/hardware/autopilot?baseURL=http%3A%2F%2Flocalhost%3A11434%2Fv1&refresh=true')
+    expect(ok4.status).toBe(200)
+    expect(tagCalls).toBe(3)
+  })
+
+  it('wires default hardwareAutopilot with env and fetchImpl when not explicitly injected', async () => {
+    const db = openDb(':memory:')
+    const seenUrls: string[] = []
+    const fetchImpl = vi.fn(async (input: string | URL | Request) => {
+      const url = String(input)
+      seenUrls.push(url)
+      if (url.endsWith('/api/version')) return new Response(JSON.stringify({ version: '0.12.7' }), { status: 200 })
+      return new Response(JSON.stringify({ models: [] }), { status: 200 })
+    }) as unknown as typeof fetch
+
+    const app = new Hono()
+    const env = { OLLAMA_HOST: ':11439' }
+    mountSettings(app, {
+      db,
+      env,
+      startedWith: loadConfig({ OPENSUPERBOT_DATA: dir }),
+      fetchImpl,
+    })
+
+    const res = await app.request('/api/hardware/autopilot')
+    expect(res.status).toBe(200)
+    const body = await res.json()
+    expect(body.ollama.origin).toBe('http://127.0.0.1:11439')
+    expect(body.ollama.status).toBe('running')
+    expect(seenUrls.sort()).toEqual([
+      'http://127.0.0.1:11439/api/tags',
+      'http://127.0.0.1:11439/api/version',
+    ])
+    const host = hostname()
+    if (host.length > 3) {
+      expect(JSON.stringify(body)).not.toContain(host)
     }
   })
 })

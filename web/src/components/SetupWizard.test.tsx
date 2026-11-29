@@ -2,7 +2,7 @@ import { render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { I18nProvider } from '../i18n'
-import type { BrowserStatus, ConnectionsState, ModelConnection, ProviderPreset, SetupInfo } from '../types'
+import type { BrowserStatus, ConnectionsState, HardwareAutopilotReport, ModelConnection, ProviderPreset, SetupInfo } from '../types'
 import { SetupWizard } from './SetupWizard'
 
 const providers: ProviderPreset[] = [
@@ -232,5 +232,111 @@ describe('SetupWizard', () => {
     await new Promise((r) => setTimeout(r, 0))
     expect(screen.queryByLabelText(/when I log in/)).toBeNull()
     expect(screen.queryByText(/installed app/)).toBeNull()
+  })
+
+  it('shows Autopilot for Ollama on key & model steps, sends vision: false for text model, and saves recommended concurrency', async () => {
+    const autopilotReport: HardwareAutopilotReport = {
+      detectedAt: '2026-11-29T12:00:00.000Z',
+      hardware: {
+        platform: 'darwin',
+        arch: 'arm64',
+        cpuModel: 'Apple M4 Pro',
+        cpuCores: 14,
+        totalRamGiB: 36,
+        memoryKind: 'unified',
+        effectiveVramGiB: 27,
+        gpus: [{ name: 'Apple M4 Pro', vendor: 'apple', vramGiB: null, unified: true }],
+      },
+      ollama: {
+        status: 'running',
+        origin: 'http://localhost:11434',
+        version: '0.13.1',
+        versionWarning: null,
+        installedModels: [
+          { name: 'qwen3:14b', sizeBytes: 9_300_000_000, parameterSize: '14B', quantization: 'Q4_K_M', family: 'qwen3' },
+        ],
+      },
+      recommendation: {
+        tier: 'high',
+        preferCloud: false,
+        recommendedConcurrency: 2,
+        primaryModelId: 'qwen3:14b',
+        models: [
+          {
+            id: 'qwen3:14b',
+            role: 'primary',
+            vision: false,
+            approxSizeGiB: 9.3,
+            installed: true,
+            installedName: 'qwen3:14b',
+            pullCommand: 'ollama pull qwen3:14b',
+            reasonCode: 'strong_text_tools',
+          },
+          {
+            id: 'qwen3-vl:8b',
+            role: 'vision',
+            vision: true,
+            approxSizeGiB: 6.1,
+            installed: false,
+            installedName: null,
+            pullCommand: 'ollama pull qwen3-vl:8b',
+            reasonCode: 'balanced_vision_tools',
+          },
+        ],
+      },
+      localLlm: {
+        currentConcurrency: 1,
+        locked: false,
+      },
+    }
+
+    const calls = mockFetch({
+      'GET /api/hardware/autopilot?baseURL=http%3A%2F%2Flocalhost%3A11434%2Fv1': () => ({ body: autopilotReport }),
+      'POST /api/connections/test': () => ({ body: { ok: true, models: ['qwen3:14b'], modelListed: true } }),
+      'PATCH /api/connections/main': () => ({ body: saved }),
+      'PUT /api/settings': () => ({ body: {} }),
+    })
+
+    const user = userEvent.setup()
+    const w = show()
+    await user.click(screen.getByRole('button', { name: 'Get started' }))
+    await user.click(screen.getByRole('button', { name: /Ollama/ }))
+
+    expect(await screen.findByText('Apple M4 Pro · 36 GB unified memory')).toBeInTheDocument()
+    expect(screen.getByText('Model to test:')).toBeInTheDocument()
+
+    // Select installed non-vision recommended model qwen3:14b
+    const useButtons = screen.getAllByRole('button', { name: 'Use' })
+    await user.click(useButtons[0]!)
+    expect(screen.getByText('Model to test:').nextElementSibling).toHaveTextContent('qwen3:14b')
+
+    await user.click(screen.getByRole('button', { name: 'Test connection' }))
+    expect(await screen.findByRole('heading', { name: 'Pick a model' })).toBeInTheDocument()
+    expect(calls.find((c) => c.path === '/api/connections/test')!.body).toEqual({
+      connectionId: 'main',
+      provider: 'ollama',
+      baseURL: 'http://localhost:11434/v1',
+      model: 'qwen3:14b',
+      vision: false,
+    })
+
+    // Autopilot and recommended concurrency checkbox appear on model step
+    expect(await screen.findByText('Apple M4 Pro · 36 GB unified memory')).toBeInTheDocument()
+    const concurrencyBox = screen.getByLabelText(/Also set local model concurrency to 2/)
+    expect(concurrencyBox).toBeChecked()
+
+    await user.click(screen.getByRole('button', { name: 'Save and continue' }))
+    expect(await screen.findByRole('heading', { name: 'Your teammates’ computer' })).toBeInTheDocument()
+
+    expect(calls.find((c) => c.path === '/api/connections/main')!.body).toEqual({
+      provider: 'ollama',
+      baseURL: 'http://localhost:11434/v1',
+      model: 'qwen3:14b',
+      vision: false,
+    })
+    expect(calls.find((c) => c.method === 'PUT' && c.path === '/api/settings')!.body).toEqual({
+      localLlmConcurrency: 2,
+    })
+    expect(w.onConnections).toHaveBeenCalledWith(saved)
   })
 })

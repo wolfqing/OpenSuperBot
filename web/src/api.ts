@@ -2,7 +2,7 @@ import { fileToBase64 } from './attachments'
 import type {
   AboutInfo, AppKey, ApprovalEditInput, AttachmentPayload, BackgroundTaskActionResponse, BackgroundTaskView, Bot, BotLlm, BrowserStatus, CheckResult, ComputerInfo, ConnectionsState, ConnectorsSnapshot,
   Conversation, CreateGoalInput, CreateMcpServerInput, CreateSpaceInput, CreateVaultItemInput, DiagnosticsBundle, DispatchPlanActionResponse, DispatchPlanView, FeedItemStatus, FeedSnapshot, FeedTopic, FieldError, GatewayEvent, GoalMilestone,
-  GoalsSnapshot, GoalUpdateItem, GoalView, IdeaItem, IdeaStatus, ImportMcpServersInput, ImportMcpServersResult, LlmPriority, LlmQueueEndpointView, LlmQueueSnapshot, McpServersSnapshot,
+  GoalsSnapshot, GoalUpdateItem, GoalView, HardwareAutopilotReport, IdeaItem, IdeaStatus, ImportMcpServersInput, ImportMcpServersResult, LlmPriority, LlmQueueEndpointView, LlmQueueSnapshot, McpServersSnapshot,
   McpServerView, Message, MilestoneStatus, PersonalProfileSnapshot, PersonalProfileSuggestion, ProviderPreset, QuietDigestBotSummary, QuietDigestFlushResponse, QuietDigestSummary, ResolveRuleProposalResponse, RoutineAction, RuleDuration, RuleProposalStatus, RuleProposalView,
   ServerEvent, SettingsView, SetupInfo, SpaceGrant, SpaceItem, SpaceItemData, SpaceRole, SpacesSnapshot, SpaceView, TeamCharterView, TodoItem, TodoStatus, UpdateGoalPatch, UpdateMcpServerPatch, UpdateSpacePatch, UpdateVaultItemPatch,
   VaultItemView, VaultSnapshot, WikiCreateInput, WikiKind, WikiListResponse, WikiPageResponse, WikiSaveInput, WikiSyncResponse, WorkflowDraft, WorkflowTrace, SavedWorkflowTrace,
@@ -25,16 +25,28 @@ export type {
   DispatchStepStatus,
   DispatchStepView,
   GatewayEvent,
+  HardwareAutopilotReport,
+  HardwareGpuVendor,
+  HardwareMemoryKind,
+  HardwareRecommendation,
+  HardwareSummary,
+  HardwareTier,
   ImportMcpServersInput,
   ImportMcpServersResult,
   LlmPriority,
   LlmQueueEndpointView,
   LlmQueueSnapshot,
+  OllamaInstalledModel,
+  OllamaProbeResult,
+  OllamaProbeStatus,
   PersonalProfileSnapshot,
   PersonalProfileSuggestion,
   QuietDigestBotSummary,
   QuietDigestFlushResponse,
   QuietDigestSummary,
+  RecommendedLocalModel,
+  RecommendedModelReasonCode,
+  RecommendedModelRole,
   ResolveRuleProposalResponse,
   RuleProposalStatus,
   RuleProposalView,
@@ -90,8 +102,8 @@ async function getJson<T>(path: string): Promise<T> {
   return res.json() as Promise<T>
 }
 
-async function getApiJson<T>(path: string): Promise<T> {
-  const res = await request(path)
+async function getApiJson<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await request(path, init)
   if (!res.ok) {
     const data = (await res.json().catch(() => ({}))) as {
       error?: string
@@ -747,6 +759,21 @@ export function fetchQuietDigest(): Promise<QuietDigestSummary> {
 /** 本地模型优先级队列快照（并发上限、各端点运行中与排队中数量） */
 export function fetchLlmQueue(): Promise<LlmQueueSnapshot> {
   return getApiJson<LlmQueueSnapshot>('/api/llm-queue')
+}
+
+/** 本机硬件探测、本机 Ollama 探活与本地模型/并发推荐 */
+export function fetchHardwareAutopilot(opts?: {
+  baseURL?: string
+  refresh?: boolean
+  signal?: AbortSignal
+}): Promise<HardwareAutopilotReport> {
+  const params = new URLSearchParams()
+  const baseURL = opts?.baseURL?.trim()
+  if (baseURL) params.set('baseURL', baseURL)
+  if (opts?.refresh) params.set('refresh', '1')
+  const qs = params.toString()
+  const path = qs ? `/api/hardware/autopilot?${qs}` : '/api/hardware/autopilot'
+  return getApiJson<HardwareAutopilotReport>(path, opts?.signal ? { signal: opts.signal } : undefined)
 }
 
 /** 查询某位同事的后台任务列表（运行中/排队中在前，最新在前） */

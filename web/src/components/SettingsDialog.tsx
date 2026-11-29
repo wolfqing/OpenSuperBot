@@ -1,13 +1,14 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import {
-  ApiError, FieldErrors, SignedOut, downloadBrowser, fetchAbout, fetchDiagnostics, fetchLlmQueue, fetchPersonalProfile, fetchQuietDigest, fetchSettings, fetchSetup, flushQuietDigest, savePersonalProfile, saveSettings, suggestPersonalProfile,
+  ApiError, FieldErrors, SignedOut, downloadBrowser, fetchAbout, fetchDiagnostics, fetchHardwareAutopilot, fetchLlmQueue, fetchPersonalProfile, fetchQuietDigest, fetchSettings, fetchSetup, flushQuietDigest, savePersonalProfile, saveSettings, suggestPersonalProfile,
 } from '../api'
 import { desktopApi, type DesktopInfo } from '../desktop'
 import { useT, type MessageKey } from '../i18n'
 import { errorText } from '../i18n/describe'
 import type {
-  AboutInfo, BrowserStatus, ConnectionsState, FieldError, LlmQueueSnapshot, PersonalProfileSnapshot, PersonalProfileSuggestion, ProviderPreset, QuietDigestSummary, SettingsView, SetupInfo, ThemeSetting,
+  AboutInfo, BrowserStatus, ConnectionsState, FieldError, HardwareAutopilotReport, LlmQueueSnapshot, PersonalProfileSnapshot, PersonalProfileSuggestion, ProviderPreset, QuietDigestSummary, SettingsView, SetupInfo, ThemeSetting,
 } from '../types'
+import { formatHardwareSpec } from './LocalModelAutopilot'
 import { connectionLabel, fieldText, isDefaultConnection } from './ModelsDialog'
 import { BrowserLine, type LanguageSetting } from './SetupWizard'
 import { StartAtLogin } from './StartAtLogin'
@@ -20,9 +21,10 @@ const THEMES: ThemeSetting[] = ['dark', 'light', 'system']
 const LOCAL_LLM_PRESETS = [1, 2, 4, 8] as const
 const DEFAULT_PROFILE_MAX_CHARS = 4_000
 
-function localLlmOptions(current: number): number[] {
+function localLlmOptions(current: number, recommended = 1): number[] {
   const set = new Set<number>(LOCAL_LLM_PRESETS)
   if (Number.isInteger(current) && current > 0) set.add(current)
+  if (Number.isInteger(recommended) && recommended > 0) set.add(recommended)
   return [...[...set].sort((a, b) => a - b), 0]
 }
 
@@ -85,6 +87,7 @@ export function SettingsDialog({ llms, providers, browser, language, onLanguage,
   const [quietEnd, setQuietEnd] = useState('08:00')
   const [quietDigest, setQuietDigest] = useState<QuietDigestSummary | null>(null)
   const [llmQueue, setLlmQueue] = useState<LlmQueueSnapshot | null>(null)
+  const [autopilot, setAutopilot] = useState<HardwareAutopilotReport | null>(null)
   const [delivering, setDelivering] = useState(false)
   const [deliverMessage, setDeliverMessage] = useState<string | null>(null)
   const [deliverError, setDeliverError] = useState<string | null>(null)
@@ -153,14 +156,20 @@ export function SettingsDialog({ llms, providers, browser, language, onLanguage,
         if (err instanceof SignedOut) throw err
         return { ok: false as const, notFound: err instanceof ApiError && err.status === 404 }
       })
+    const autopilotController = new AbortController()
     const profilePromise: Promise<{ ok: true; value: PersonalProfileSnapshot } | { ok: false; notFound: boolean }> = fetchPersonalProfile()
       .then((value) => ({ ok: true as const, value }))
       .catch((err: unknown) => {
         if (err instanceof SignedOut) throw err
         return { ok: false as const, notFound: err instanceof ApiError && err.status === 404 }
       })
-    Promise.all([fetchSettings(), fetchSetup(), fetchAbout(), desktopPromise, digestPromise, queuePromise, profilePromise])
-      .then(([s, su, a, d, qd, lq, prof]) => {
+    const autopilotPromise: Promise<HardwareAutopilotReport | null> = fetchHardwareAutopilot({ signal: autopilotController.signal })
+      .catch((err: unknown) => {
+        if (err instanceof SignedOut) throw err
+        return null
+      })
+    Promise.all([fetchSettings(), fetchSetup(), fetchAbout(), desktopPromise, digestPromise, queuePromise, profilePromise, autopilotPromise])
+      .then(([s, su, a, d, qd, lq, prof, ap]) => {
         if (!live) return
         setSettings(s)
         setMirror(s.values.browserMirror)
@@ -169,6 +178,7 @@ export function SettingsDialog({ llms, providers, browser, language, onLanguage,
         setSetup(su)
         setAbout(a)
         setDesktop(d)
+        setAutopilot(ap)
         if (digestSeq === digestReqSeqRef.current) {
           if (qd.ok) setQuietDigest(qd.value)
           else if (qd.notFound) setQuietDigest(null)
@@ -199,7 +209,10 @@ export function SettingsDialog({ llms, providers, browser, language, onLanguage,
         if (err instanceof SignedOut) onSignedOut()
         else if (live) setLoadError(true)
       })
-    return () => { live = false }
+    return () => {
+      live = false
+      autopilotController.abort()
+    }
   }, [onSignedOut])
 
   const prevProfileTick = useRef(profileTick)
@@ -444,6 +457,17 @@ export function SettingsDialog({ llms, providers, browser, language, onLanguage,
   const savedQuietEnd = settings?.values.quietHoursEnd ?? '08:00'
   const quietDirty = quietStart !== savedQuietStart || quietEnd !== savedQuietEnd
   const localConcurrency = settings?.values.localLlmConcurrency ?? 1
+  const recommendedConcurrency = autopilot?.recommendation.recommendedConcurrency ?? 1
+  const concurrencyOptionLabel = (count: number) => {
+    if (count === 0) return t('settings.localLlm.unlimited')
+    if (recommendedConcurrency === 1) {
+      return count === 1 ? t('settings.localLlm.one') : t('settings.localLlm.option', { count })
+    }
+    if (count === recommendedConcurrency) {
+      return t('settings.localLlm.optionRecommended', { count })
+    }
+    return t('settings.localLlm.option', { count })
+  }
   const llmQueueActive = llmQueue ? llmQueue.endpoints.reduce((sum, ep) => sum + ep.active, 0) : 0
   const llmQueueQueued = llmQueue ? llmQueue.endpoints.reduce((sum, ep) => sum + ep.queued, 0) : 0
   const normalizedProfileLength = profileDraft.replace(/\r\n?/g, '\n').length
@@ -610,17 +634,37 @@ export function SettingsDialog({ llms, providers, browser, language, onLanguage,
                       })
                     }}
                   >
-                    {localLlmOptions(localConcurrency).map((count) => (
+                    {localLlmOptions(localConcurrency, recommendedConcurrency).map((count) => (
                       <option key={count} value={String(count)}>
-                        {count === 1
-                          ? t('settings.localLlm.one')
-                          : count === 0
-                            ? t('settings.localLlm.unlimited')
-                            : t('settings.localLlm.option', { count })}
+                        {concurrencyOptionLabel(count)}
                       </option>
                     ))}
                   </select>
                 </div>
+                {autopilot ? (
+                  <div className="settings-local-llm-autopilot">
+                    <span className="settings-local-llm-autopilot-text">
+                      {t('settings.localLlm.autopilotSummary', {
+                        spec: formatHardwareSpec(autopilot.hardware, t),
+                        count: recommendedConcurrency,
+                      })}
+                    </span>
+                    {localConcurrency !== recommendedConcurrency && !locked('localLlmConcurrency') && !autopilot.localLlm.locked ? (
+                      <button
+                        type="button"
+                        className="settings-local-llm-apply"
+                        disabled={saving}
+                        onClick={() => {
+                          void save({ localLlmConcurrency: recommendedConcurrency }).then((next) => {
+                            if (next) return refreshLlmQueue()
+                          })
+                        }}
+                      >
+                        {t('settings.localLlm.applyRecommended', { count: recommendedConcurrency })}
+                      </button>
+                    ) : null}
+                  </div>
+                ) : null}
                 {llmQueueActive > 0 || llmQueueQueued > 0 ? (
                   <div className="settings-local-llm-status" role="status">
                     {llmQueueQueued > 0

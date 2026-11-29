@@ -2,7 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { I18nProvider } from '../i18n'
-import type { AboutInfo, ConnectionsState, LlmQueueSnapshot, ModelConnection, ProviderPreset, QuietDigestSummary, SettingsView, SetupInfo } from '../types'
+import type { AboutInfo, ConnectionsState, HardwareAutopilotReport, LlmQueueSnapshot, ModelConnection, ProviderPreset, QuietDigestSummary, SettingsView, SetupInfo } from '../types'
 import { SettingsDialog } from './SettingsDialog'
 
 const providers: ProviderPreset[] = [
@@ -1131,5 +1131,148 @@ describe('SettingsDialog', () => {
     rerenderProfileTick(2, 3000)
     await waitFor(() => expect(textarea.value).toBe('Saved from another tab'))
     expect(calls.filter((c) => c.method === 'GET' && c.path === '/api/profile')).toHaveLength(getsAfterSave + 1)
+  })
+
+  it('shows dynamic recommended concurrency from Hardware Autopilot, applies one-click recommendation, and respects env lock', async () => {
+    const highReport: HardwareAutopilotReport = {
+      detectedAt: '2026-11-29T12:00:00.000Z',
+      hardware: {
+        platform: 'darwin',
+        arch: 'arm64',
+        cpuModel: 'Apple M4 Pro',
+        cpuCores: 14,
+        totalRamGiB: 36,
+        memoryKind: 'unified',
+        effectiveVramGiB: 27,
+        gpus: [{ name: 'Apple M4 Pro', vendor: 'apple', vramGiB: null, unified: true }],
+      },
+      ollama: {
+        status: 'running',
+        origin: 'http://localhost:11434',
+        version: '0.13.1',
+        versionWarning: null,
+        installedModels: [],
+      },
+      recommendation: {
+        tier: 'high',
+        preferCloud: false,
+        recommendedConcurrency: 2,
+        primaryModelId: 'qwen3:30b-a3b',
+        models: [],
+      },
+      localLlm: {
+        currentConcurrency: 1,
+        locked: false,
+      },
+    }
+
+    let concurrency = 1
+    let queueSnapshot: LlmQueueSnapshot = { concurrency: 1, endpoints: [] }
+
+    const calls = gateway(view({ localLlmConcurrency: 1 }), {
+      'GET /api/hardware/autopilot': () => ({ body: highReport }),
+      'GET /api/llm-queue': () => ({ body: queueSnapshot }),
+      'PUT /api/settings': (b) => {
+        concurrency = Number(b.localLlmConcurrency)
+        queueSnapshot = {
+          concurrency,
+          endpoints: [
+            {
+              key: 'local:loopback:11434',
+              active: 2,
+              queued: 0,
+              byPriority: { interactive: 2, background: 0, routine: 0, low: 0 },
+            },
+          ],
+        }
+        return { body: view({ localLlmConcurrency: concurrency }, { localLlmConcurrency: 'saved' }) }
+      },
+    })
+
+    const user = userEvent.setup()
+    show()
+
+    const select = (await screen.findByLabelText('Local model concurrency')) as HTMLSelectElement
+    expect(Array.from(select.options).map((o) => o.textContent)).toEqual([
+      '1 concurrent',
+      '2 concurrent (Recommended)',
+      '4 concurrent',
+      '8 concurrent',
+      'Unlimited',
+    ])
+    expect(screen.getByText('This machine: Apple M4 Pro · 36 GB unified memory · Recommended concurrency: 2')).toBeInTheDocument()
+
+    const applyBtn = screen.getByRole('button', { name: 'Apply recommended (2)' })
+    await user.click(applyBtn)
+
+    await waitFor(() => {
+      expect(calls).toContainEqual({
+        method: 'PUT',
+        path: '/api/settings',
+        body: { localLlmConcurrency: 2 },
+      })
+    })
+    await waitFor(() => {
+      expect(calls.filter((c) => c.method === 'GET' && c.path === '/api/llm-queue').length).toBe(2)
+    })
+    expect(select.value).toBe('2')
+    expect(screen.queryByRole('button', { name: 'Apply recommended (2)' })).toBeNull()
+    expect(await screen.findByText('Local queue: 2 active')).toBeInTheDocument()
+
+    // Env-locked concurrency hides the Apply button and keeps selector disabled (workstation tier -> 4)
+    cleanup()
+    const workstationReport: HardwareAutopilotReport = {
+      ...highReport,
+      hardware: {
+        platform: 'linux',
+        arch: 'x64',
+        cpuModel: 'AMD EPYC',
+        cpuCores: 32,
+        totalRamGiB: 128,
+        memoryKind: 'discrete_gpu',
+        effectiveVramGiB: 48,
+        gpus: [{ name: 'NVIDIA RTX 6000 Ada', vendor: 'nvidia', vramGiB: 48, unified: false }],
+      },
+      recommendation: {
+        ...highReport.recommendation,
+        tier: 'workstation',
+        recommendedConcurrency: 4,
+      },
+      localLlm: {
+        currentConcurrency: 1,
+        locked: true,
+      },
+    }
+    gateway(view({ localLlmConcurrency: 1 }, { localLlmConcurrency: 'env' }), {
+      'GET /api/hardware/autopilot': () => ({ body: workstationReport }),
+    })
+    show({ lang: 'zh-CN' })
+
+    const zhSelect = (await screen.findByLabelText('本地模型并发上限')) as HTMLSelectElement
+    expect(zhSelect).toBeDisabled()
+    expect(Array.from(zhSelect.options).map((o) => o.textContent)).toEqual([
+      '1 并发',
+      '2 并发',
+      '4 并发（推荐）',
+      '8 并发',
+      '不限制',
+    ])
+    expect(screen.getByText('本机探测：NVIDIA RTX 6000 Ada · 48 GB 显存 · 推荐并发：4')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /应用推荐并发/ })).toBeNull()
+  })
+
+  it('falls back silently on 404 from /api/hardware/autopilot and calls onSignedOut on 401', async () => {
+    gateway(view({ localLlmConcurrency: 1 }))
+    show()
+    const select = (await screen.findByLabelText('Local model concurrency')) as HTMLSelectElement
+    expect(select.options[0]!.textContent).toBe('1 (Recommended)')
+    expect(screen.queryByText(/This machine:/)).toBeNull()
+
+    cleanup()
+    gateway(view(), {
+      'GET /api/hardware/autopilot': () => ({ status: 401, body: { error: 'unauthorized' } }),
+    })
+    const p = show()
+    await waitFor(() => expect(p.onSignedOut).toHaveBeenCalledTimes(1))
   })
 })

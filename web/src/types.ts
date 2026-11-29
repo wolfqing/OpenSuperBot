@@ -1530,3 +1530,89 @@ export type PersonalProfileSuggestion = {
   hasChanges: boolean
   sampledMessages: number
 }
+
+export type HardwareMemoryKind = 'unified' | 'discrete_gpu' | 'cpu_only'
+
+export type HardwareGpuVendor = 'apple' | 'nvidia' | 'amd' | 'unknown'
+
+export type HardwareTier =
+  | 'cloud_recommended'
+  | 'entry'
+  | 'balanced'
+  | 'high'
+  | 'workstation'
+
+export type HardwareSummary = {
+  platform: string
+  arch: string
+  cpuModel: string
+  cpuCores: number
+  totalRamGiB: number
+  memoryKind: HardwareMemoryKind
+  effectiveVramGiB: number | null
+  gpus: Array<{
+    name: string
+    vendor: HardwareGpuVendor
+    vramGiB: number | null
+    unified: boolean
+  }>
+}
+
+export type OllamaInstalledModel = {
+  name: string
+  sizeBytes: number | null
+  parameterSize: string | null
+  quantization: string | null
+  family: string | null
+}
+
+export type OllamaProbeStatus = 'running' | 'unreachable' | 'remote_skipped'
+
+export type OllamaProbeResult = {
+  status: OllamaProbeStatus
+  origin: string | null
+  version: string | null
+  versionWarning: 'upgrade_for_vision_tools' | null
+  installedModels: OllamaInstalledModel[]
+}
+
+export type RecommendedModelRole = 'primary' | 'vision' | 'fast' | 'quality'
+
+export type RecommendedModelReasonCode =
+  | 'balanced_vision_tools'
+  | 'lightweight_fallback'
+  | 'entry_text_tools'
+  | 'fast_text_tools'
+  | 'strong_text_tools'
+  | 'fast_moe_tools'
+  | 'flagship_local_tools'
+
+export type RecommendedLocalModel = {
+  id: string
+  role: RecommendedModelRole
+  vision: boolean
+  approxSizeGiB: number
+  installed: boolean
+  installedName: string | null
+  pullCommand: string
+  reasonCode: RecommendedModelReasonCode
+}
+
+export type HardwareRecommendation = {
+  tier: HardwareTier
+  preferCloud: boolean
+  recommendedConcurrency: number
+  primaryModelId: string
+  models: RecommendedLocalModel[]
+}
+
+export type HardwareAutopilotReport = {
+  detectedAt: string
+  hardware: HardwareSummary
+  ollama: OllamaProbeResult
+  recommendation: HardwareRecommendation
+  localLlm: {
+    currentConcurrency: number
+    locked: boolean
+  }
+}

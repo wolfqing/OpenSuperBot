@@ -1790,6 +1790,43 @@ button.question-option:hover, .question-option.chosen {
   font-weight: 500;
   font-variant-numeric: tabular-nums;
 }
+.settings-local-llm-autopilot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  padding: 6px 9px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-subtle);
+  font-size: 12px;
+  color: var(--text-dim);
+}
+.settings-local-llm-autopilot-text {
+  line-height: 1.45;
+  min-width: 0;
+}
+.settings-local-llm-apply {
+  padding: 4px 9px;
+  border: 1px solid color-mix(in srgb, var(--blue) 42%, transparent);
+  border-radius: var(--r-sm);
+  background: color-mix(in srgb, var(--blue) 10%, transparent);
+  color: var(--blue);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background var(--t-fast), border-color var(--t-fast);
+}
+.settings-local-llm-apply:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--blue) 18%, transparent);
+  border-color: var(--blue);
+}
+.settings-local-llm-apply:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
 .settings-choices { border: 0; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 7px; }
 .settings-choices legend { padding: 0; margin-bottom: 4px; font-size: 12px; }
 .settings-choice { display: flex; align-items: flex-start; gap: 8px; cursor: pointer; font-size: 13px; }
@@ -5642,4 +5679,345 @@ li:hover .space-row-delete,
 .team-charter-save-btn:disabled {
   opacity: 0.45;
   cursor: default;
+}
+
+/* ── 本机硬件探测与本地模型推荐（Model Autopilot） ──────────────────── */
+.autopilot-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 11px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-md);
+  background: var(--bg-raised);
+  box-shadow: var(--highlight-top);
+}
+.autopilot-card.compact {
+  padding: 9px 10px;
+  gap: 7px;
+}
+.autopilot-loading {
+  font-size: 12px;
+  color: var(--text-faint);
+}
+.autopilot-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-dim);
+}
+.autopilot-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+.autopilot-head-main {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.autopilot-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.autopilot-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+}
+.autopilot-spec {
+  font-size: 12px;
+  color: var(--text-dim);
+  line-height: 1.4;
+  word-break: break-word;
+}
+.autopilot-tier {
+  font-size: 10.5px;
+  font-weight: 500;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-subtle);
+  color: var(--text-dim);
+}
+.autopilot-tier.tier-cloud_recommended {
+  color: var(--amber);
+  border-color: color-mix(in srgb, var(--amber) 42%, transparent);
+  background: color-mix(in srgb, var(--amber) 10%, transparent);
+}
+.autopilot-tier.tier-balanced,
+.autopilot-tier.tier-high {
+  color: var(--blue);
+  border-color: color-mix(in srgb, var(--blue) 42%, transparent);
+  background: color-mix(in srgb, var(--blue) 10%, transparent);
+}
+.autopilot-tier.tier-workstation {
+  color: var(--green);
+  border-color: color-mix(in srgb, var(--green) 42%, transparent);
+  background: color-mix(in srgb, var(--green) 10%, transparent);
+}
+.autopilot-status {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-dim);
+}
+.autopilot-status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  margin-top: 5px;
+  flex-shrink: 0;
+  background: var(--text-faint);
+}
+.autopilot-status.ok {
+  color: var(--green);
+}
+.autopilot-status.ok .autopilot-status-dot {
+  background: var(--green);
+}
+.autopilot-status.warn {
+  color: var(--text-dim);
+}
+.autopilot-status.warn .autopilot-status-dot {
+  background: var(--amber);
+}
+.autopilot-status.info {
+  color: var(--text-dim);
+}
+.autopilot-status.info .autopilot-status-dot {
+  background: var(--blue);
+}
+.autopilot-warning {
+  padding: 6px 9px;
+  border-radius: var(--r-sm);
+  border: 1px solid color-mix(in srgb, var(--amber) 40%, transparent);
+  background: color-mix(in srgb, var(--amber) 10%, transparent);
+  color: var(--amber);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+.autopilot-cloud-note {
+  padding: 6px 9px;
+  border-radius: var(--r-sm);
+  border: 1px solid color-mix(in srgb, var(--blue) 30%, transparent);
+  background: color-mix(in srgb, var(--blue) 8%, transparent);
+  color: var(--text-dim);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+.autopilot-meta-line {
+  font-size: 11.5px;
+  color: var(--text-faint);
+}
+.autopilot-models {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.autopilot-model-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 9px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--bg-card);
+  transition: border-color var(--t-fast), background var(--t-fast);
+}
+.autopilot-card.compact .autopilot-model-row {
+  padding: 6px 8px;
+}
+.autopilot-model-row.selected {
+  border-color: color-mix(in srgb, var(--blue) 52%, transparent);
+  background: color-mix(in srgb, var(--blue) 8%, var(--bg-card));
+}
+.autopilot-model-main {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+}
+.autopilot-model-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 180px;
+}
+.autopilot-model-top {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.autopilot-model-id {
+  font-family: var(--mono);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+}
+.autopilot-model-reason {
+  font-size: 11.5px;
+  color: var(--text-faint);
+  line-height: 1.4;
+}
+.autopilot-pill {
+  font-size: 10px;
+  font-weight: 500;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  color: var(--text-dim);
+  background: var(--bg-subtle);
+}
+.autopilot-pill.vision {
+  color: var(--blue);
+  border-color: color-mix(in srgb, var(--blue) 38%, transparent);
+  background: color-mix(in srgb, var(--blue) 10%, transparent);
+}
+.autopilot-pill.installed {
+  color: var(--green);
+  border-color: color-mix(in srgb, var(--green) 40%, transparent);
+  background: color-mix(in srgb, var(--green) 11%, transparent);
+}
+.autopilot-size {
+  font-size: 11px;
+  color: var(--text-faint);
+  font-variant-numeric: tabular-nums;
+}
+.autopilot-model-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.autopilot-btn {
+  padding: 4px 9px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background var(--t-fast), border-color var(--t-fast), color var(--t-fast);
+}
+.autopilot-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: var(--border-focus);
+}
+.autopilot-btn:disabled {
+  opacity: 0.48;
+  cursor: default;
+}
+.autopilot-btn.primary {
+  background: var(--accent);
+  color: var(--accent-fg);
+  border-color: var(--accent);
+}
+.autopilot-btn.primary:hover:not(:disabled) {
+  background: var(--accent-hover);
+}
+.autopilot-btn.selected {
+  color: var(--blue);
+  border-color: color-mix(in srgb, var(--blue) 52%, transparent);
+  background: color-mix(in srgb, var(--blue) 12%, transparent);
+}
+.autopilot-btn.subtle {
+  color: var(--text-dim);
+}
+.autopilot-pull-fallback {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: var(--r-sm);
+  background: var(--bg-inset);
+  border: 1px solid var(--border);
+  font-size: 11.5px;
+  color: var(--text-dim);
+}
+.autopilot-pull-fallback code {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--text);
+  user-select: all;
+}
+.autopilot-other {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding-top: 2px;
+}
+.autopilot-other-label {
+  font-size: 11.5px;
+  color: var(--text-faint);
+}
+.autopilot-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+.autopilot-chip {
+  padding: 3px 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  background: var(--bg-subtle);
+  color: var(--text-dim);
+  font-family: var(--mono);
+  font-size: 11px;
+  cursor: pointer;
+  transition: background var(--t-fast), border-color var(--t-fast), color var(--t-fast);
+}
+.autopilot-chip:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: var(--border-focus);
+  color: var(--text);
+}
+.autopilot-chip.selected {
+  color: var(--blue);
+  border-color: color-mix(in srgb, var(--blue) 52%, transparent);
+  background: color-mix(in srgb, var(--blue) 12%, transparent);
+}
+.autopilot-chip:disabled {
+  opacity: 0.48;
+  cursor: default;
+}
+.autopilot-other-more {
+  font-size: 11px;
+  color: var(--text-faint);
+  padding: 0 3px;
+}
+.setup-ollama-test-model {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-dim);
+}
+.setup-ollama-test-model code {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--text);
+  padding: 1px 6px;
+  border-radius: var(--r-sm);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+}
+.setup-autopilot-concurrency {
+  margin-top: 2px;
 }

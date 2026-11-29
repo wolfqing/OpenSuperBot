@@ -4,6 +4,7 @@ import type { Config } from './config.js'
 import type { Db } from './db.js'
 import { MAIN, mainConnection, resetBotModels } from './connections.js'
 import { buildDiagnosticsBundle } from './diagnostics.js'
+import { createHardwareAutopilot, type HardwareAutopilot } from './hardware-probe.js'
 import { checkConnection, listModels } from './llm-check.js'
 import { PROVIDERS, providerById } from './providers.js'
 import {
@@ -20,6 +21,7 @@ export type SettingsDeps = {
   onSettingsSaved?: (before: Settings, after: Settings) => void | Promise<void>
   getBrowserStatus?: () => string
   getLlmQueueSnapshot?: () => { maxConcurrency: number; active: number; queued: number } | null
+  hardwareAutopilot?: HardwareAutopilot
 }
 
 /** 只在启动时读一次的设置，改了要重启网关（浏览器镜像下载前现读，不在其列） */
@@ -31,6 +33,10 @@ export function mountSettings(app: Hono, deps: SettingsDeps & { db: Db; /** 启�
   const { db, env, startedWith } = deps
   const dataDir = startedWith.dataDir
   const now = () => currentConfig(startedWith, env, db)
+  const hardwareAutopilot = deps.hardwareAutopilot ?? createHardwareAutopilot({
+    env,
+    ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
+  })
 
   // 启动时 auto 已经落到了本机，再改成 local，重启了也还是本机——不催重启
   const alreadyRunning = (k: (typeof RESTART_KEYS)[number], v: string) => k === 'computers' && v === deps.runningKind
@@ -72,6 +78,24 @@ export function mountSettings(app: Hono, deps: SettingsDeps & { db: Db; /** 启�
     ...(deps.getLlmQueueSnapshot ? { getLlmQueueSnapshot: deps.getLlmQueueSnapshot } : {}),
   })))
   app.get('/api/settings/providers', (c) => c.json(PROVIDERS))
+
+  app.get('/api/hardware/autopilot', async (c) => {
+    const baseURL = c.req.query('baseURL')
+    const refreshRaw = c.req.query('refresh')
+    const refresh = refreshRaw === '1' || refreshRaw === 'true'
+    const { values } = resolveSettings(env, readSavedSettings(db))
+    const locked = lockedKeys(env).has('localLlmConcurrency')
+    const result = await hardwareAutopilot.detect({
+      ...(baseURL !== undefined ? { baseURL } : {}),
+      refresh,
+      localLlm: {
+        currentConcurrency: values.localLlmConcurrency,
+        locked,
+      },
+    })
+    if (!result.ok) return c.json({ error: result.code }, 400)
+    return c.json(result.report)
+  })
 
   app.put('/api/settings', async (c) => {
     const body = await c.req.json().catch(() => null)

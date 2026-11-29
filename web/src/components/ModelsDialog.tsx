@@ -4,6 +4,7 @@ import { useT, type MessageKey, type T } from '../i18n'
 import type { CheckResult, ConnectionsState, FieldError, LlmApi, ModelConnection, ProviderPreset } from '../types'
 import { ConfirmDialog, useEscape } from './ConfirmDialog'
 import { PlusIcon, XIcon } from './Icons'
+import { LocalModelAutopilot } from './LocalModelAutopilot'
 
 type Roster = Record<string, { name: string; emoji: string }>
 
@@ -369,6 +370,23 @@ export function ConnectionForm({ initial, providers, onSaved, onSignedOut, onCan
         <input value={draft.baseURL} disabled={locked.has('baseURL')} spellCheck={false} onChange={(e) => setDraft({ ...draft, baseURL: e.target.value })} />
         {err('baseURL')}
       </label>
+      {draft.provider === 'ollama' ? (
+        <LocalModelAutopilot
+          mode="compact"
+          baseURL={draft.baseURL}
+          selectedModel={draft.model}
+          disabled={saving}
+          onSignedOut={onSignedOut}
+          onSelectModel={(id, vision) => {
+            setDraft((d) => ({
+              ...d,
+              ...(locked.has('model') ? {} : { model: id }),
+              ...(!locked.has('vision') && vision !== undefined ? { vision } : {}),
+            }))
+            setCheck(undefined)
+          }}
+        />
+      ) : null}
       {isCustom && !initial?.builtIn ? (
         <label>
           {label('models.form.api', 'api')}
