@@ -12,6 +12,9 @@ export type LocalModelAutopilotProps = {
   baseURL?: string
   selectedModel?: string
   disabled?: boolean
+  selectionDisabled?: boolean
+  initialReport?: HardwareAutopilotReport | null
+  initialBaseURL?: string
   onReport?: (report: HardwareAutopilotReport | null) => void
   onSelectModel?: (modelId: string, vision?: boolean) => void
   onSignedOut?: () => void
@@ -51,13 +54,20 @@ export function LocalModelAutopilot({
   baseURL,
   selectedModel,
   disabled = false,
+  selectionDisabled = false,
+  initialReport,
+  initialBaseURL,
   onReport,
   onSelectModel,
   onSignedOut,
 }: LocalModelAutopilotProps) {
   const t = useT()
-  const [report, setReport] = useState<HardwareAutopilotReport | null>(null)
-  const [loading, setLoading] = useState(true)
+  const trimmedBaseURL = baseURL?.trim() ?? ''
+  const hasWarmInitial = Boolean(initialReport) && (initialBaseURL?.trim() ?? '') === trimmedBaseURL
+  const warmInitialReport = hasWarmInitial ? (initialReport ?? null) : null
+
+  const [report, setReport] = useState<HardwareAutopilotReport | null>(warmInitialReport)
+  const [loading, setLoading] = useState(!hasWarmInitial)
   const [refreshing, setRefreshing] = useState(false)
   const [unsupported, setUnsupported] = useState(false)
   const [error, setError] = useState(false)
@@ -68,8 +78,9 @@ export function LocalModelAutopilot({
   const requestSeqRef = useRef(0)
   const abortRef = useRef<AbortController | null>(null)
   const unsupportedRef = useRef(false)
-  const reportRef = useRef<HardwareAutopilotReport | null>(null)
-  const lastBaseURLRef = useRef<string | undefined>(undefined)
+  const reportRef = useRef<HardwareAutopilotReport | null>(warmInitialReport)
+  const lastBaseURLRef = useRef<string | undefined>(hasWarmInitial ? trimmedBaseURL : undefined)
+  const warmInitialUrlRef = useRef<string | null>(hasWarmInitial ? trimmedBaseURL : null)
   const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const onReportRef = useRef(onReport)
   const onSignedOutRef = useRef(onSignedOut)
@@ -78,9 +89,8 @@ export function LocalModelAutopilot({
   onReportRef.current = onReport
   onSignedOutRef.current = onSignedOut
 
-  const trimmedBaseURL = baseURL?.trim() ?? ''
-
   const runFetch = (url: string, refresh: boolean) => {
+    warmInitialUrlRef.current = null
     abortRef.current?.abort()
     const controller = new AbortController()
     abortRef.current = controller
@@ -127,7 +137,7 @@ export function LocalModelAutopilot({
       })
       .finally(() => {
         if (abortRef.current === controller) abortRef.current = null
-        if (!mountedRef.current || seq !== requestSeqRef.current) return
+        if (!mountedRef.current || controller.signal.aborted || seq !== requestSeqRef.current) return
         setLoading(false)
         setRefreshing(false)
       })
@@ -148,6 +158,11 @@ export function LocalModelAutopilot({
 
   useEffect(() => {
     if (unsupportedRef.current) return
+    if (warmInitialUrlRef.current !== null && trimmedBaseURL === warmInitialUrlRef.current) {
+      lastBaseURLRef.current = trimmedBaseURL
+      return
+    }
+    warmInitialUrlRef.current = null
     const isInitial = lastBaseURLRef.current === undefined || lastBaseURLRef.current === trimmedBaseURL
     lastBaseURLRef.current = trimmedBaseURL
     if (isInitial) {
@@ -210,7 +225,7 @@ export function LocalModelAutopilot({
           <button
             type="button"
             className="autopilot-btn subtle"
-            disabled={disabled || refreshing}
+            disabled={disabled || loading || refreshing}
             onClick={() => runFetch(trimmedBaseURL, true)}
           >
             {t('autopilot.retry')}
@@ -252,7 +267,7 @@ export function LocalModelAutopilot({
         <button
           type="button"
           className="autopilot-btn subtle autopilot-refresh"
-          disabled={disabled || refreshing}
+          disabled={disabled || loading || refreshing}
           onClick={() => runFetch(trimmedBaseURL, true)}
         >
           {refreshing ? t('autopilot.refreshing') : t('autopilot.refresh')}
@@ -295,7 +310,7 @@ export function LocalModelAutopilot({
         </div>
       ) : null}
 
-      {mode === 'wizard' && report.recommendation.recommendedConcurrency > 1 ? (
+      {mode === 'wizard' && report.ollama.status !== 'remote_skipped' && report.recommendation.recommendedConcurrency > 1 ? (
         <div className="autopilot-meta-line">
           {t('autopilot.concurrencyHint', { count: report.recommendation.recommendedConcurrency })}
         </div>
@@ -328,8 +343,11 @@ export function LocalModelAutopilot({
                     type="button"
                     className={`autopilot-btn${isSelected ? ' selected' : m.installed ? ' primary' : ''}`}
                     aria-pressed={isSelected}
-                    disabled={disabled}
-                    onClick={() => onSelectModel?.(targetId, m.vision)}
+                    disabled={disabled || selectionDisabled}
+                    onClick={() => {
+                      if (disabled || selectionDisabled) return
+                      onSelectModel?.(targetId, m.vision)
+                    }}
                   >
                     {isSelected ? t('autopilot.selected') : t('autopilot.useModel')}
                   </button>
@@ -368,8 +386,11 @@ export function LocalModelAutopilot({
                   type="button"
                   className={`autopilot-chip${isSelected ? ' selected' : ''}`}
                   aria-pressed={isSelected}
-                  disabled={disabled}
-                  onClick={() => onSelectModel?.(m.name, undefined)}
+                  disabled={disabled || selectionDisabled}
+                  onClick={() => {
+                    if (disabled || selectionDisabled) return
+                    onSelectModel?.(m.name, undefined)
+                  }}
                 >
                   {m.name}
                 </button>

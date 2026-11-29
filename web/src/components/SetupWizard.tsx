@@ -59,6 +59,7 @@ export function SetupWizard({ setup, providers, main, browser, language, onLangu
   const [model, setModel] = useState('')
   const [visionOverride, setVisionOverride] = useState<boolean | undefined>(undefined)
   const [autopilotReport, setAutopilotReport] = useState<HardwareAutopilotReport | null>(null)
+  const [autopilotBaseURL, setAutopilotBaseURL] = useState('')
   const [applyRecommendedConcurrency, setApplyRecommendedConcurrency] = useState(true)
   const [planOk, setPlanOk] = useState(false)
   const [check, setCheck] = useState<CheckResult | 'testing' | undefined>()
@@ -68,6 +69,7 @@ export function SetupWizard({ setup, providers, main, browser, language, onLangu
   const [errors, setErrors] = useState<FieldError[]>([])
   const [busy, setBusy] = useState(false)
 
+  const mainLocked = new Set(main?.locked ?? [])
   const preset = providers.find((p) => p.id === providerId)
   const isCustom = providerId === 'custom'
   const isOllama = preset?.id === 'ollama'
@@ -79,6 +81,8 @@ export function SetupWizard({ setup, providers, main, browser, language, onLangu
   const recommendedConcurrency = autopilotReport?.recommendation.recommendedConcurrency ?? 1
   const canOfferConcurrency = isOllama
     && Boolean(autopilotReport)
+    && autopilotBaseURL === baseURL.trim()
+    && autopilotReport!.ollama.status !== 'remote_skipped'
     && recommendedConcurrency > 1
     && !autopilotReport!.localLlm.locked
     && autopilotReport!.localLlm.currentConcurrency !== recommendedConcurrency
@@ -102,12 +106,13 @@ export function SetupWizard({ setup, providers, main, browser, language, onLangu
     // 换了服务商：刚粘的 key 一起清掉，一家的 key 绝不带去另一家
     setProviderId(p.id)
     setApiKey('')
-    // 选回默认连接现在那一家：地址和模型照它现在的（演示模式的 stub 除外）
+    // 选回默认连接现在那一家：地址和模型照它现在的（演示模式的 stub 除外）；环境变量锁定的字段保持原样
     const same = main && main.provider === p.id
-    setBaseURL(same ? main.baseURL : p.baseURL)
-    setModel(same && main.model !== 'stub' ? main.model : p.defaultModel)
+    setBaseURL(main && mainLocked.has('baseURL') ? main.baseURL : same ? main.baseURL : p.baseURL)
+    setModel(main && mainLocked.has('model') ? main.model : same && main.model !== 'stub' ? main.model : p.defaultModel)
     setVisionOverride(undefined)
     setAutopilotReport(null)
+    setAutopilotBaseURL('')
     setApplyRecommendedConcurrency(true)
     setPlanOk(false)
     setCheck(undefined)
@@ -115,9 +120,15 @@ export function SetupWizard({ setup, providers, main, browser, language, onLangu
     go('key')
   }
 
+  const handleAutopilotReport = (next: HardwareAutopilotReport | null) => {
+    setAutopilotReport(next)
+    setAutopilotBaseURL(next ? baseURL.trim() : '')
+  }
+
   const selectAutopilotModel = (id: string, vision?: boolean) => {
+    if (mainLocked.has('model')) return
     setModel(id)
-    setVisionOverride(vision)
+    setVisionOverride(mainLocked.has('vision') ? undefined : vision)
     setCheck(undefined)
   }
 
@@ -126,8 +137,19 @@ export function SetupWizard({ setup, providers, main, browser, language, onLangu
     ...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
     ...(showAddress ? { baseURL: baseURL.trim() } : {}),
     model: m.trim(),
-    ...(visionOverride !== undefined ? { vision: visionOverride } : {}),
+    ...(visionOverride !== undefined && !mainLocked.has('vision') ? { vision: visionOverride } : {}),
   })
+
+  /** 写入默认连接时绝不发环境变量锁定的字段，防止重开向导遇到 400 locked */
+  const saveFields = (m: string): ConnectionFields => {
+    const out: ConnectionFields = {}
+    if (!mainLocked.has('provider')) out.provider = providerId
+    if (!mainLocked.has('apiKey') && apiKey.trim()) out.apiKey = apiKey.trim()
+    if (!mainLocked.has('baseURL') && showAddress) out.baseURL = baseURL.trim()
+    if (!mainLocked.has('model')) out.model = m.trim()
+    if (!mainLocked.has('vision') && visionOverride !== undefined) out.vision = visionOverride
+    return out
+  }
 
   /** 测一次；通了返回 true */
   const runTest = async (m: string): Promise<boolean> => {
@@ -156,7 +178,7 @@ export function SetupWizard({ setup, providers, main, browser, language, onLangu
     if (model.trim() !== testedModel && !(await runTest(model))) return
     setBusy(true)
     try {
-      onConnections(await updateConnection(MAIN, fields(model)))
+      onConnections(await updateConnection(MAIN, saveFields(model)))
       if (canOfferConcurrency && applyRecommendedConcurrency) {
         await saveSettings({ localLlmConcurrency: recommendedConcurrency }).catch(() => {})
       }
@@ -296,7 +318,7 @@ export function SetupWizard({ setup, providers, main, browser, language, onLangu
             {isCustom ? (
               <label>
                 <span className="conn-label">{t('models.form.model')}</span>
-                <input value={model} spellCheck={false} onChange={(e) => { setModel(e.target.value); setCheck(undefined) }} />
+                <input value={model} spellCheck={false} disabled={mainLocked.has('model')} onChange={(e) => { setModel(e.target.value); setCheck(undefined) }} />
               </label>
             ) : null}
             {isOllama ? (
@@ -306,7 +328,10 @@ export function SetupWizard({ setup, providers, main, browser, language, onLangu
                   baseURL={baseURL}
                   selectedModel={model}
                   disabled={check === 'testing'}
-                  onReport={setAutopilotReport}
+                  selectionDisabled={mainLocked.has('model')}
+                  initialReport={autopilotReport}
+                  initialBaseURL={autopilotBaseURL}
+                  onReport={handleAutopilotReport}
                   onSelectModel={selectAutopilotModel}
                 />
                 {autopilotReport ? (
@@ -345,7 +370,7 @@ export function SetupWizard({ setup, providers, main, browser, language, onLangu
             </p>
             <label>
               <span className="conn-label">{t('models.form.model')}</span>
-              <input value={model} list="setup-models" spellCheck={false} onChange={(e) => { setModel(e.target.value); setVisionOverride(undefined) }} />
+              <input value={model} list="setup-models" spellCheck={false} disabled={mainLocked.has('model')} onChange={(e) => { setModel(e.target.value); setVisionOverride(undefined) }} />
               <datalist id="setup-models">{models.map((m) => <option key={m} value={m} />)}</datalist>
             </label>
             {models.length ? <p className="setup-hint">{t('setup.model.listed', { count: models.length })}</p> : null}
@@ -355,7 +380,10 @@ export function SetupWizard({ setup, providers, main, browser, language, onLangu
                 baseURL={baseURL}
                 selectedModel={model}
                 disabled={busy || check === 'testing'}
-                onReport={setAutopilotReport}
+                selectionDisabled={mainLocked.has('model')}
+                initialReport={autopilotReport}
+                initialBaseURL={autopilotBaseURL}
+                onReport={handleAutopilotReport}
                 onSelectModel={selectAutopilotModel}
               />
             ) : null}

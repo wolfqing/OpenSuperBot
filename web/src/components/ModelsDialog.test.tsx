@@ -288,9 +288,131 @@ describe('ModelsDialog', () => {
     expect(lockedVisionBox).toBeDisabled()
     expect(lockedVisionBox).toBeChecked()
 
-    await userEvent.click(screen.getAllByRole('button', { name: 'Use' })[0]!)
+    for (const btn of screen.getAllByRole('button', { name: 'Use' })) {
+      expect(btn).toBeDisabled()
+    }
+    expect(screen.getByRole('button', { name: 'Re-check' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'Copy pull command' })).toBeEnabled()
     expect(screen.getByDisplayValue('pinned-model:latest')).toBeInTheDocument()
     expect(lockedVisionBox).toBeChecked()
+  })
+
+  it('keeps vision and check status intact and disables Autopilot model selection when only model is locked', async () => {
+    const ollamaPreset: ProviderPreset = {
+      id: 'ollama',
+      name: 'Ollama',
+      region: 'local',
+      api: 'chat',
+      baseURL: 'http://localhost:11434/v1',
+      needsKey: false,
+      keyUrl: '',
+      defaultModel: 'qwen3-vl:8b',
+      vision: true,
+      docsUrl: '',
+    }
+    const autopilotReport: HardwareAutopilotReport = {
+      detectedAt: '2026-11-29T12:00:00.000Z',
+      hardware: {
+        platform: 'darwin',
+        arch: 'arm64',
+        cpuModel: 'Apple M3 Max',
+        cpuCores: 16,
+        totalRamGiB: 64,
+        memoryKind: 'unified',
+        effectiveVramGiB: 48,
+        gpus: [{ name: 'Apple M3 Max', vendor: 'apple', vramGiB: null, unified: true }],
+      },
+      ollama: {
+        status: 'running',
+        origin: 'http://localhost:11434',
+        version: '0.13.0',
+        versionWarning: null,
+        installedModels: [
+          { name: 'qwen3:32b', sizeBytes: 20_000_000_000, parameterSize: '32B', quantization: 'Q4_K_M', family: 'qwen3' },
+          { name: 'llama3.2:3b', sizeBytes: 2_000_000_000, parameterSize: '3B', quantization: 'Q4_K_M', family: 'llama' },
+        ],
+      },
+      recommendation: {
+        tier: 'workstation',
+        preferCloud: false,
+        recommendedConcurrency: 4,
+        primaryModelId: 'qwen3:32b',
+        models: [
+          {
+            id: 'qwen3:32b',
+            role: 'primary',
+            vision: false,
+            approxSizeGiB: 20,
+            installed: true,
+            installedName: 'qwen3:32b',
+            pullCommand: 'ollama pull qwen3:32b',
+            reasonCode: 'flagship_local_tools',
+          },
+          {
+            id: 'qwen3-vl:8b',
+            role: 'vision',
+            vision: true,
+            approxSizeGiB: 6.1,
+            installed: false,
+            installedName: null,
+            pullCommand: 'ollama pull qwen3-vl:8b',
+            reasonCode: 'balanced_vision_tools',
+          },
+        ],
+      },
+      localLlm: { currentConcurrency: 1, locked: false },
+    }
+    const lockedModelOnly: ModelConnection = {
+      id: 'main',
+      name: 'Ollama',
+      provider: 'ollama',
+      api: 'chat',
+      baseURL: 'http://localhost:11434/v1',
+      model: 'pinned-model:latest',
+      vision: true,
+      builtIn: true,
+      key: { set: false, masked: '', source: 'none' },
+      locked: ['model'],
+    }
+    mockFetch({
+      'GET /api/hardware/autopilot?baseURL=http%3A%2F%2Flocalhost%3A11434%2Fv1': () => ({ body: autopilotReport }),
+      'POST /api/connections/test': () => ({ body: { ok: true, models: ['pinned-model:latest'], modelListed: true } }),
+    })
+
+    render(
+      <ModelsDialog
+        state={{ connections: [lockedModelOnly], bots: { chief: { connectionId: 'main', model: null } } }}
+        providers={[...providers, ollamaPreset]}
+        roster={roster}
+        onChange={() => {}}
+        onClose={() => {}}
+      />,
+    )
+
+    const card = screen.getByText('Used by Chief').closest('.conn-card') as HTMLElement
+    await userEvent.click(within(card).getByRole('button', { name: 'Edit' }))
+    expect(await screen.findByText('Apple M3 Max · 64 GB unified memory')).toBeInTheDocument()
+
+    // Populate check status first so we can prove selection never clears it
+    await userEvent.click(screen.getByRole('button', { name: 'Test' }))
+    expect(await screen.findByText(/pinned-model:latest is available/)).toBeInTheDocument()
+
+    const visionBox = screen.getByLabelText(/Show it screenshots/) as HTMLInputElement
+    expect(visionBox).toBeEnabled()
+    expect(visionBox).toBeChecked()
+
+    for (const btn of screen.getAllByRole('button', { name: 'Use' })) {
+      expect(btn).toBeDisabled()
+    }
+    expect(screen.getByRole('button', { name: 'llama3.2:3b' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Re-check' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'Copy pull command' })).toBeEnabled()
+
+    // Attempting click on disabled Use button leaves model, unlocked vision, and check status untouched
+    await userEvent.click(screen.getAllByRole('button', { name: 'Use' })[0]!)
+    expect(screen.getByDisplayValue('pinned-model:latest')).toBeInTheDocument()
+    expect(visionBox).toBeChecked()
+    expect(screen.getByText(/pinned-model:latest is available/)).toBeInTheDocument()
   })
 })
 

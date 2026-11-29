@@ -166,8 +166,10 @@ const MAX_INSTALLED_MODELS = 100
 const DEFAULT_HARDWARE_CACHE_TTL_MS = 5 * 60_000
 const DEFAULT_OLLAMA_CACHE_TTL_MS = 5_000
 const MAX_OLLAMA_CACHE_ORIGINS = 16
+const MAX_OLLAMA_VERSION_LENGTH = 48
 
 const CONTROL_CHARS_C0 = /[\u0000-\u001f\u007f]/
+const CONTROL_CHARS_ANY = /[\u0000-\u001f\u007f-\u009f]/
 const CONTROL_CHARS_ALL = /[\u0000-\u001f\u007f-\u009f]/g
 
 const isRecord = (v: unknown): v is Record<string, unknown> =>
@@ -207,8 +209,9 @@ function sanitizeOptionalMeta(raw: unknown, maxLen = 64): string | null {
  */
 export function parseOllamaVersion(raw: unknown): [number, number, number] | null {
   if (typeof raw !== 'string') return null
+  if (raw.length > MAX_OLLAMA_VERSION_LENGTH || CONTROL_CHARS_ANY.test(raw)) return null
   const trimmed = raw.trim()
-  const match = /^v?(\d{1,6})\.(\d{1,6})(?:\.(\d{1,6}))?(?:[-+][^\s]*)?$/i.exec(trimmed)
+  const match = /^v?(\d{1,6})\.(\d{1,6})(?:\.(\d{1,6}))?(?:[-+][0-9A-Za-z._+-]{1,32})?$/i.exec(trimmed)
   if (!match) return null
   const major = Number(match[1])
   const minor = Number(match[2])
@@ -361,7 +364,7 @@ function authorityHasExplicitPort(authority: string): boolean {
 
 function parseLoopbackCandidate(
   candidate: string,
-  opts?: { defaultPortIfOmitted?: string; rejectPortZero?: boolean },
+  opts?: { defaultPortIfOmitted?: string },
 ): LoopbackOriginResolution {
   if (!/^https?:\/\//i.test(candidate)) return { kind: 'invalid' }
 
@@ -383,7 +386,7 @@ function parseLoopbackCandidate(
   if (url.username || url.password) {
     return { kind: 'invalid' }
   }
-  if (opts?.rejectPortZero && url.port === '0') {
+  if (url.port === '0') {
     return { kind: 'invalid' }
   }
 
@@ -437,7 +440,6 @@ export function resolveLoopbackOllamaOrigin(opts: {
 
         const resolved = parseLoopbackCandidate(candidate, {
           defaultPortIfOmitted: DEFAULT_OLLAMA_PORT,
-          rejectPortZero: true,
         })
         if (resolved.kind === 'loopback') {
           return resolved
@@ -523,7 +525,16 @@ function parseRocmSmiJsonOutput(stdout: string): HardwareSummary['gpus'] {
   try {
     parsed = JSON.parse(stdout)
   } catch {
-    return []
+    const firstBrace = stdout.indexOf('{')
+    const lastBrace = stdout.lastIndexOf('}')
+    if (firstBrace === -1 || lastBrace <= firstBrace) {
+      return []
+    }
+    try {
+      parsed = JSON.parse(stdout.slice(firstBrace, lastBrace + 1))
+    } catch {
+      return []
+    }
   }
   if (!isRecord(parsed)) return []
 
@@ -658,7 +669,7 @@ export async function probeHostHardware(deps: HostHardwareDeps = {}): Promise<Ha
           windowsHide: true,
           env: platform === 'win32'
             ? buildWindowsSafeEnv(env)
-            : { PATH: '/usr/local/bin:/usr/bin:/bin' },
+            : { PATH: '/usr/local/bin:/usr/bin:/bin:/usr/lib/wsl/lib' },
         },
       )
       const nvidiaGpus = parseNvidiaSmiOutput(stdout)
@@ -830,8 +841,10 @@ export async function probeLocalOllama(
 
   let version: string | null = null
   if (isRecord(versionJson) && typeof versionJson.version === 'string') {
-    const cleaned = sanitizeCompact(versionJson.version, 64)
-    if (cleaned) version = cleaned
+    const rawVersion = versionJson.version
+    if (parseOllamaVersion(rawVersion) !== null) {
+      version = rawVersion.trim()
+    }
   }
   const versionOk = version !== null
   const versionWarning: 'upgrade_for_vision_tools' | null =
@@ -888,6 +901,18 @@ type RecommendedModelSpec = {
   reasonCode: RecommendedModelReasonCode
 }
 
+function stripOfficialOllamaLibraryPrefix(lowerName: string): string | null {
+  if (lowerName.startsWith('registry.ollama.ai/library/')) {
+    const rest = lowerName.slice('registry.ollama.ai/library/'.length)
+    return rest && !rest.includes('/') ? rest : null
+  }
+  if (lowerName.startsWith('library/')) {
+    const rest = lowerName.slice('library/'.length)
+    return rest && !rest.includes('/') ? rest : null
+  }
+  return null
+}
+
 /**
  * 纯函数五档本地模型与并发推荐引擎。
  */
@@ -902,9 +927,11 @@ export function recommendLocalModels(
 
   const vram = hardware.effectiveVramGiB
   if (
-    hardware.memoryKind === 'cpu_only'
+    !Number.isFinite(hardware.totalRamGiB)
     || hardware.totalRamGiB < 9.5
+    || hardware.memoryKind === 'cpu_only'
     || vram === null
+    || !Number.isFinite(vram)
     || vram < 6
   ) {
     tier = 'cloud_recommended'
@@ -1047,10 +1074,17 @@ export function recommendLocalModels(
   }
 
   const installedByLower = new Map<string, string>()
-  for (const item of ollama.installedModels) {
-    const key = item.name.toLowerCase()
-    if (!installedByLower.has(key)) {
-      installedByLower.set(key, item.name)
+  const installedByLibraryAlias = new Map<string, string>()
+  if (ollama.status === 'running') {
+    for (const item of ollama.installedModels) {
+      const key = item.name.toLowerCase()
+      if (!installedByLower.has(key)) {
+        installedByLower.set(key, item.name)
+      }
+      const stripped = stripOfficialOllamaLibraryPrefix(key)
+      if (stripped && !installedByLibraryAlias.has(stripped)) {
+        installedByLibraryAlias.set(stripped, item.name)
+      }
     }
   }
 
@@ -1059,6 +1093,12 @@ export function recommendLocalModels(
     let matched = installedByLower.get(lowerId) ?? null
     if (!matched && !lowerId.includes(':')) {
       matched = installedByLower.get(`${lowerId}:latest`) ?? null
+    }
+    if (!matched) {
+      matched = installedByLibraryAlias.get(lowerId) ?? null
+    }
+    if (!matched && !lowerId.includes(':')) {
+      matched = installedByLibraryAlias.get(`${lowerId}:latest`) ?? null
     }
     return {
       id: spec.id,
@@ -1116,6 +1156,7 @@ export function createHardwareAutopilot(deps: HardwareAutopilotDeps = {}): Hardw
   const ollamaCache = new Map<string, { value: OllamaProbeResult; at: number }>()
   const ollamaInFlight = new Map<string, Promise<OllamaProbeResult>>()
   const ollamaGen = new Map<string, number>()
+  let ollamaSeq = 0
 
   function setOllamaCache(origin: string, entry: { value: OllamaProbeResult; at: number }): void {
     ollamaCache.delete(origin)
@@ -1174,7 +1215,7 @@ export function createHardwareAutopilot(deps: HardwareAutopilotDeps = {}): Hardw
       ollamaCache.delete(origin)
     }
 
-    const gen = (ollamaGen.get(origin) ?? 0) + 1
+    const gen = ++ollamaSeq
     ollamaGen.set(origin, gen)
 
     const promise = probeLocalOllama(origin, ollamaDeps)

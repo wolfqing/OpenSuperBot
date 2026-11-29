@@ -349,6 +349,10 @@ describe('GET /api/hardware/autopilot', () => {
     expect(invalidRes.status).toBe(400)
     expect(await invalidRes.json()).toEqual({ error: 'invalid_base_url' })
 
+    const portZeroRes = await app.request('/api/hardware/autopilot?baseURL=http%3A%2F%2Flocalhost%3A0%2Fv1')
+    expect(portZeroRes.status).toBe(400)
+    expect(await portZeroRes.json()).toEqual({ error: 'invalid_base_url' })
+
     const lanRes = await app.request('/api/hardware/autopilot?baseURL=http%3A%2F%2F192.168.1.50%3A11434%2Fv1')
     expect(lanRes.status).toBe(200)
     expect((await lanRes.json()).ollama).toEqual({

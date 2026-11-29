@@ -403,4 +403,231 @@ describe('LocalModelAutopilot', () => {
     resolveFirst(jsonResponse(makeReport()))
     resolveSecond(jsonResponse(makeReport()))
   })
+
+  it('does not trigger extra fetches when parent passes new inline onReport/onSignedOut callbacks', async () => {
+    const report = makeReport()
+    const fetchMock = vi.fn(async () => jsonResponse(report))
+    vi.stubGlobal('fetch', fetchMock)
+
+    const received1: Array<HardwareAutopilotReport | null> = []
+    const received2: Array<HardwareAutopilotReport | null> = []
+    const user = userEvent.setup()
+
+    const { rerender } = render(
+      <I18nProvider lang="en">
+        <LocalModelAutopilot
+          mode="wizard"
+          baseURL="http://localhost:11434/v1"
+          onReport={(r) => received1.push(r)}
+          onSignedOut={() => {}}
+        />
+      </I18nProvider>,
+    )
+
+    expect(await screen.findByText('Apple M4 Pro · 36 GB unified memory')).toBeInTheDocument()
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(received1).toEqual([report])
+
+    rerender(
+      <I18nProvider lang="en">
+        <LocalModelAutopilot
+          mode="wizard"
+          baseURL="http://localhost:11434/v1"
+          onReport={(r) => received2.push(r)}
+          onSignedOut={() => {}}
+        />
+      </I18nProvider>,
+    )
+    rerender(
+      <I18nProvider lang="en">
+        <LocalModelAutopilot
+          mode="wizard"
+          baseURL="http://localhost:11434/v1"
+          onReport={(r) => received2.push(r)}
+          onSignedOut={() => {}}
+        />
+      </I18nProvider>,
+    )
+
+    await Promise.resolve()
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+
+    // Latest callback identity is used on explicit Re-check
+    await user.click(screen.getByRole('button', { name: 'Re-check' }))
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
+    expect(received2).toEqual([report])
+  })
+
+  it('keeps loading state instead of collapsing to null when baseURL changes during an in-flight initial fetch', async () => {
+    vi.useFakeTimers()
+    const report = makeReport()
+    let callCount = 0
+    let resolveSecond!: (res: Response) => void
+    const fetchMock = vi.fn((_path: string, init?: RequestInit) => {
+      callCount += 1
+      if (callCount === 1) {
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            reject(new DOMException('Aborted', 'AbortError'))
+          })
+        })
+      }
+      return new Promise<Response>((resolve) => {
+        resolveSecond = resolve
+      })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const { rerender } = render(
+      <I18nProvider lang="en">
+        <LocalModelAutopilot mode="wizard" baseURL="http://localhost:11434/v1" />
+      </I18nProvider>,
+    )
+
+    expect(screen.getByText('Detecting local hardware and Ollama…')).toBeInTheDocument()
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+
+    // Typing a new baseURL aborts fetch #1; its catch/finally settle during the 300ms debounce window
+    rerender(
+      <I18nProvider lang="en">
+        <LocalModelAutopilot mode="wizard" baseURL="http://localhost:11435/v1" />
+      </I18nProvider>,
+    )
+
+    await act(async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+      await vi.advanceTimersByTimeAsync(150)
+    })
+
+    // Card must stay in loading state (never collapse to null) during debounce
+    expect(screen.getByText('Detecting local hardware and Ollama…')).toBeInTheDocument()
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(150)
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(screen.getByText('Detecting local hardware and Ollama…')).toBeInTheDocument()
+
+    await act(async () => {
+      resolveSecond(jsonResponse(report))
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(screen.getByText('Apple M4 Pro · 36 GB unified memory')).toBeInTheDocument()
+  })
+
+  it('disables model selection buttons and installed chips when selectionDisabled=true while keeping Re-check and Copy pull command enabled', async () => {
+    const fetchMock = vi.fn(async (_path: string) => jsonResponse(makeReport()))
+    vi.stubGlobal('fetch', fetchMock)
+    const writeText = vi.fn(async () => {})
+    const onSelectModel = vi.fn()
+    const user = userEvent.setup()
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+    })
+
+    render(
+      <I18nProvider lang="en">
+        <LocalModelAutopilot
+          mode="wizard"
+          baseURL="http://localhost:11434/v1"
+          selectedModel="qwen3-vl:8b"
+          selectionDisabled
+          onSelectModel={onSelectModel}
+        />
+      </I18nProvider>,
+    )
+
+    expect(await screen.findByText('Apple M4 Pro · 36 GB unified memory')).toBeInTheDocument()
+
+    const useBtn = screen.getByRole('button', { name: 'Use' })
+    const selectedBtn = screen.getByRole('button', { name: 'Selected' })
+    const otherChip = screen.getByRole('button', { name: 'llama3.2:3b' })
+    const copyBtn = screen.getByRole('button', { name: 'Copy pull command' })
+    const recheckBtn = screen.getByRole('button', { name: 'Re-check' })
+
+    expect(useBtn).toBeDisabled()
+    expect(selectedBtn).toBeDisabled()
+    expect(otherChip).toBeDisabled()
+    expect(copyBtn).toBeEnabled()
+    expect(recheckBtn).toBeEnabled()
+
+    await user.click(copyBtn)
+    expect(writeText).toHaveBeenCalledWith('ollama pull qwen3:30b-a3b')
+
+    await user.click(recheckBtn)
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
+    expect(fetchMock.mock.calls[1]![0]).toBe('/api/hardware/autopilot?baseURL=http%3A%2F%2Flocalhost%3A11434%2Fv1&refresh=1')
+    expect(onSelectModel).not.toHaveBeenCalled()
+  })
+
+  it('suppresses the wizard concurrency hint when ollama.status is remote_skipped even if recommendedConcurrency > 1', async () => {
+    const remoteReport = makeReport({
+      ollama: {
+        status: 'remote_skipped',
+        origin: null,
+        version: null,
+        versionWarning: null,
+        installedModels: [],
+      },
+      recommendation: {
+        ...makeReport().recommendation,
+        recommendedConcurrency: 4,
+      },
+    })
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse(remoteReport)))
+
+    render(
+      <I18nProvider lang="en">
+        <LocalModelAutopilot mode="wizard" baseURL="http://192.168.1.50:11434/v1" />
+      </I18nProvider>,
+    )
+
+    expect(await screen.findByText(/This address is not on localhost/)).toBeInTheDocument()
+    expect(screen.queryByText(/Recommended local concurrency/)).toBeNull()
+  })
+
+  it('renders warm initialReport immediately with 0 initial fetches when initialBaseURL matches, and still supports Re-check and baseURL debounce', async () => {
+    vi.useFakeTimers()
+    const report = makeReport()
+    const fetchMock = vi.fn(async (_path: string) => jsonResponse(report))
+    vi.stubGlobal('fetch', fetchMock)
+
+    const { rerender } = render(
+      <I18nProvider lang="en">
+        <LocalModelAutopilot
+          mode="wizard"
+          baseURL="http://localhost:11434/v1"
+          initialReport={report}
+          initialBaseURL="  http://localhost:11434/v1  "
+        />
+      </I18nProvider>,
+    )
+
+    expect(screen.getByText('Apple M4 Pro · 36 GB unified memory')).toBeInTheDocument()
+    expect(screen.queryByText('Detecting local hardware and Ollama…')).toBeNull()
+    expect(fetchMock).toHaveBeenCalledTimes(0)
+
+    // Subsequent baseURL change still debounces and fetches
+    rerender(
+      <I18nProvider lang="en">
+        <LocalModelAutopilot
+          mode="wizard"
+          baseURL="http://localhost:11435/v1"
+          initialReport={report}
+          initialBaseURL="http://localhost:11434/v1"
+        />
+      </I18nProvider>,
+    )
+    expect(fetchMock).toHaveBeenCalledTimes(0)
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(300)
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(fetchMock.mock.calls[0]![0]).toBe('/api/hardware/autopilot?baseURL=http%3A%2F%2Flocalhost%3A11435%2Fv1')
+  })
 })

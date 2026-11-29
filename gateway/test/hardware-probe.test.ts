@@ -56,9 +56,29 @@ describe('parseOllamaVersion & isOllamaVersionBelow', () => {
     expect(parseOllamaVersion('  1.2.3  ')).toEqual([1, 2, 3])
   })
 
-  it('returns null for non-string or malformed versions', () => {
-    for (const bad of [null, undefined, 123, '', 'abc', '0.12.7foo', 'latest']) {
-      expect(parseOllamaVersion(bad)).toBeNull()
+  it('returns null for non-string, overlong, control-char, or malformed versions', () => {
+    for (const bad of [
+      null,
+      undefined,
+      123,
+      '',
+      'abc',
+      '0.12.7foo',
+      'latest',
+      'InternalAdmin 2.1 (prod-secret)',
+      '0.12.7-<script>alert(1)</script>',
+      '0.12.7-foo(bar)',
+      '0.12.7 (prod)',
+      '0.12.7-',
+      '0.12.7+',
+      `0.12.7-${'a'.repeat(33)}`,
+      `0.12.7-${'a'.repeat(42)}`,
+      '0.12.7\n',
+      '0.12.7\r\n',
+      '\u00000.12.7',
+      '0.12.7\u0085',
+    ]) {
+      expect(parseOllamaVersion(bad), String(bad)).toBeNull()
     }
   })
 
@@ -154,7 +174,7 @@ describe('resolveLoopbackOllamaOrigin', () => {
     }
   })
 
-  it('returns invalid for malformed, overlong, non-http(s), control-char, or userinfo URLs', () => {
+  it('returns invalid for malformed, overlong, non-http(s), control-char, port-0, or userinfo URLs', () => {
     const invalidUrls = [
       'http://user:pass@localhost:11434/v1',
       'http://user@localhost:11434/v1',
@@ -169,10 +189,58 @@ describe('resolveLoopbackOllamaOrigin', () => {
       `http://localhost:11434/${'a'.repeat(2050)}`,
       'not-a-url',
       'http:localhost:11434',
+      'http://localhost:0/v1',
+      'http://127.0.0.1:0/v1',
+      'http://[::1]:0/v1',
+      'http://0.0.0.0:0/v1',
     ]
     for (const baseURL of invalidUrls) {
       expect(resolveLoopbackOllamaOrigin({ baseURL }), baseURL).toEqual({ kind: 'invalid' })
     }
+  })
+
+  it('handles URL canonicalization and SSRF edge cases (decimal/octal/hex/short IPv4, IPv6 forms, trailing dot, case)', () => {
+    expect(resolveLoopbackOllamaOrigin({ baseURL: 'http://2130706433:11434' })).toEqual({
+      kind: 'loopback',
+      origin: 'http://127.0.0.1:11434',
+    })
+    expect(resolveLoopbackOllamaOrigin({ baseURL: 'http://0177.0.0.1:11434' })).toEqual({
+      kind: 'loopback',
+      origin: 'http://127.0.0.1:11434',
+    })
+    expect(resolveLoopbackOllamaOrigin({ baseURL: 'http://127.1:11434' })).toEqual({
+      kind: 'loopback',
+      origin: 'http://127.0.0.1:11434',
+    })
+    expect(resolveLoopbackOllamaOrigin({ baseURL: 'http://0x7f000001:11434' })).toEqual({
+      kind: 'loopback',
+      origin: 'http://127.0.0.1:11434',
+    })
+    expect(resolveLoopbackOllamaOrigin({ baseURL: 'http://0:11434' })).toEqual({
+      kind: 'loopback',
+      origin: 'http://127.0.0.1:11434',
+    })
+    expect(resolveLoopbackOllamaOrigin({ baseURL: 'http://2852039166:11434' })).toEqual({
+      kind: 'remote_skipped',
+    })
+    expect(resolveLoopbackOllamaOrigin({ baseURL: 'http://[0:0:0:0:0:0:0:1]:11434' })).toEqual({
+      kind: 'loopback',
+      origin: 'http://[::1]:11434',
+    })
+    expect(resolveLoopbackOllamaOrigin({ baseURL: 'http://[::ffff:0:127.0.0.1]:11434' })).toEqual({
+      kind: 'remote_skipped',
+    })
+    expect(resolveLoopbackOllamaOrigin({ baseURL: 'http://[::1%25eth0]:11434' })).toEqual({
+      kind: 'invalid',
+    })
+    expect(resolveLoopbackOllamaOrigin({ baseURL: 'http://localhost.:11434' })).toEqual({
+      kind: 'loopback',
+      origin: 'http://localhost:11434',
+    })
+    expect(resolveLoopbackOllamaOrigin({ baseURL: 'http://LOCALHOST:11434' })).toEqual({
+      kind: 'loopback',
+      origin: 'http://localhost:11434',
+    })
   })
 
   it('normalizes valid loopback OLLAMA_HOST values and safely falls back on non-loopback or bad values', () => {
@@ -322,7 +390,7 @@ describe('probeHostHardware', () => {
       'nvidia-smi',
       ['--query-gpu=name,memory.total', '--format=csv,noheader,nounits'],
       expect.objectContaining({
-        env: { PATH: '/usr/local/bin:/usr/bin:/bin' },
+        env: { PATH: '/usr/local/bin:/usr/bin:/bin:/usr/lib/wsl/lib' },
       }),
     )
     expect(hw.memoryKind).toBe('discrete_gpu')
@@ -359,7 +427,7 @@ describe('probeHostHardware', () => {
       env: {
         SystemRoot: 'C:\\Windows',
         Path: 'C:\\Windows\\System32;C:\\Program Files\\NVIDIA Corporation\\NVSMI',
-        OPENSUPERBOT_API_KEY: 'sk-super-secret',
+        OPENSUPERBOT_API_KEY: 'dummy-api-key-value',
       },
       execFile,
     })
@@ -400,6 +468,39 @@ describe('probeHostHardware', () => {
     expect(hw.effectiveVramGiB).toBe(24)
     expect(hw.gpus).toEqual([
       { name: 'AMD Radeon RX 7900 XTX', vendor: 'amd', vramGiB: 24, unified: false },
+    ])
+  })
+
+  it('parses Linux AMD ROCm JSON even when rocm-smi emits leading WARNING banner lines', async () => {
+    const execFile = vi.fn<HardwareProbeExecFile>(async (file) => {
+      if (file === 'nvidia-smi') throw new Error('ENOENT')
+      if (file === 'rocm-smi') {
+        return {
+          stdout: [
+            'WARNING: AMD GPU device(s) is/are in a low-power state.',
+            'WARNING: Some metrics may be unavailable.',
+            JSON.stringify({
+              card0: {
+                'Card Series': 'AMD Radeon RX 7900 XT',
+                'VRAM Total Memory (B)': String(20 * GiB),
+              },
+            }),
+          ].join('\n'),
+        }
+      }
+      throw new Error(`unexpected command ${file}`)
+    })
+    const hw = await probeHostHardware({
+      platform: 'linux',
+      arch: 'x64',
+      totalmem: () => 32 * GiB,
+      cpus: () => [{ model: 'AMD Ryzen 9 7900X' }],
+      execFile,
+    })
+    expect(hw.memoryKind).toBe('discrete_gpu')
+    expect(hw.effectiveVramGiB).toBe(20)
+    expect(hw.gpus).toEqual([
+      { name: 'AMD Radeon RX 7900 XT', vendor: 'amd', vramGiB: 20, unified: false },
     ])
   })
 
@@ -552,6 +653,85 @@ describe('recommendLocalModels', () => {
     expect(rec.models.find((m) => m.id === 'qwen3:14b')).toMatchObject({ installed: true, installedName: 'Qwen3:14b' })
     expect(rec.primaryModelId).toBe('Qwen3:14b')
   })
+
+  it('falls back safely to cloud_recommended for NaN / Infinity memory or VRAM and ignores installedModels when not running', () => {
+    const weirdCases = [
+      makeHardware({ totalRamGiB: Number.NaN, effectiveVramGiB: 48 }),
+      makeHardware({ totalRamGiB: Number.POSITIVE_INFINITY, effectiveVramGiB: 48 }),
+      makeHardware({ totalRamGiB: 64, effectiveVramGiB: Number.NaN }),
+      makeHardware({ totalRamGiB: 64, effectiveVramGiB: Number.POSITIVE_INFINITY }),
+      makeHardware({ totalRamGiB: 64, effectiveVramGiB: Number.NEGATIVE_INFINITY }),
+    ]
+    for (const hw of weirdCases) {
+      const rec = recommendLocalModels(hw, makeOllama())
+      expect(rec.tier).toBe('cloud_recommended')
+      expect(rec.preferCloud).toBe(true)
+      expect(rec.recommendedConcurrency).toBe(1)
+      expect(rec.primaryModelId).toBe('qwen3:4b')
+    }
+
+    for (const status of ['unreachable', 'remote_skipped'] as const) {
+      const rec = recommendLocalModels(
+        makeHardware({ totalRamGiB: 24, effectiveVramGiB: 18 }),
+        makeOllama({
+          status,
+          installedModels: [
+            { name: 'qwen3:14b', sizeBytes: 9_300_000_000, parameterSize: '14B', quantization: 'Q4_K_M', family: 'qwen3' },
+            { name: 'qwen3-vl:8b', sizeBytes: 6_100_000_000, parameterSize: '8B', quantization: 'Q4_K_M', family: 'qwen3vl' },
+          ],
+        }),
+      )
+      expect(rec.models.every((m) => !m.installed && m.installedName === null)).toBe(true)
+      expect(rec.primaryModelId).toBe('qwen3-vl:8b')
+    }
+  })
+
+  it('matches official OCI library prefixes while prioritizing exact matches and rejecting third-party namespaces', () => {
+    const ociRec = recommendLocalModels(
+      makeHardware({ totalRamGiB: 24, effectiveVramGiB: 18 }),
+      makeOllama({
+        installedModels: [
+          { name: 'registry.ollama.ai/library/qwen3-vl:8b', sizeBytes: 6_100_000_000, parameterSize: '8B', quantization: 'Q4_K_M', family: 'qwen3vl' },
+          { name: 'library/qwen3:8b', sizeBytes: 5_200_000_000, parameterSize: '8B', quantization: 'Q4_K_M', family: 'qwen3' },
+          { name: 'myorg/qwen3:14b', sizeBytes: 9_300_000_000, parameterSize: '14B', quantization: 'Q4_K_M', family: 'qwen3' },
+          { name: 'library/evil/qwen3:14b', sizeBytes: 9_300_000_000, parameterSize: '14B', quantization: 'Q4_K_M', family: 'qwen3' },
+        ],
+      }),
+    )
+    expect(ociRec.models.find((m) => m.id === 'qwen3-vl:8b')).toMatchObject({
+      installed: true,
+      installedName: 'registry.ollama.ai/library/qwen3-vl:8b',
+    })
+    expect(ociRec.models.find((m) => m.id === 'qwen3:8b')).toMatchObject({
+      installed: true,
+      installedName: 'library/qwen3:8b',
+    })
+    expect(ociRec.models.find((m) => m.id === 'qwen3:14b')).toMatchObject({
+      installed: false,
+      installedName: null,
+    })
+    expect(ociRec.primaryModelId).toBe('registry.ollama.ai/library/qwen3-vl:8b')
+
+    // Third-party namespace alone never matches, and exact match wins over library/ prefix
+    const thirdPartyOnly = recommendLocalModels(
+      makeHardware({ totalRamGiB: 16, effectiveVramGiB: 12 }),
+      makeOllama({
+        installedModels: [
+          { name: 'myorg/qwen3-vl:8b', sizeBytes: 6_100_000_000, parameterSize: '8B', quantization: 'Q4_K_M', family: 'qwen3vl' },
+          { name: 'library/qwen3:8b', sizeBytes: 5_200_000_000, parameterSize: '8B', quantization: 'Q4_K_M', family: 'qwen3' },
+          { name: 'qwen3:8b', sizeBytes: 5_200_000_000, parameterSize: '8B', quantization: 'Q4_K_M', family: 'qwen3' },
+        ],
+      }),
+    )
+    expect(thirdPartyOnly.models.find((m) => m.id === 'qwen3-vl:8b')).toMatchObject({
+      installed: false,
+      installedName: null,
+    })
+    expect(thirdPartyOnly.models.find((m) => m.id === 'qwen3:8b')).toMatchObject({
+      installed: true,
+      installedName: 'qwen3:8b',
+    })
+  })
 })
 
 describe('probeLocalOllama', () => {
@@ -703,6 +883,38 @@ describe('probeLocalOllama', () => {
     expect(tagsOnly.version).toBeNull()
     expect(tagsOnly.versionWarning).toBeNull()
     expect(tagsOnly.installedModels).toHaveLength(1)
+  })
+
+  it('rejects non-Ollama /api/version banners and invalid SemVer payloads with zero banner leakage', async () => {
+    const bannerFetch: typeof fetch = vi.fn(async (input) => {
+      if (String(input).endsWith('/api/version')) {
+        return jsonResponse({ version: 'InternalAdmin 2.1 (prod-secret)' })
+      }
+      return new Response('not found', { status: 404 })
+    }) as unknown as typeof fetch
+
+    const bannerResult = await probeLocalOllama('http://localhost:11434', { fetchImpl: bannerFetch })
+    expect(bannerResult).toEqual({
+      status: 'unreachable',
+      origin: 'http://localhost:11434',
+      version: null,
+      versionWarning: null,
+      installedModels: [],
+    })
+    expect(JSON.stringify(bannerResult)).not.toContain('InternalAdmin')
+    expect(JSON.stringify(bannerResult)).not.toContain('prod-secret')
+
+    const htmlSuffixFetch: typeof fetch = vi.fn(async (input) => {
+      if (String(input).endsWith('/api/version')) {
+        return jsonResponse({ version: '0.12.7-<script>alert(1)</script>' })
+      }
+      return new Response('err', { status: 500 })
+    }) as unknown as typeof fetch
+
+    const htmlResult = await probeLocalOllama('http://localhost:11434', { fetchImpl: htmlSuffixFetch })
+    expect(htmlResult.status).toBe('unreachable')
+    expect(htmlResult.version).toBeNull()
+    expect(JSON.stringify(htmlResult)).not.toContain('<script>')
   })
 })
 
@@ -920,5 +1132,91 @@ describe('createHardwareAutopilot caching, refresh, and single-flight deduplicat
     clock += 5 * 60_000 + 1
     const rExpired = await autopilot.detect({ localLlm: { currentConcurrency: 1, locked: false } })
     expect(rExpired.ok).toBe(true)
+  })
+
+  it('prevents stale pre-refresh probe from colliding on generation number after cache eviction', async () => {
+    let releaseSlowA: (() => void) | null = null
+    const slowAGate = new Promise<void>((r) => {
+      releaseSlowA = r
+    })
+    let origin0TagCalls = 0
+
+    const fetchImpl: typeof fetch = vi.fn(async (input) => {
+      const url = String(input)
+      if (url.endsWith('/api/version')) {
+        return jsonResponse({ version: '0.12.7' })
+      }
+      if (url.startsWith('http://127.0.0.1:11400/')) {
+        origin0TagCalls += 1
+        if (origin0TagCalls === 1) {
+          await slowAGate
+          return jsonResponse({ models: [{ name: 'stale-probe-a:latest', size: 100 }] })
+        }
+        if (origin0TagCalls === 2) {
+          return jsonResponse({ models: [{ name: 'fresh-probe-b:latest', size: 200 }] })
+        }
+        return jsonResponse({ models: [{ name: 'fresher-probe-c:latest', size: 300 }] })
+      }
+      return jsonResponse({ models: [] })
+    }) as unknown as typeof fetch
+
+    const autopilot = createHardwareAutopilot({
+      platform: 'darwin',
+      arch: 'arm64',
+      totalmem: () => 16 * GiB,
+      cpus: () => [{ model: 'Apple M3' }],
+      env: {},
+      fetchImpl,
+      now: () => 1_700_000_000_000,
+    })
+
+    // 1. Start slow probe A on origin0
+    const pSlowA = autopilot.detect({
+      baseURL: 'http://127.0.0.1:11400/v1',
+      localLlm: { currentConcurrency: 1, locked: false },
+    })
+
+    // 2. Run fast refresh=true probe B on origin0 (completes & clears ollamaInFlight for origin0)
+    const rB = await autopilot.detect({
+      baseURL: 'http://127.0.0.1:11400/v1',
+      refresh: true,
+      localLlm: { currentConcurrency: 1, locked: false },
+    })
+    expect(rB.ok).toBe(true)
+    if (rB.ok) {
+      expect(rB.report.ollama.installedModels.map((m) => m.name)).toEqual(['fresh-probe-b:latest'])
+    }
+
+    // 3. Probe 16 other origins to evict origin0 from cache (and delete origin0 from ollamaGen)
+    for (let i = 1; i <= 16; i += 1) {
+      await autopilot.detect({
+        baseURL: `http://127.0.0.1:${11400 + i}/v1`,
+        localLlm: { currentConcurrency: 1, locked: false },
+      })
+    }
+
+    // 4. Probe origin0 again (probe C) -> must get a strictly higher monotonic seq than probe A
+    const rC = await autopilot.detect({
+      baseURL: 'http://127.0.0.1:11400/v1',
+      localLlm: { currentConcurrency: 1, locked: false },
+    })
+    expect(rC.ok).toBe(true)
+    if (rC.ok) {
+      expect(rC.report.ollama.installedModels.map((m) => m.name)).toEqual(['fresher-probe-c:latest'])
+    }
+
+    // 5. Release slow probe A; it must NOT overwrite fresher-probe-c in cache
+    releaseSlowA!()
+    await pSlowA
+
+    const rCached = await autopilot.detect({
+      baseURL: 'http://127.0.0.1:11400/v1',
+      localLlm: { currentConcurrency: 1, locked: false },
+    })
+    expect(rCached.ok).toBe(true)
+    if (rCached.ok) {
+      expect(rCached.report.ollama.installedModels.map((m) => m.name)).toEqual(['fresher-probe-c:latest'])
+    }
+    expect(origin0TagCalls).toBe(3)
   })
 })

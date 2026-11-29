@@ -1275,4 +1275,103 @@ describe('SettingsDialog', () => {
     const p = show()
     await waitFor(() => expect(p.onSignedOut).toHaveBeenCalledTimes(1))
   })
+
+  it('renders Settings immediately while GET /api/hardware/autopilot is still pending, updates when it resolves, and aborts on unmount', async () => {
+    const highReport: HardwareAutopilotReport = {
+      detectedAt: '2026-11-29T12:00:00.000Z',
+      hardware: {
+        platform: 'darwin',
+        arch: 'arm64',
+        cpuModel: 'Apple M4 Pro',
+        cpuCores: 14,
+        totalRamGiB: 36,
+        memoryKind: 'unified',
+        effectiveVramGiB: 27,
+        gpus: [{ name: 'Apple M4 Pro', vendor: 'apple', vramGiB: null, unified: true }],
+      },
+      ollama: {
+        status: 'running',
+        origin: 'http://localhost:11434',
+        version: '0.13.1',
+        versionWarning: null,
+        installedModels: [],
+      },
+      recommendation: {
+        tier: 'high',
+        preferCloud: false,
+        recommendedConcurrency: 2,
+        primaryModelId: 'qwen3:30b-a3b',
+        models: [],
+      },
+      localLlm: {
+        currentConcurrency: 1,
+        locked: false,
+      },
+    }
+
+    const json = (body: unknown, status = 200) =>
+      new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
+
+    let resolveAutopilot!: (res: Response) => void
+    let autopilotSignal: AbortSignal | undefined
+    vi.stubGlobal('fetch', vi.fn((path: string, init?: RequestInit) => {
+      if (path === '/api/settings') return Promise.resolve(json(view({ localLlmConcurrency: 1 })))
+      if (path === '/api/setup') return Promise.resolve(json(setup))
+      if (path === '/api/about') return Promise.resolve(json(about))
+      if (path === '/api/profile') return Promise.resolve(json({ content: '', updatedAt: null, maxChars: 4000 }))
+      if (path === '/api/hardware/autopilot') {
+        autopilotSignal = init?.signal ?? undefined
+        return new Promise<Response>((resolve) => { resolveAutopilot = resolve })
+      }
+      return Promise.resolve(json({}, 404))
+    }))
+
+    show()
+
+    // Core settings render immediately while /api/hardware/autopilot is still pending
+    const select = (await screen.findByLabelText('Local model concurrency')) as HTMLSelectElement
+    expect(screen.getByText(/Default: DeepSeek · deepseek-flash/)).toBeInTheDocument()
+    expect(select.options[0]!.textContent).toBe('1 (Recommended)')
+    expect(screen.queryByText(/This machine:/)).toBeNull()
+    expect(autopilotSignal?.aborted).toBe(false)
+
+    // Resolving /api/hardware/autopilot later progressively enhances the concurrency recommendation
+    resolveAutopilot(json(highReport))
+    expect(
+      await screen.findByText('This machine: Apple M4 Pro · 36 GB unified memory · Recommended concurrency: 2'),
+    ).toBeInTheDocument()
+    expect(Array.from(select.options).map((o) => o.textContent)).toEqual([
+      '1 concurrent',
+      '2 concurrent (Recommended)',
+      '4 concurrent',
+      '8 concurrent',
+      'Unlimited',
+    ])
+    expect(screen.getByRole('button', { name: 'Apply recommended (2)' })).toBeInTheDocument()
+
+    // Unmounting while a pending /api/hardware/autopilot request is in flight aborts its signal cleanly
+    cleanup()
+    let pendingSignal: AbortSignal | undefined
+    let rejectPending!: (err: unknown) => void
+    vi.stubGlobal('fetch', vi.fn((path: string, init?: RequestInit) => {
+      if (path === '/api/settings') return Promise.resolve(json(view({ localLlmConcurrency: 1 })))
+      if (path === '/api/setup') return Promise.resolve(json(setup))
+      if (path === '/api/about') return Promise.resolve(json(about))
+      if (path === '/api/profile') return Promise.resolve(json({ content: '', updatedAt: null, maxChars: 4000 }))
+      if (path === '/api/hardware/autopilot') {
+        pendingSignal = init?.signal ?? undefined
+        return new Promise<Response>((_resolve, reject) => { rejectPending = reject })
+      }
+      return Promise.resolve(json({}, 404))
+    }))
+
+    const pendingView = show()
+    expect(await screen.findByLabelText('Local model concurrency')).toBeInTheDocument()
+    expect(pendingSignal?.aborted).toBe(false)
+    pendingView.unmount()
+    expect(pendingSignal?.aborted).toBe(true)
+    rejectPending(new DOMException('Aborted', 'AbortError'))
+    await Promise.resolve()
+    expect(pendingView.onSignedOut).not.toHaveBeenCalled()
+  })
 })

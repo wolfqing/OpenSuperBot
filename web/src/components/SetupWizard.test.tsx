@@ -338,5 +338,272 @@ describe('SetupWizard', () => {
       localLlmConcurrency: 2,
     })
     expect(w.onConnections).toHaveBeenCalledWith(saved)
+    // Transitioning key -> model reuses warm Autopilot report without firing a second GET
+    expect(calls.filter((c) => c.path.startsWith('/api/hardware/autopilot'))).toHaveLength(1)
+  })
+
+  it('omits locked vision field in PATCH /api/connections/main when main.locked includes vision', async () => {
+    const autopilotReport: HardwareAutopilotReport = {
+      detectedAt: '2026-11-29T12:00:00.000Z',
+      hardware: {
+        platform: 'darwin',
+        arch: 'arm64',
+        cpuModel: 'Apple M4 Pro',
+        cpuCores: 14,
+        totalRamGiB: 36,
+        memoryKind: 'unified',
+        effectiveVramGiB: 27,
+        gpus: [{ name: 'Apple M4 Pro', vendor: 'apple', vramGiB: null, unified: true }],
+      },
+      ollama: {
+        status: 'running',
+        origin: 'http://localhost:11434',
+        version: '0.13.1',
+        versionWarning: null,
+        installedModels: [
+          { name: 'qwen3:14b', sizeBytes: 9_300_000_000, parameterSize: '14B', quantization: 'Q4_K_M', family: 'qwen3' },
+        ],
+      },
+      recommendation: {
+        tier: 'high',
+        preferCloud: false,
+        recommendedConcurrency: 1,
+        primaryModelId: 'qwen3:14b',
+        models: [
+          {
+            id: 'qwen3:14b',
+            role: 'primary',
+            vision: false,
+            approxSizeGiB: 9.3,
+            installed: true,
+            installedName: 'qwen3:14b',
+            pullCommand: 'ollama pull qwen3:14b',
+            reasonCode: 'strong_text_tools',
+          },
+        ],
+      },
+      localLlm: { currentConcurrency: 1, locked: false },
+    }
+    const lockedVisionMain: ModelConnection = {
+      id: 'main',
+      name: '',
+      provider: 'ollama',
+      api: 'chat',
+      baseURL: 'http://localhost:11434/v1',
+      model: 'qwen3',
+      vision: true,
+      builtIn: true,
+      key: { set: false, masked: '', source: 'none' },
+      locked: ['vision'],
+    }
+    const calls = mockFetch({
+      'GET /api/hardware/autopilot?baseURL=http%3A%2F%2Flocalhost%3A11434%2Fv1': () => ({ body: autopilotReport }),
+      'POST /api/connections/test': () => ({ body: { ok: true, models: ['qwen3:14b'], modelListed: true } }),
+      'PATCH /api/connections/main': () => ({ body: saved }),
+    })
+
+    const user = userEvent.setup()
+    show({ main: lockedVisionMain, cancel: true, info: { ...setup(), needsSetup: false } })
+    await user.click(screen.getByRole('button', { name: 'Get started' }))
+    await user.click(screen.getByRole('button', { name: /Ollama/ }))
+
+    expect(await screen.findByText('Apple M4 Pro · 36 GB unified memory')).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Use' }))
+    await user.click(screen.getByRole('button', { name: 'Test connection' }))
+    expect(await screen.findByRole('heading', { name: 'Pick a model' })).toBeInTheDocument()
+    expect(calls.find((c) => c.path === '/api/connections/test')!.body).not.toHaveProperty('vision')
+
+    await user.click(screen.getByRole('button', { name: 'Save and continue' }))
+    expect(await screen.findByRole('heading', { name: 'Your teammates’ computer' })).toBeInTheDocument()
+    const patchCall = calls.find((c) => c.method === 'PATCH' && c.path === '/api/connections/main')!
+    expect(patchCall.body).toEqual({
+      provider: 'ollama',
+      baseURL: 'http://localhost:11434/v1',
+      model: 'qwen3:14b',
+    })
+    expect(patchCall.body).not.toHaveProperty('vision')
+  })
+
+  it('disables Autopilot model selection and omits locked model in PATCH /api/connections/main when main.locked includes model', async () => {
+    const autopilotReport: HardwareAutopilotReport = {
+      detectedAt: '2026-11-29T12:00:00.000Z',
+      hardware: {
+        platform: 'darwin',
+        arch: 'arm64',
+        cpuModel: 'Apple M4 Pro',
+        cpuCores: 14,
+        totalRamGiB: 36,
+        memoryKind: 'unified',
+        effectiveVramGiB: 27,
+        gpus: [{ name: 'Apple M4 Pro', vendor: 'apple', vramGiB: null, unified: true }],
+      },
+      ollama: {
+        status: 'running',
+        origin: 'http://localhost:11434',
+        version: '0.13.1',
+        versionWarning: null,
+        installedModels: [
+          { name: 'qwen3:14b', sizeBytes: 9_300_000_000, parameterSize: '14B', quantization: 'Q4_K_M', family: 'qwen3' },
+          { name: 'llama3.2:3b', sizeBytes: 2_000_000_000, parameterSize: '3B', quantization: 'Q4_K_M', family: 'llama' },
+        ],
+      },
+      recommendation: {
+        tier: 'high',
+        preferCloud: false,
+        recommendedConcurrency: 1,
+        primaryModelId: 'qwen3:14b',
+        models: [
+          {
+            id: 'qwen3:14b',
+            role: 'primary',
+            vision: false,
+            approxSizeGiB: 9.3,
+            installed: true,
+            installedName: 'qwen3:14b',
+            pullCommand: 'ollama pull qwen3:14b',
+            reasonCode: 'strong_text_tools',
+          },
+          {
+            id: 'qwen3-vl:8b',
+            role: 'vision',
+            vision: true,
+            approxSizeGiB: 6.1,
+            installed: false,
+            installedName: null,
+            pullCommand: 'ollama pull qwen3-vl:8b',
+            reasonCode: 'balanced_vision_tools',
+          },
+        ],
+      },
+      localLlm: { currentConcurrency: 1, locked: false },
+    }
+    const lockedModelMain: ModelConnection = {
+      id: 'main',
+      name: '',
+      provider: 'ollama',
+      api: 'chat',
+      baseURL: 'http://localhost:11434/v1',
+      model: 'pinned-model:latest',
+      vision: true,
+      builtIn: true,
+      key: { set: false, masked: '', source: 'none' },
+      locked: ['model'],
+    }
+    const calls = mockFetch({
+      'GET /api/hardware/autopilot?baseURL=http%3A%2F%2Flocalhost%3A11434%2Fv1': () => ({ body: autopilotReport }),
+      'POST /api/connections/test': () => ({ body: { ok: true, models: ['pinned-model:latest'], modelListed: true } }),
+      'PATCH /api/connections/main': () => ({ body: saved }),
+    })
+
+    const user = userEvent.setup()
+    show({ main: lockedModelMain, cancel: true, info: { ...setup(), needsSetup: false } })
+    await user.click(screen.getByRole('button', { name: 'Get started' }))
+    await user.click(screen.getByRole('button', { name: /Ollama/ }))
+
+    expect(await screen.findByText('Apple M4 Pro · 36 GB unified memory')).toBeInTheDocument()
+    for (const btn of screen.getAllByRole('button', { name: 'Use' })) {
+      expect(btn).toBeDisabled()
+    }
+    expect(screen.getByRole('button', { name: 'llama3.2:3b' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Re-check' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'Copy pull command' })).toBeEnabled()
+    expect(screen.getByText('Model to test:').nextElementSibling).toHaveTextContent('pinned-model:latest')
+
+    await user.click(screen.getByRole('button', { name: 'Test connection' }))
+    expect(await screen.findByRole('heading', { name: 'Pick a model' })).toBeInTheDocument()
+    const modelInput = screen.getByLabelText('Model')
+    expect(modelInput).toHaveValue('pinned-model:latest')
+    expect(modelInput).toBeDisabled()
+    for (const btn of screen.getAllByRole('button', { name: 'Use' })) {
+      expect(btn).toBeDisabled()
+    }
+
+    await user.click(screen.getByRole('button', { name: 'Save and continue' }))
+    expect(await screen.findByRole('heading', { name: 'Your teammates’ computer' })).toBeInTheDocument()
+    const patchCall = calls.find((c) => c.method === 'PATCH' && c.path === '/api/connections/main')!
+    expect(patchCall.body).toEqual({
+      provider: 'ollama',
+      baseURL: 'http://localhost:11434/v1',
+    })
+    expect(patchCall.body).not.toHaveProperty('model')
+    expect(patchCall.body).not.toHaveProperty('vision')
+  })
+
+  it('hides concurrency hint and checkbox and skips PUT /api/settings when ollama.status is remote_skipped', async () => {
+    const remoteReport: HardwareAutopilotReport = {
+      detectedAt: '2026-11-29T12:00:00.000Z',
+      hardware: {
+        platform: 'darwin',
+        arch: 'arm64',
+        cpuModel: 'Apple M4 Pro',
+        cpuCores: 14,
+        totalRamGiB: 36,
+        memoryKind: 'unified',
+        effectiveVramGiB: 27,
+        gpus: [{ name: 'Apple M4 Pro', vendor: 'apple', vramGiB: null, unified: true }],
+      },
+      ollama: {
+        status: 'remote_skipped',
+        origin: null,
+        version: null,
+        versionWarning: null,
+        installedModels: [],
+      },
+      recommendation: {
+        tier: 'workstation',
+        preferCloud: false,
+        recommendedConcurrency: 4,
+        primaryModelId: 'qwen3:32b',
+        models: [
+          {
+            id: 'qwen3:32b',
+            role: 'primary',
+            vision: false,
+            approxSizeGiB: 20,
+            installed: false,
+            installedName: null,
+            pullCommand: 'ollama pull qwen3:32b',
+            reasonCode: 'flagship_local_tools',
+          },
+        ],
+      },
+      localLlm: { currentConcurrency: 1, locked: false },
+    }
+    const remoteMain: ModelConnection = {
+      id: 'main',
+      name: '',
+      provider: 'ollama',
+      api: 'chat',
+      baseURL: 'http://192.168.1.50:11434/v1',
+      model: 'qwen3:32b',
+      vision: false,
+      builtIn: true,
+      key: { set: false, masked: '', source: 'none' },
+      locked: [],
+    }
+    const calls = mockFetch({
+      'GET /api/hardware/autopilot?baseURL=http%3A%2F%2F192.168.1.50%3A11434%2Fv1': () => ({ body: remoteReport }),
+      'POST /api/connections/test': () => ({ body: { ok: true, models: ['qwen3:32b'], modelListed: true } }),
+      'PATCH /api/connections/main': () => ({ body: saved }),
+      'PUT /api/settings': () => ({ body: {} }),
+    })
+
+    const user = userEvent.setup()
+    show({ main: remoteMain, cancel: true, info: { ...setup(), needsSetup: false } })
+    await user.click(screen.getByRole('button', { name: 'Get started' }))
+    await user.click(screen.getByRole('button', { name: /Ollama/ }))
+
+    expect(await screen.findByText(/This address is not on localhost/)).toBeInTheDocument()
+    expect(screen.queryByText(/Recommended local concurrency/)).toBeNull()
+
+    await user.click(screen.getByRole('button', { name: 'Test connection' }))
+    expect(await screen.findByRole('heading', { name: 'Pick a model' })).toBeInTheDocument()
+    expect(screen.queryByLabelText(/Also set local model concurrency/)).toBeNull()
+    expect(screen.queryByText(/Recommended local concurrency/)).toBeNull()
+
+    await user.click(screen.getByRole('button', { name: 'Save and continue' }))
+    expect(await screen.findByRole('heading', { name: 'Your teammates’ computer' })).toBeInTheDocument()
+    expect(calls.filter((c) => c.method === 'PUT' && c.path === '/api/settings')).toHaveLength(0)
+    expect(calls.filter((c) => c.path.startsWith('/api/hardware/autopilot'))).toHaveLength(1)
   })
 })

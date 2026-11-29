@@ -375,12 +375,14 @@ export function ConnectionForm({ initial, providers, onSaved, onSignedOut, onCan
           mode="compact"
           baseURL={draft.baseURL}
           selectedModel={draft.model}
-          disabled={saving}
+          disabled={saving || check === 'testing'}
+          selectionDisabled={locked.has('model')}
           onSignedOut={onSignedOut}
           onSelectModel={(id, vision) => {
+            if (locked.has('model')) return
             setDraft((d) => ({
               ...d,
-              ...(locked.has('model') ? {} : { model: id }),
+              model: id,
               ...(!locked.has('vision') && vision !== undefined ? { vision } : {}),
             }))
             setCheck(undefined)

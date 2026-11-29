@@ -163,13 +163,17 @@ export function SettingsDialog({ llms, providers, browser, language, onLanguage,
         if (err instanceof SignedOut) throw err
         return { ok: false as const, notFound: err instanceof ApiError && err.status === 404 }
       })
-    const autopilotPromise: Promise<HardwareAutopilotReport | null> = fetchHardwareAutopilot({ signal: autopilotController.signal })
-      .catch((err: unknown) => {
-        if (err instanceof SignedOut) throw err
-        return null
+    void fetchHardwareAutopilot({ signal: autopilotController.signal })
+      .then((ap) => {
+        if (!live || autopilotController.signal.aborted) return
+        setAutopilot(ap)
       })
-    Promise.all([fetchSettings(), fetchSetup(), fetchAbout(), desktopPromise, digestPromise, queuePromise, profilePromise, autopilotPromise])
-      .then(([s, su, a, d, qd, lq, prof, ap]) => {
+      .catch((err: unknown) => {
+        if (autopilotController.signal.aborted) return
+        if (err instanceof SignedOut) onSignedOut()
+      })
+    Promise.all([fetchSettings(), fetchSetup(), fetchAbout(), desktopPromise, digestPromise, queuePromise, profilePromise])
+      .then(([s, su, a, d, qd, lq, prof]) => {
         if (!live) return
         setSettings(s)
         setMirror(s.values.browserMirror)
@@ -178,7 +182,6 @@ export function SettingsDialog({ llms, providers, browser, language, onLanguage,
         setSetup(su)
         setAbout(a)
         setDesktop(d)
-        setAutopilot(ap)
         if (digestSeq === digestReqSeqRef.current) {
           if (qd.ok) setQuietDigest(qd.value)
           else if (qd.notFound) setQuietDigest(null)
