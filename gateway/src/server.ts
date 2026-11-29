@@ -153,6 +153,8 @@ import {
   type ImageNote, type UploadRow,
 } from './uploads.js'
 import { mountWiki } from './wiki/api.js'
+import { mountMeetings } from './meetings-api.js'
+import type { ExecFileLike, LocalWhisperRuntime } from './meetings.js'
 import {
   markWikiSyncThreadTainted,
   syncWikiFromChats as runWikiChatSync,
@@ -265,6 +267,12 @@ export type AppDeps = {
   proactivePacing?: boolean | ProactivePacingOptions
   /** 是否挂载随包发布的只读预置共享技能（true = 默认 gateway/skills 目录，字符串 = 自定义内置目录；main.ts 默认开启） */
   builtinSkills?: boolean | string
+  /** 可选会议转写引擎测试/定制注入（fetch、本机 CLI 探测与执行器） */
+  meetings?: {
+    fetchImpl?: typeof fetch
+    execFile?: ExecFileLike
+    detectLocalCli?: () => LocalWhisperRuntime
+  }
   env?: Record<string, string | undefined>
 }
 
@@ -1360,6 +1368,24 @@ export function createApp(deps: AppDeps): GatewayApp {
     hub,
     now,
     syncFromChats: () => syncWikiFromChats({ force: true }),
+  })
+
+  const meetingsApi = mountMeetings(app, {
+    db,
+    dataDir,
+    hub,
+    env,
+    ...(deps.settings ? { startedWith: deps.settings.startedWith } : {}),
+    getLlm: () => deps.llmFor?.(chiefId).llm ?? llm,
+    now,
+    isStopping: () => gatewayStopping,
+    ...(deps.meetings?.fetchImpl
+      ? { fetchImpl: deps.meetings.fetchImpl }
+      : deps.settings?.fetchImpl
+        ? { fetchImpl: deps.settings.fetchImpl }
+        : {}),
+    ...(deps.meetings?.execFile ? { execFile: deps.meetings.execFile } : {}),
+    ...(deps.meetings?.detectLocalCli ? { detectLocalCli: deps.meetings.detectLocalCli } : {}),
   })
 
   const botById = (id: string) => db.prepare('SELECT * FROM bots WHERE id = ?').get(id) as BotRow | undefined
@@ -5563,12 +5589,14 @@ Complete your step and post a concise summary of your findings or output in this
       const workflowApprovalSettlementStops = Array.from(workflowApprovalSettlements)
       waiting.clear()
       const bgStop = backgroundTasks.stopAll()
+      const meetingsStop = meetingsApi.stop()
       mcpApi.stop()
       const mcpClose = mcpManager.closeAll().catch(() => {})
       return Promise.all([
         bgStop,
         dpStop,
         mcpClose,
+        meetingsStop,
         activeWikiSync,
         activeDreaming,
         activeProfileSuggest,

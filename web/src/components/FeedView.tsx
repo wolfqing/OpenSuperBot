@@ -47,6 +47,7 @@ import {
   InboxIcon,
   LayoutGridIcon,
   LightbulbIcon,
+  MicIcon,
   NewspaperIcon,
   PlusIcon,
   RotateCwIcon,
@@ -103,6 +104,7 @@ export function FeedView({
   onSelectSpace,
   onDesignSpaceWithBot,
   onOpenGoals,
+  onOpenMeetingNotes,
   onGoalCreated,
   onDecide,
   onAnswer,
@@ -128,6 +130,7 @@ export function FeedView({
   onSelectSpace?: (id: string | null) => void
   onDesignSpaceWithBot?: (botId: string, prompt: string) => Promise<void> | void
   onOpenGoals?: () => void
+  onOpenMeetingNotes?: () => void
   onGoalCreated?: (next: GoalsSnapshot) => void
   onDecide: (
     approvalId: number,
@@ -528,6 +531,16 @@ export function FeedView({
           ) : null}
         </div>
         <span className="spacer" />
+        {onOpenMeetingNotes ? (
+          <button
+            type="button"
+            className="vault-small-btn feed-meeting-btn"
+            onClick={onOpenMeetingNotes}
+          >
+            <MicIcon size={13} />
+            <span>{t('feed.meetingNotes')}</span>
+          </button>
+        ) : null}
         {effectiveTab === 'briefings' && state.unreadCount > 0 ? (
           <button
             type="button"

@@ -1,4 +1,4 @@
-export const WIKI_KINDS = ['contact', 'client', 'project', 'topic'] as const
+export const WIKI_KINDS = ['contact', 'client', 'project', 'topic', 'session'] as const
 
 export type WikiKind = (typeof WIKI_KINDS)[number]
 

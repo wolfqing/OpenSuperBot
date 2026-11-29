@@ -76,10 +76,12 @@ describe('wiki schema v14 & hub event', () => {
     hub.broadcast({ type: 'wiki_changed' })
     expect(frames).toEqual([JSON.stringify({ type: 'wiki_changed' })])
 
-    expect(WIKI_KINDS).toEqual(['contact', 'client', 'project', 'topic'])
+    expect(WIKI_KINDS).toEqual(['contact', 'client', 'project', 'topic', 'session'])
     expect(isWikiKind('client')).toBe(true)
+    expect(isWikiKind('session')).toBe(true)
     expect(isWikiKind('secret')).toBe(false)
     expect(parseWikiPageId('client/acme-corp')).toEqual({ kind: 'client', slug: 'acme-corp' })
+    expect(parseWikiPageId('session/2026-11-29-kickoff')).toEqual({ kind: 'session', slug: '2026-11-29-kickoff' })
     expect(parseWikiPageId('invalid/acme-corp')).toBeNull()
     expect(parseWikiPageId('client/../evil')).toBeNull()
     expect(parseWikiPageId(123 as unknown as string)).toBeNull()
@@ -732,6 +734,53 @@ describe('wiki store CRUD, FTS5 matching, taint rules, revisions, revert, archiv
     // Archiving removes the guarded _con.md file cleanly
     expect(archiveWikiPage(db, 'topic', 'con', { dataDir, now: 3000 })).toBe(true)
     expect(readdirSync(join(dataDir, 'wiki', 'topic'))).toEqual(['_nul.md'])
+    db.close()
+  })
+
+  it('supports kind="session" creation, <data>/wiki/session/*.md mirror, and FTS search without schema migration', () => {
+    const db = openDb(':memory:')
+    const dataDir = makeTempDir()
+    expect(SCHEMA_VERSION).toBe(28)
+
+    const { page, created } = upsertWikiPage(
+      db,
+      {
+        kind: 'session',
+        slug: '2026-11-29-q4-planning',
+        title: 'Q4 规划评审会',
+        summary: '明确 Q4 交付节奏与会议转写上线计划',
+        tags: ['meeting', 'q4'],
+        body: '## Overview\n- Date: 2026-11-29\n\n## Key Facts\n- [f1] 完成轻量会议录音转写闭环。\n\n## Decisions\n- [d1] 保持零 Schema 迁移。',
+        note: 'Meeting notes captured',
+        editedBy: 'operator',
+        sourceTainted: false,
+      },
+      { dataDir, now: Date.UTC(2026, 10, 29, 10, 0, 0), createOnly: true },
+    )
+
+    expect(created).toBe(true)
+    expect(page.id).toBe('session/2026-11-29-q4-planning')
+    expect(page.kind).toBe('session')
+    expect(page.sourceTainted).toBe(false)
+
+    const mirrorPath = wikiPageFilePath(dataDir, 'session', '2026-11-29-q4-planning')
+    expect(mirrorPath).toBe(join(dataDir, 'wiki', 'session', '2026-11-29-q4-planning.md'))
+    expect(existsSync(mirrorPath)).toBe(true)
+    const disk = readFileSync(mirrorPath, 'utf8')
+    expect(disk).toContain('kind: "session"')
+    expect(disk).toContain('Q4 规划评审会')
+
+    const listed = listWikiPages(db, { kind: 'session' })
+    expect(listed.total).toBe(1)
+    expect(listed.pages[0]!.id).toBe('session/2026-11-29-q4-planning')
+
+    const ftsHits = (
+      db
+        .prepare('SELECT page_id FROM wiki_fts WHERE wiki_fts MATCH ?')
+        .all(buildFtsQuery('会议转写')!.match) as Array<{ page_id: string }>
+    ).map((r) => r.page_id)
+    expect(ftsHits).toEqual(['session/2026-11-29-q4-planning'])
+
     db.close()
   })
 })

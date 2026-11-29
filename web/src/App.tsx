@@ -11,6 +11,7 @@ import { DemoBanner } from './components/DemoBanner'
 import { ComputerPanel } from './components/ComputerPanel'
 import { FeedView, type TodayTab } from './components/FeedView'
 import { BookOpenIcon, SidebarIcon, XIcon } from './components/Icons'
+import { MeetingNotesDialog } from './components/MeetingNotesDialog'
 import { ModelsDialog } from './components/ModelsDialog'
 import { NewBotForm } from './components/NewBotForm'
 import { SettingsDialog } from './components/SettingsDialog'
@@ -218,6 +219,8 @@ function Workspace({
   const [connectorsOpen, setConnectorsOpen] = useState(false)
   const [vaultOpen, setVaultOpen] = useState(false)
   const [wikiOpen, setWikiOpen] = useState(false)
+  const [wikiInitialPageId, setWikiInitialPageId] = useState<string | null>(null)
+  const [meetingNotesOpen, setMeetingNotesOpen] = useState(false)
   const [wikiRefreshTick, setWikiRefreshTick] = useState(0)
   const [quietDigestTick, setQuietDigestTick] = useState(0)
   const [profileTick, setProfileTick] = useState(0)
@@ -1284,6 +1287,7 @@ function Workspace({
             }
           }}
           onChange={setFeed}
+          onOpenMeetingNotes={() => setMeetingNotesOpen(true)}
           onOpenThread={selectConversation}
           onOpenComputer={openBotComputer}
           onDecide={(approvalId, decision, remember, items, edit) => (
@@ -1383,7 +1387,7 @@ function Workspace({
           onCancelBackgroundTask={onCancelBackgroundTask}
         />
       ) : null}
-      {settingsOpen && !modelsOpen && !connectorsOpen && !vaultOpen && !wikiOpen ? (
+      {settingsOpen && !modelsOpen && !connectorsOpen && !vaultOpen && !wikiOpen && !meetingNotesOpen ? (
         <SettingsDialog
           llms={llms}
           providers={providers}
@@ -1439,8 +1443,33 @@ function Workspace({
         <WikiDialog
           roster={roster}
           refreshTick={wikiRefreshTick}
-          onClose={() => setWikiOpen(false)}
+          initialPageId={wikiInitialPageId}
+          onOpenMeetingNotes={() => {
+            setWikiOpen(false)
+            setWikiInitialPageId(null)
+            setMeetingNotesOpen(true)
+          }}
+          onClose={() => {
+            setWikiOpen(false)
+            setWikiInitialPageId(null)
+          }}
           onSignedOut={signOut}
+        />
+      ) : null}
+      {meetingNotesOpen ? (
+        <MeetingNotesDialog
+          roster={roster}
+          onOpenWikiPage={(pageId) => {
+            setMeetingNotesOpen(false)
+            setWikiInitialPageId(pageId)
+            setWikiOpen(true)
+          }}
+          onCommitted={() => {
+            setWikiRefreshTick((n) => n + 1)
+            void loadFeed().catch(guard)
+          }}
+          onSignedOut={signOut}
+          onClose={() => setMeetingNotesOpen(false)}
         />
       ) : null}
       {charterOpen && selected?.kind === 'group' ? (
@@ -1452,7 +1481,7 @@ function Workspace({
           onClose={() => setCharterOpen(false)}
         />
       ) : null}
-      {llms && pickerFor && !modelsOpen && !connectorsOpen && !vaultOpen && !wikiOpen ? (
+      {llms && pickerFor && !modelsOpen && !connectorsOpen && !vaultOpen && !wikiOpen && !meetingNotesOpen ? (
         <BotModelPicker
           botId={pickerFor}
           botName={roster[pickerFor]?.name ?? pickerFor}

@@ -293,3 +293,21 @@ export function LightbulbIcon(props: IconProps) {
     </Svg>
   )
 }
+
+export function MicIcon(props: IconProps) {
+  return (
+    <Svg size={15} {...props}>
+      <rect x="9" y="2.5" width="6" height="11" rx="3" />
+      <path d="M5.5 10.5a6.5 6.5 0 0 0 13 0" />
+      <path d="M12 17v4.5M8.5 21.5h7" />
+    </Svg>
+  )
+}
+
+export function SquareIcon(props: IconProps) {
+  return (
+    <Svg size={13} {...props}>
+      <rect x="4" y="4" width="16" height="16" rx="2" />
+    </Svg>
+  )
+}

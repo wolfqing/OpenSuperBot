@@ -1,7 +1,7 @@
 import { EventEmitter } from 'node:events'
 import { describe, expect, it, vi } from 'vitest'
 import {
-  SAFE_WEB_PREFERENCES, downloadPath, isGateway, navigationDecision, permissionAllowed, secureContents, toGatewayUrl, windowOpenDecision,
+  SAFE_WEB_PREFERENCES, downloadPath, isAudioOnlyMediaRequest, isGateway, navigationDecision, permissionAllowed, secureContents, toGatewayUrl, windowOpenDecision,
   type ContentsLike,
 } from '../src/security.js'
 
@@ -49,9 +49,34 @@ describe('permissions', () => {
     expect(permissionAllowed('notifications', 'http://127.0.0.1:4747/', GW)).toBe(true)
     expect(permissionAllowed('clipboard-sanitized-write', GW, GW)).toBe(true)
     expect(permissionAllowed('notifications', 'https://example.com/', GW)).toBe(false)
-    for (const p of ['media', 'geolocation', 'clipboard-read', 'openExternal', 'pointerLock', 'fullscreen', 'midi', 'hid', 'serial', 'usb']) {
+    for (const p of ['media', 'display-capture', 'geolocation', 'clipboard-read', 'openExternal', 'pointerLock', 'fullscreen', 'midi', 'hid', 'serial', 'usb']) {
       expect([p, permissionAllowed(p, GW, GW)]).toEqual([p, false])
     }
+  })
+
+  it('grants audio-only microphone media permission exclusively to the gateway and denies camera or unqualified media', () => {
+    expect(permissionAllowed('media', GW, GW, { mediaTypes: ['audio'] })).toBe(true)
+    expect(permissionAllowed('media', 'http://localhost:4747/', GW, { mediaType: 'audio' })).toBe(true)
+    expect(permissionAllowed('media', 'http://[::1]:4747/', GW, { mediaTypes: ['audio'] })).toBe(true)
+
+    expect(permissionAllowed('media', GW, GW, { mediaTypes: ['video'] })).toBe(false)
+    expect(permissionAllowed('media', GW, GW, { mediaTypes: ['audio', 'video'] })).toBe(false)
+    expect(permissionAllowed('media', GW, GW, { mediaTypes: [] })).toBe(false)
+    expect(permissionAllowed('media', GW, GW, { mediaType: 'video' })).toBe(false)
+    expect(permissionAllowed('media', GW, GW, { mediaType: 'unknown' })).toBe(false)
+    expect(permissionAllowed('media', GW, GW, {})).toBe(false)
+    expect(permissionAllowed('media', GW, GW, { mediaTypes: ['video'], mediaType: 'audio' })).toBe(false)
+
+    expect(permissionAllowed('media', 'https://example.com/', GW, { mediaTypes: ['audio'] })).toBe(false)
+    expect(permissionAllowed('media', 'https://example.com/', GW, { mediaType: 'audio' })).toBe(false)
+    expect(permissionAllowed('media', 'http://127.0.0.1:4748/', GW, { mediaTypes: ['audio'] })).toBe(false)
+    expect(permissionAllowed('display-capture', GW, GW, { mediaTypes: ['audio'] })).toBe(false)
+
+    expect(isAudioOnlyMediaRequest({ mediaTypes: ['audio'] })).toBe(true)
+    expect(isAudioOnlyMediaRequest({ mediaType: 'audio' })).toBe(true)
+    expect(isAudioOnlyMediaRequest(undefined)).toBe(false)
+    expect(isAudioOnlyMediaRequest({ mediaTypes: [] })).toBe(false)
+    expect(isAudioOnlyMediaRequest({ mediaTypes: ['audio', 'video'] })).toBe(false)
   })
 })
 

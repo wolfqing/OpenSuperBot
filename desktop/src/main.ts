@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { homedir, release } from 'node:os'
 import { join, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { BrowserWindow, Menu, Notification, Tray, app, dialog, ipcMain, nativeImage, net, session, shell, utilityProcess, type MenuItemConstructorOptions } from 'electron'
+import { BrowserWindow, Menu, Notification, Tray, app, dialog, ipcMain, nativeImage, net, session, shell, systemPreferences, utilityProcess, type MenuItemConstructorOptions } from 'electron'
 import { fetchNames, fetchSummary, notificationFor, quitQuestion, texts, trayStatus, watchGateway, type GatewayMessageEvent, type Summary } from './activity.js'
 import { diagnosticsText } from './diagnostics.js'
 import { registerDesktopApi } from './ipc.js'
@@ -396,15 +396,41 @@ function run() {
     })
   })
 
-  /** 权限只给网关的页、只给通知和写剪贴板；附件下载存进「下载」文件夹 */
+  /** 权限只给网关的页、只给通知、写剪贴板和纯音频麦克风；附件下载存进「下载」文件夹 */
   function secureSession() {
     const s = session.defaultSession
     s.setPermissionRequestHandler((wc, permission, callback, details) => {
-      const ok = permissionAllowed(permission, details.requestingUrl || wc.getURL(), base(port))
-      if (!ok) say(`denied permission ${permission} to ${(details.requestingUrl || wc.getURL()).slice(0, 120)}`)
-      callback(ok)
+      const mediaTypes = 'mediaTypes' in details && Array.isArray(details.mediaTypes) ? details.mediaTypes : undefined
+      const url = details.requestingUrl || wc.getURL()
+      const ok = permissionAllowed(permission, url, base(port), mediaTypes ? { mediaTypes } : undefined)
+      if (!ok) {
+        say(`denied permission ${permission}${mediaTypes ? ` (${mediaTypes.join(',') || 'none'})` : ''} to ${url.slice(0, 120)}`)
+        callback(false)
+        return
+      }
+      if (permission === 'media' && process.platform === 'darwin') {
+        void (async () => {
+          let granted = false
+          try {
+            granted = Boolean(await systemPreferences.askForMediaAccess('microphone'))
+            if (!granted) say('macOS microphone access denied')
+          } catch (err) {
+            say(`macOS microphone access check failed: ${err instanceof Error ? err.message : String(err)}`)
+          }
+          callback(granted)
+        })()
+        return
+      }
+      callback(true)
     })
-    s.setPermissionCheckHandler((_wc, permission, requestingOrigin) => permissionAllowed(permission, requestingOrigin, base(port)))
+    s.setPermissionCheckHandler((_wc, permission, requestingOrigin, details) =>
+      permissionAllowed(
+        permission,
+        requestingOrigin || details?.securityOrigin || '',
+        base(port),
+        details?.mediaType ? { mediaType: details.mediaType } : undefined,
+      ),
+    )
     s.on('will-download', (_e, item, wc) => {
       // OPENSUPERBOT_DESKTOP_DOWNLOADS 换个下载文件夹（冒烟测试用，不往真的「下载」里写）
       const dir = process.env.OPENSUPERBOT_DESKTOP_DOWNLOADS?.trim() || app.getPath('downloads')

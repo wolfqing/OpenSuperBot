@@ -1244,7 +1244,7 @@ export type UpdateSpacePatch = {
   grants?: SpaceGrant[]
 }
 
-export type WikiKind = 'contact' | 'client' | 'project' | 'topic'
+export type WikiKind = 'contact' | 'client' | 'project' | 'topic' | 'session'
 
 export type WikiPageSummary = {
   id: string
@@ -1615,4 +1615,111 @@ export type HardwareAutopilotReport = {
     currentConcurrency: number
     locked: boolean
   }
+}
+
+export type MeetingSttConnectionOption = {
+  id: string
+  name: string
+  provider: string
+  baseURL: string
+  isDefault: boolean
+  hasKey: boolean
+}
+
+export type MeetingSttConfigView = {
+  baseURL: string
+  model: string
+  key: { set: boolean; masked: string; source: 'env' | 'file' | 'none' }
+  locked: Array<'baseURL' | 'model' | 'apiKey'>
+  configured: boolean
+}
+
+export type LocalWhisperCapability = {
+  available: boolean
+  engine: 'whisper-cli' | 'whisper' | null
+  model: string | null
+  hasFfmpeg: boolean
+  needsModelPath: boolean
+}
+
+export type MeetingCapabilities = {
+  demoMode: boolean
+  maxAudioBytes: number
+  maxTextChars: number
+  stt: MeetingSttConfigView
+  reusableConnections: MeetingSttConnectionOption[]
+  localCli: LocalWhisperCapability
+}
+
+export type MeetingTranscribeRequest =
+  | { mode: 'text'; text: string; format?: 'txt' | 'srt' | 'vtt' }
+  | {
+      mode: 'api'
+      audioBase64: string
+      filename?: string
+      mimeType?: string
+      language?: string
+      source?: 'stt' | 'connection'
+      connectionId?: string
+    }
+  | {
+      mode: 'local_cli'
+      audioBase64: string
+      filename?: string
+      mimeType?: string
+      language?: string
+    }
+
+export type MeetingTranscribeResult = {
+  transcript: string
+  engine: 'text' | 'api' | 'whisper-cli' | 'whisper'
+  format: string
+  charCount: number
+  truncated: boolean
+}
+
+export type MeetingDraftTodo = {
+  title: string
+  detail: string
+  ownerHint: string
+  dueHint: string
+  duplicateOfExisting: boolean
+}
+
+export type MeetingSummaryDraft = {
+  title: string
+  meetingDate: string
+  summary: string
+  participants: string[]
+  tags: string[]
+  keyPoints: string[]
+  decisions: string[]
+  openItems: string[]
+  todos: MeetingDraftTodo[]
+  transcriptTruncated: boolean
+}
+
+export type MeetingCommitTodoInput = {
+  title: string
+  detail?: string
+  ownerBotId?: string | null
+}
+
+export type MeetingCommitInput = {
+  title: string
+  meetingDate?: string
+  summary?: string
+  participants?: string[]
+  tags?: string[]
+  keyPoints?: string[]
+  decisions?: string[]
+  openItems?: string[]
+  transcript?: string
+  todos?: MeetingCommitTodoInput[]
+}
+
+export type MeetingCommitResult = {
+  page: WikiPageDetail
+  todosCreated: TodoItem[]
+  todosSkippedDuplicate: number
 }

@@ -3,7 +3,7 @@ import type {
   AboutInfo, AppKey, ApprovalEditInput, AttachmentPayload, BackgroundTaskActionResponse, BackgroundTaskView, Bot, BotLlm, BrowserStatus, CheckResult, ComputerInfo, ConnectionsState, ConnectorsSnapshot,
   Conversation, CreateGoalInput, CreateMcpServerInput, CreateSpaceInput, CreateVaultItemInput, DiagnosticsBundle, DispatchPlanActionResponse, DispatchPlanView, FeedItemStatus, FeedSnapshot, FeedTopic, FieldError, GatewayEvent, GoalMilestone,
   GoalsSnapshot, GoalUpdateItem, GoalView, HardwareAutopilotReport, IdeaItem, IdeaStatus, ImportMcpServersInput, ImportMcpServersResult, LlmPriority, LlmQueueEndpointView, LlmQueueSnapshot, McpServersSnapshot,
-  McpServerView, Message, MilestoneStatus, PersonalProfileSnapshot, PersonalProfileSuggestion, ProviderPreset, QuietDigestBotSummary, QuietDigestFlushResponse, QuietDigestSummary, ResolveRuleProposalResponse, RoutineAction, RuleDuration, RuleProposalStatus, RuleProposalView,
+  McpServerView, MeetingCapabilities, MeetingCommitInput, MeetingCommitResult, MeetingSttConfigView, MeetingSummaryDraft, MeetingTranscribeRequest, MeetingTranscribeResult, Message, MilestoneStatus, PersonalProfileSnapshot, PersonalProfileSuggestion, ProviderPreset, QuietDigestBotSummary, QuietDigestFlushResponse, QuietDigestSummary, ResolveRuleProposalResponse, RoutineAction, RuleDuration, RuleProposalStatus, RuleProposalView,
   ServerEvent, SettingsView, SetupInfo, SpaceGrant, SpaceItem, SpaceItemData, SpaceRole, SpacesSnapshot, SpaceView, TeamCharterView, TodoItem, TodoStatus, UpdateGoalPatch, UpdateMcpServerPatch, UpdateSpacePatch, UpdateVaultItemPatch,
   VaultItemView, VaultSnapshot, WikiCreateInput, WikiKind, WikiListResponse, WikiPageResponse, WikiSaveInput, WikiSyncResponse, WorkflowDraft, WorkflowTrace, SavedWorkflowTrace,
 } from './types'
@@ -36,6 +36,17 @@ export type {
   LlmPriority,
   LlmQueueEndpointView,
   LlmQueueSnapshot,
+  LocalWhisperCapability,
+  MeetingCapabilities,
+  MeetingCommitInput,
+  MeetingCommitResult,
+  MeetingCommitTodoInput,
+  MeetingDraftTodo,
+  MeetingSttConfigView,
+  MeetingSttConnectionOption,
+  MeetingSummaryDraft,
+  MeetingTranscribeRequest,
+  MeetingTranscribeResult,
   OllamaInstalledModel,
   OllamaProbeResult,
   OllamaProbeStatus,
@@ -749,6 +760,43 @@ export async function deleteWikiPage(kind: WikiKind, slug: string): Promise<void
 export async function syncWikiFromChats(): Promise<WikiSyncResponse> {
   const res = await send('POST', '/api/wiki/sync', {}, { strict: true })
   return res.json() as Promise<WikiSyncResponse>
+}
+
+/** 会议录音转写能力探测、STT 配置、转写、结构化摘要与原子沉淀 */
+export function fetchMeetingCapabilities(signal?: AbortSignal): Promise<MeetingCapabilities> {
+  return getApiJson<MeetingCapabilities>('/api/meetings/capabilities', signal ? { signal } : undefined)
+}
+
+export async function saveMeetingSttConfig(
+  patch: { baseURL?: string; model?: string; apiKey?: string },
+  signal?: AbortSignal,
+): Promise<{ stt: MeetingSttConfigView }> {
+  const res = await send('PUT', '/api/meetings/config', patch, { strict: true, ...(signal ? { signal } : {}) })
+  return res.json() as Promise<{ stt: MeetingSttConfigView }>
+}
+
+export async function transcribeMeeting(
+  payload: MeetingTranscribeRequest,
+  signal?: AbortSignal,
+): Promise<MeetingTranscribeResult> {
+  const res = await send('POST', '/api/meetings/transcribe', payload, { strict: true, ...(signal ? { signal } : {}) })
+  return res.json() as Promise<MeetingTranscribeResult>
+}
+
+export async function summarizeMeeting(
+  payload: { transcript: string; titleHint?: string; meetingDate?: string; languageHint?: string },
+  signal?: AbortSignal,
+): Promise<MeetingSummaryDraft> {
+  const res = await send('POST', '/api/meetings/summarize', payload, { strict: true, ...(signal ? { signal } : {}) })
+  return res.json() as Promise<MeetingSummaryDraft>
+}
+
+export async function commitMeetingNotes(
+  payload: MeetingCommitInput,
+  signal?: AbortSignal,
+): Promise<MeetingCommitResult> {
+  const res = await send('POST', '/api/meetings/commit', payload, { strict: true, ...(signal ? { signal } : {}) })
+  return res.json() as Promise<MeetingCommitResult>
 }
 
 /** 免打扰晨报摘要与待投递数量 */

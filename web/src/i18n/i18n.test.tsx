@@ -5,6 +5,7 @@ import {
   SignedOut,
   cancelBackgroundTask,
   cancelDispatchPlan,
+  commitMeetingNotes,
   createMcpServer,
   createWikiPage,
   deleteMcpServer,
@@ -15,6 +16,7 @@ import {
   fetchHardwareAutopilot,
   fetchLlmQueue,
   fetchMcpServers,
+  fetchMeetingCapabilities,
   fetchPersonalProfile,
   fetchQuietDigest,
   fetchRuleProposals,
@@ -26,6 +28,7 @@ import {
   resolveApproval,
   resolveRuleProposal,
   revertWikiPage,
+  saveMeetingSttConfig,
   savePersonalProfile,
   saveTeamCharter,
   saveWikiPage,
@@ -34,8 +37,10 @@ import {
   startDispatchPlan,
   steerBackgroundTask,
   suggestPersonalProfile,
+  summarizeMeeting,
   syncWikiFromChats,
   testMcpServer,
+  transcribeMeeting,
   updateMcpServer,
 } from '../api'
 import type {
@@ -59,6 +64,10 @@ import type {
   LlmQueueEndpointView,
   LlmQueueSnapshot,
   McpServerView,
+  MeetingCapabilities,
+  MeetingCommitResult,
+  MeetingSummaryDraft,
+  MeetingTranscribeResult,
   Message,
   PersonalProfileSnapshot,
   PersonalProfileSuggestion,
@@ -1920,5 +1929,147 @@ describe('Team Charter & Dispatch Plans API client', () => {
     expect(err400).toMatchObject({ status: 400, message: 'invalid_base_url' })
 
     await expect(fetchHardwareAutopilot()).rejects.toBeInstanceOf(SignedOut)
+  })
+
+  it('includes Phase 16 meeting notes & wiki session keys in both languages and exercises /api/meetings/* helpers', async () => {
+    const meetingKeys: MessageKey[] = [
+      'wiki.filter.session',
+      'wiki.kind.session',
+      'wiki.meetingNotes',
+      'feed.meetingNotes',
+      'meetings.title',
+      'meetings.subtitle',
+      'meetings.close',
+      'meetings.loading',
+      'meetings.unsupported',
+      'meetings.mode.record',
+      'meetings.mode.file',
+      'meetings.mode.paste',
+      'meetings.record.start',
+      'meetings.record.pause',
+      'meetings.record.resume',
+      'meetings.record.stop',
+      'meetings.record.discard',
+      'meetings.record.captured',
+      'meetings.file.tooLarge',
+      'meetings.engine.label',
+      'meetings.engine.sttConfigured',
+      'meetings.engine.connection',
+      'meetings.engine.localCli',
+      'meetings.sttConfig.toggle',
+      'meetings.sttConfig.apiKeySavedPlaceholder',
+      'meetings.transcriptPreview.heading',
+      'meetings.action.transcribeAndSummarize',
+      'meetings.action.transcribeOnly',
+      'meetings.action.editManually',
+      'meetings.review.duplicateBadge',
+      'meetings.review.commit',
+      'meetings.done.todosCreatedMany',
+      'meetings.done.todosSkipped',
+      'meetings.done.viewInWiki',
+      'meetings.error.audio_too_large',
+      'meetings.error.unsupported_audio_format',
+      'meetings.error.stt_invalid_url',
+      'meetings.error.meeting_summarize_demo_unsupported',
+      'meetings.error.locked',
+    ]
+    for (const key of meetingKeys) {
+      expect(en[key]).toBeTruthy()
+      expect(zhCN[key]).toBeTruthy()
+      expect({ key, names: placeholders(zhCN[key]) }).toEqual({ key, names: placeholders(en[key]) })
+    }
+    expect(en['wiki.kind.session']).toBe('Meeting')
+    expect(zhCN['wiki.kind.session']).toBe('会议纪要')
+    expect(translate('en', 'meetings.done.todosCreatedMany', { count: 3 })).toBe('Added 3 to-dos to Today.')
+    expect(translate('zh-CN', 'meetings.done.todosCreatedMany', { count: 3 })).toBe('已向「今日」新增 3 条待办。')
+
+    const caps: MeetingCapabilities = {
+      demoMode: false,
+      maxAudioBytes: 20 * 1024 * 1024,
+      maxTextChars: 120_000,
+      stt: {
+        baseURL: 'https://stt.example.test/v1',
+        model: 'whisper-1',
+        key: { set: true, masked: '****9999', source: 'file' },
+        locked: [],
+        configured: true,
+      },
+      reusableConnections: [],
+      localCli: { available: false, engine: null, model: null, hasFfmpeg: false, needsModelPath: false },
+    }
+    const transcribeRes: MeetingTranscribeResult = {
+      transcript: 'Hello team',
+      engine: 'text',
+      format: 'txt',
+      charCount: 10,
+      truncated: false,
+    }
+    const summaryRes: MeetingSummaryDraft = {
+      title: 'Sync',
+      meetingDate: '2026-11-29',
+      summary: 'Short sync',
+      participants: ['Alice'],
+      tags: ['sync'],
+      keyPoints: ['Aligned'],
+      decisions: [],
+      openItems: [],
+      todos: [],
+      transcriptTruncated: false,
+    }
+    const commitRes: MeetingCommitResult = {
+      page: {
+        id: 'session/2026-11-29-sync',
+        kind: 'session',
+        slug: '2026-11-29-sync',
+        title: 'Sync',
+        summary: 'Short sync',
+        tags: ['sync'],
+        body: '## Overview',
+        sourceTainted: false,
+        updatedBy: 'operator',
+        version: 1,
+        createdAt: 1,
+        updatedAt: 1,
+      },
+      todosCreated: [],
+      todosSkippedDuplicate: 0,
+    }
+
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify(caps), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ stt: caps.stt }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify(transcribeRes), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify(summaryRes), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify(commitRes), { status: 201 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ error: 'busy', code: 'meeting_transcribe_busy' }), { status: 409 }))
+      .mockResolvedValueOnce(new Response('unauthorized', { status: 401 }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    const ac = new AbortController()
+    expect(await fetchMeetingCapabilities(ac.signal)).toEqual(caps)
+    expect(fetchMock.mock.calls[0]![0]).toBe('/api/meetings/capabilities')
+    expect((fetchMock.mock.calls[0]![1] as RequestInit).signal).toBe(ac.signal)
+
+    expect(await saveMeetingSttConfig({ baseURL: 'https://stt.example.test/v1', model: 'whisper-1' })).toEqual({ stt: caps.stt })
+    expect(fetchMock.mock.calls[1]![0]).toBe('/api/meetings/config')
+    expect((fetchMock.mock.calls[1]![1] as RequestInit).method).toBe('PUT')
+
+    expect(await transcribeMeeting({ mode: 'text', text: 'Hello team', format: 'txt' }, ac.signal)).toEqual(transcribeRes)
+    expect(fetchMock.mock.calls[2]![0]).toBe('/api/meetings/transcribe')
+    expect((fetchMock.mock.calls[2]![1] as RequestInit).signal).toBe(ac.signal)
+
+    expect(await summarizeMeeting({ transcript: 'Hello team', titleHint: 'Sync' }, ac.signal)).toEqual(summaryRes)
+    expect(fetchMock.mock.calls[3]![0]).toBe('/api/meetings/summarize')
+    expect((fetchMock.mock.calls[3]![1] as RequestInit).signal).toBe(ac.signal)
+
+    expect(await commitMeetingNotes({ title: 'Sync', summary: 'Short sync' }, ac.signal)).toEqual(commitRes)
+    expect(fetchMock.mock.calls[4]![0]).toBe('/api/meetings/commit')
+    expect((fetchMock.mock.calls[4]![1] as RequestInit).signal).toBe(ac.signal)
+
+    const err409 = await transcribeMeeting({ mode: 'text', text: 'busy' }).catch((e: unknown) => e)
+    expect(err409).toBeInstanceOf(ApiError)
+    expect(err409).toMatchObject({ status: 409, code: 'meeting_transcribe_busy' })
+
+    await expect(fetchMeetingCapabilities()).rejects.toBeInstanceOf(SignedOut)
   })
 })

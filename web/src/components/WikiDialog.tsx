@@ -23,7 +23,7 @@ import type {
   WikiSaveInput,
 } from '../types'
 import { ConfirmDialog, useEscape } from './ConfirmDialog'
-import { ChevronRightIcon, PlusIcon, RotateCwIcon, XIcon } from './Icons'
+import { ChevronRightIcon, MicIcon, PlusIcon, RotateCwIcon, XIcon } from './Icons'
 import { Markdown } from './Markdown'
 
 export type WikiRoster = Record<string, { name: string; emoji?: string }> | readonly Pick<Bot, 'id' | 'name'>[]
@@ -32,8 +32,18 @@ type KindFilter = 'all' | WikiKind
 type Mode = 'view' | 'create' | 'edit'
 type PageKey = { id: string; kind: WikiKind; slug: string }
 
-const WIKI_KINDS: WikiKind[] = ['contact', 'client', 'project', 'topic']
-const FILTER_OPTIONS: KindFilter[] = ['all', 'contact', 'client', 'project', 'topic']
+const WIKI_KINDS: WikiKind[] = ['contact', 'client', 'project', 'topic', 'session']
+const FILTER_OPTIONS: KindFilter[] = ['all', 'contact', 'client', 'project', 'topic', 'session']
+
+function parseWikiPageId(pageId: string | null | undefined): PageKey | null {
+  if (!pageId) return null
+  const slash = pageId.indexOf('/')
+  if (slash <= 0) return null
+  const kind = pageId.slice(0, slash) as WikiKind
+  const slug = pageId.slice(slash + 1)
+  if (!WIKI_KINDS.includes(kind) || !slug || slug.includes('/')) return null
+  return { id: `${kind}/${slug}`, kind, slug }
+}
 
 const knownWikiError = (code: string | undefined): MessageKey | null => {
   if (!code) return null
@@ -90,11 +100,15 @@ function formatWikiTime(ts: number | undefined, locale: string | undefined): str
 export function WikiDialog({
   roster,
   refreshTick = 0,
+  initialPageId,
+  onOpenMeetingNotes,
   onClose,
   onSignedOut,
 }: {
   roster: WikiRoster
   refreshTick?: number
+  initialPageId?: string | null
+  onOpenMeetingNotes?: () => void
   onClose: () => void
   onSignedOut?: () => void
 }) {
@@ -233,6 +247,34 @@ export function WikiDialog({
   useEffect(() => {
     void loadList(activeQuery, kindFilter)
   }, [activeQuery, kindFilter, loadList])
+
+  const lastInitialPageIdRef = useRef<string | null>(null)
+  useEffect(() => {
+    const normalized = initialPageId ?? null
+    if (!normalized || normalized === lastInitialPageIdRef.current) {
+      if (!normalized) lastInitialPageIdRef.current = null
+      return
+    }
+    const target = parseWikiPageId(normalized)
+    lastInitialPageIdRef.current = normalized
+    if (!target) return
+    if (debounceTimerRef.current !== undefined) {
+      clearTimeout(debounceTimerRef.current)
+      debounceTimerRef.current = undefined
+    }
+    setQueryInput('')
+    setActiveQuery('')
+    setKindFilter((prev) => (prev === 'all' || prev === target.kind ? prev : 'all'))
+    detailStaleRef.current = false
+    setSelectedKey(target)
+    setDetail(null)
+    setRevisions([])
+    setMode('view')
+    setHistoryOpen(false)
+    setFormError(null)
+    setPageError(null)
+    void loadPage(target.kind, target.slug)
+  }, [initialPageId, loadPage])
 
   const prevTickRef = useRef(refreshTick)
   useEffect(() => {
@@ -545,15 +587,28 @@ export function WikiDialog({
       >
         <div className="modal-head">
           <div className="modal-title">{t('wiki.title')}</div>
-          <button
-            type="button"
-            className="modal-close"
-            onClick={onClose}
-            aria-label={t('wiki.close')}
-            title={t('wiki.close')}
-          >
-            <XIcon size={15} />
-          </button>
+          <div className="wiki-head-actions">
+            {onOpenMeetingNotes ? (
+              <button
+                type="button"
+                className="wiki-meeting-btn"
+                disabled={busy}
+                onClick={onOpenMeetingNotes}
+              >
+                <MicIcon size={13} />
+                <span>{t('wiki.meetingNotes')}</span>
+              </button>
+            ) : null}
+            <button
+              type="button"
+              className="modal-close"
+              onClick={onClose}
+              aria-label={t('wiki.close')}
+              title={t('wiki.close')}
+            >
+              <XIcon size={15} />
+            </button>
+          </div>
         </div>
 
         <p className="wiki-subtitle">{t('wiki.subtitle')}</p>

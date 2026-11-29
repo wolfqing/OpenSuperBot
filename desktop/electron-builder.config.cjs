@@ -28,6 +28,9 @@ module.exports = {
     hardenedRuntime: false,
     gatekeeperAssess: false,
     minimumSystemVersion: '12.0',
+    extendInfo: {
+      NSMicrophoneUsageDescription: 'OpenSuperBot uses your microphone only when you click Record in Meeting Notes to transcribe a meeting.',
+    },
   },
   dmg: {
     // 不做自动更新，用不上 blockmap
