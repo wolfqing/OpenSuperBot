@@ -42,10 +42,12 @@ import { providerById } from './providers.js'
 import { isSubscriptionToken, maskKey, validApiKey } from './settings.js'
 import { safeSliceHead, safeSliceTail } from './spill.js'
 import {
+  containsWikiSecret,
   MAX_LIST_ITEM_CHARS,
   MAX_LIST_ITEMS,
   scrubWikiSecrets,
 } from './wiki/sections.js'
+import { writeWikiMirror } from './wiki/mirror.js'
 import { getWikiPage, upsertWikiPage } from './wiki/store.js'
 import {
   MAX_WIKI_BODY_CHARS,
@@ -54,6 +56,8 @@ import {
   MAX_WIKI_TAG_CHARS,
   MAX_WIKI_TAGS,
   MAX_WIKI_TITLE_CHARS,
+  WikiConflictError,
+  WikiValidationError,
   type WikiPageDetail,
 } from './wiki/types.js'
 
@@ -86,7 +90,7 @@ const STT_ENV_MODEL = 'OPENSUPERBOT_STT_MODEL'
 const STT_ENV_API_KEY = 'OPENSUPERBOT_STT_API_KEY'
 const WHISPER_ENV_MODEL = 'OPENSUPERBOT_WHISPER_MODEL'
 
-const POSIX_SAFE_BIN_DIRS = ['/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin'] as const
+export const POSIX_SAFE_BIN_DIRS = ['/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin'] as const
 const WHISPER_PY_MODEL_RE = /^(?:tiny|base|small|medium|large|turbo)(?:\.en|-v[1-3])?$/
 const LANGUAGE_CODE_RE = /^[a-z]{2,3}$/
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/
@@ -100,18 +104,25 @@ const METADATA_HOSTNAMES = new Set([
   'metadata.azure.internal',
 ])
 
-const NON_AUDIO_FTYP_BRANDS = new Set([
-  'avif',
-  'avis',
-  'heic',
-  'heix',
-  'hevc',
-  'hevx',
-  'mif1',
-  'msf1',
-  'jp2 ',
-  'jpx ',
-  'jxl ',
+const ALLOWED_FTYP_BRANDS = new Set([
+  'M4A ',
+  'M4B ',
+  'M4P ',
+  'mp41',
+  'mp42',
+  'isom',
+  'iso2',
+  'iso5',
+  'iso6',
+  'dash',
+  'qt  ',
+  '3gp4',
+  '3gp5',
+  '3gp6',
+  '3g2a',
+  'M4V ',
+  'f4a ',
+  'f4v ',
 ])
 
 export type MeetingSttConnectionOption = {
@@ -455,6 +466,9 @@ export function validateSttBaseUrl(
   if (!trimmed) return { ok: false, reason: 'baseURL must not be empty' }
   if (trimmed.length > 2048) return { ok: false, reason: 'baseURL exceeds 2048 characters' }
   if (CONTROL_RE.test(trimmed)) return { ok: false, reason: 'baseURL contains control characters' }
+  if (trimmed.includes('?') || trimmed.includes('#') || trimmed.includes('\\')) {
+    return { ok: false, reason: 'baseURL must not contain query strings, fragments, or backslashes' }
+  }
 
   const schemeIdx = trimmed.indexOf('://')
   if (schemeIdx <= 0) return { ok: false, reason: 'baseURL must use http:// or https://' }
@@ -491,7 +505,7 @@ export function validateSttBaseUrl(
     return { ok: false, reason: 'baseURL host is blocked (link-local, metadata, or unspecified address)' }
   }
 
-  return { ok: true, url: trimmed.replace(/\/+$/, '') }
+  return { ok: true, url: `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}` }
 }
 
 // ---- Symlink-safe <data>/stt-key & STT settings ----
@@ -603,12 +617,13 @@ function readSavedMeetingStt(db: Db): { baseURL: string; model: string } {
   try {
     const parsed = JSON.parse(row.value) as unknown
     if (!isPlainRecord(parsed)) return { baseURL: '', model: DEFAULT_STT_MODEL }
-    const rawUrl = typeof parsed.baseURL === 'string' ? parsed.baseURL.trim().replace(/\/+$/, '') : ''
+    const rawUrl = typeof parsed.baseURL === 'string' ? parsed.baseURL.trim() : ''
     const rawModel = typeof parsed.model === 'string' ? parsed.model.trim() : ''
     const validModel =
       rawModel && rawModel.length <= 200 && !CONTROL_RE.test(rawModel) ? rawModel : DEFAULT_STT_MODEL
+    const checkedUrl = rawUrl ? validateSttBaseUrl(rawUrl) : null
     return {
-      baseURL: rawUrl && validateSttBaseUrl(rawUrl).ok ? rawUrl : '',
+      baseURL: checkedUrl?.ok ? checkedUrl.url : '',
       model: validModel,
     }
   } catch {
@@ -635,7 +650,9 @@ export function resolveMeetingSttConfig(
   if (envModel) locked.push('model')
   if (envApiKey) locked.push('apiKey')
 
-  const baseURL = (envBaseURL || saved.baseURL).replace(/\/+$/, '')
+  const rawBaseURL = envBaseURL || saved.baseURL
+  const checkedUrl = rawBaseURL ? validateSttBaseUrl(rawBaseURL) : null
+  const baseURL = checkedUrl?.ok ? checkedUrl.url : rawBaseURL.replace(/\/+$/, '')
   const model = envModel || saved.model || DEFAULT_STT_MODEL
 
   let key: string
@@ -654,7 +671,7 @@ export function resolveMeetingSttConfig(
     }
   }
 
-  const configured = Boolean(baseURL && validateSttBaseUrl(baseURL).ok)
+  const configured = Boolean(checkedUrl?.ok)
   return {
     baseURL,
     model,
@@ -866,18 +883,28 @@ export function validateAudioMagicBytes(
     return { format: 'flac', ext: 'flac', mimeType: 'audio/flac' }
   }
 
-  // M4A / MP4 ISO BMFF: ....ftyp<brand>
+  // M4A / MP4 ISO BMFF: <boxSize:uint32be>ftyp<majorBrand>
   if (buf.length >= 12 && startsWithBytes(buf, MAGIC_FTYP, 4)) {
+    const boxSize = buf.readUInt32BE(0)
+    if (boxSize < 12 || boxSize > 65_536 || boxSize % 4 !== 0) {
+      return null
+    }
     const brand = buf.subarray(8, 12).toString('latin1')
-    const printableBrand = /^[\x20-\x7e]{4}$/.test(brand)
-    if (printableBrand && !NON_AUDIO_FTYP_BRANDS.has(brand.toLowerCase())) {
+    if (ALLOWED_FTYP_BRANDS.has(brand)) {
       return { format: 'm4a', ext: 'm4a', mimeType: 'audio/mp4' }
     }
     return null
   }
 
-  // MP3: ID3v2 header
-  if (startsWithBytes(buf, MAGIC_ID3) && buf[3]! <= 0x0f) {
+  // MP3: ID3v2 header (10 bytes: "ID3" + version [2..4].0 + flags + 4 synchsafe size bytes)
+  if (
+    buf.length >= 10
+    && startsWithBytes(buf, MAGIC_ID3)
+    && buf[3]! >= 2
+    && buf[3]! <= 4
+    && buf[4]! === 0x00
+    && ((buf[6]! | buf[7]! | buf[8]! | buf[9]!) & 0x80) === 0
+  ) {
     return { format: 'mp3', ext: 'mp3', mimeType: 'audio/mpeg' }
   }
 
@@ -1345,7 +1372,12 @@ export function resolveLocalWhisperRuntime(deps: LocalWhisperProbeDeps = {}): Lo
 
   const rawModelEnv = envNonEmpty(env, WHISPER_ENV_MODEL)
   let validCppModelPath: string | null = null
-  if (rawModelEnv && !CONTROL_RE.test(rawModelEnv) && rawModelEnv.toLowerCase().endsWith('.bin')) {
+  if (
+    rawModelEnv
+    && isAbsolute(rawModelEnv)
+    && !CONTROL_RE.test(rawModelEnv)
+    && rawModelEnv.toLowerCase().endsWith('.bin')
+  ) {
     try {
       const st = lstatFn(rawModelEnv)
       if (!st.isSymbolicLink() && st.isFile() && st.size > 0 && st.size <= MAX_WHISPER_MODEL_FILE_BYTES) {
@@ -1416,14 +1448,14 @@ export function detectLocalWhisperCli(deps: LocalWhisperProbeDeps = {}): LocalWh
   return resolveLocalWhisperRuntime(deps).capability
 }
 
-function buildCleanCliEnv(
+export function buildCleanCliEnv(
   env: Record<string, string | undefined>,
   platform: NodeJS.Platform,
 ): Record<string, string> {
   const allowKeys =
     platform === 'win32'
       ? ['PATH', 'Path', 'SYSTEMROOT', 'SystemRoot', 'WINDIR', 'TEMP', 'TMP', 'USERPROFILE', 'HOME', 'PATHEXT', 'COMSPEC']
-      : ['PATH', 'HOME', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TMPDIR', 'XDG_CACHE_HOME']
+      : ['HOME', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TMPDIR', 'XDG_CACHE_HOME']
   const clean: Record<string, string> = {}
   for (const key of allowKeys) {
     const val = env[key]
@@ -1431,7 +1463,7 @@ function buildCleanCliEnv(
       clean[key] = val
     }
   }
-  if (!clean.PATH && platform !== 'win32') {
+  if (platform !== 'win32') {
     clean.PATH = POSIX_SAFE_BIN_DIRS.join(':')
   }
   return clean
@@ -1912,16 +1944,23 @@ function asciiTitleSlug(title: string): string {
     .replace(/^-+|-+$/g, '')
 }
 
+function randomSessionFallbackSlug(meetingDate: string): string {
+  return `${meetingDate}-meeting-${randomBytes(3).toString('hex')}`
+}
+
 function allocateSessionSlug(db: Db, meetingDate: string, title: string): string {
   const asciiPart = asciiTitleSlug(title)
   let base: string
   if (asciiPart) {
     base = `${meetingDate}-${asciiPart}`.slice(0, MAX_WIKI_SLUG_CHARS).replace(/-+$/, '')
+    if (containsWikiSecret(base)) {
+      base = randomSessionFallbackSlug(meetingDate)
+    }
   } else {
-    base = `${meetingDate}-meeting-${randomBytes(3).toString('hex')}`
+    base = randomSessionFallbackSlug(meetingDate)
   }
 
-  if (!getWikiPage(db, 'session', base, { includeArchived: true })) {
+  if (!containsWikiSecret(base) && !getWikiPage(db, 'session', base, { includeArchived: true })) {
     return base
   }
 
@@ -1929,8 +1968,11 @@ function allocateSessionSlug(db: Db, meetingDate: string, title: string): string
     const suffix = `-${n}`
     const maxPrefix = Math.max(1, MAX_WIKI_SLUG_CHARS - suffix.length)
     const prefix = base.slice(0, maxPrefix).replace(/-+$/, '') || meetingDate
-    const candidate = `${prefix}${suffix}`
-    if (!getWikiPage(db, 'session', candidate, { includeArchived: true })) {
+    let candidate = `${prefix}${suffix}`
+    if (containsWikiSecret(candidate)) {
+      candidate = randomSessionFallbackSlug(meetingDate)
+    }
+    if (!containsWikiSecret(candidate) && !getWikiPage(db, 'session', candidate, { includeArchived: true })) {
       return candidate
     }
   }
@@ -1945,6 +1987,79 @@ function formatUtcStamp(atMs: number): string {
 
 function demoteTopLevelHeadings(text: string): string {
   return text.replace(/^(#{1,2})(\s+)/gm, '###$2')
+}
+
+type MarkdownFenceState = { char: '`' | '~'; len: number } | null
+
+function matchMarkdownFenceOpen(line: string): MarkdownFenceState {
+  const backtick = /^\s{0,3}(`{3,})[^`]*$/.exec(line)
+  if (backtick) {
+    return { char: '`', len: backtick[1]!.length }
+  }
+  const tilde = /^\s{0,3}(~{3,}).*$/.exec(line)
+  if (tilde) {
+    return { char: '~', len: tilde[1]!.length }
+  }
+  return null
+}
+
+function isMarkdownFenceClose(line: string, active: Exclude<MarkdownFenceState, null>): boolean {
+  const m =
+    active.char === '`'
+      ? /^\s{0,3}(`+)\s*$/.exec(line)
+      : /^\s{0,3}(~+)\s*$/.exec(line)
+  return Boolean(m && m[1]!.length >= active.len)
+}
+
+function findUnclosedMarkdownFence(text: string): MarkdownFenceState {
+  let activeFence: MarkdownFenceState = null
+  for (const line of text.split('\n')) {
+    if (activeFence) {
+      if (isMarkdownFenceClose(line, activeFence)) {
+        activeFence = null
+      }
+      continue
+    }
+    const opened = matchMarkdownFenceOpen(line)
+    if (opened) {
+      activeFence = opened
+    }
+  }
+  return activeFence
+}
+
+function buildBoundedTranscriptExcerpt(safeTranscript: string, remainingBudget: number): string {
+  if (remainingBudget <= 0 || !safeTranscript) return ''
+
+  if (safeTranscript.length <= remainingBudget) {
+    const open = findUnclosedMarkdownFence(safeTranscript)
+    if (!open) return safeTranscript
+    const closing = `\n${open.char.repeat(open.len)}`
+    if (safeTranscript.length + closing.length <= remainingBudget) {
+      return `${safeTranscript}${closing}`
+    }
+  }
+
+  const marker = '\n…[transcript truncated]'
+  const suffix = remainingBudget > marker.length ? marker : ''
+  let sliceLimit = remainingBudget - suffix.length
+
+  while (sliceLimit > 0) {
+    const head = safeSliceHead(safeTranscript, sliceLimit).trimEnd()
+    if (!head) return ''
+    const open = findUnclosedMarkdownFence(head)
+    if (!open) {
+      return `${head}${suffix}`
+    }
+    const closing = `\n${open.char.repeat(open.len)}`
+    if (head.length + closing.length + suffix.length <= remainingBudget) {
+      return `${head}${closing}${suffix}`
+    }
+    const overflow = head.length + closing.length + suffix.length - remainingBudget
+    sliceLimit = Math.min(sliceLimit - 1, Math.max(0, head.length - overflow))
+  }
+
+  return ''
 }
 
 function renderSessionMarkdown(input: {
@@ -1990,15 +2105,8 @@ function renderSessionMarkdown(input: {
       MAX_MEETING_TRANSCRIPT_EXCERPT_CHARS,
       Math.max(0, MAX_WIKI_BODY_CHARS - withoutTranscriptLen - headerOverhead),
     )
-    if (remainingBudget > 0) {
-      const marker = '\n…[transcript truncated]'
-      let excerpt = safeTranscript
-      if (excerpt.length > remainingBudget) {
-        excerpt =
-          remainingBudget > marker.length
-            ? `${safeSliceHead(excerpt, remainingBudget - marker.length).trimEnd()}${marker}`
-            : safeSliceHead(excerpt, remainingBudget)
-      }
+    const excerpt = buildBoundedTranscriptExcerpt(safeTranscript, remainingBudget)
+    if (excerpt) {
       sections.push(`## Transcript\n${excerpt}`)
     }
   }
@@ -2092,7 +2200,6 @@ export function commitMeetingNotes(
       ? scrubMeetingSecrets(normalizeTextRaw(input.transcript)).trim()
       : ''
 
-  const slug = allocateSessionSlug(deps.db, meetingDate, title)
   const body = renderSessionMarkdown({
     meetingDate,
     summary,
@@ -2104,41 +2211,42 @@ export function commitMeetingNotes(
     nowMs,
   })
 
-  const { page } = upsertWikiPage(
-    deps.db,
-    {
-      kind: 'session',
-      slug,
-      title,
-      summary,
-      tags,
-      body,
-      note: 'Meeting notes captured',
-      editedBy: 'operator',
-      sourceTainted: false,
-    },
-    {
-      ...(deps.dataDir ? { dataDir: deps.dataDir } : {}),
-      now: nowMs,
-      createOnly: true,
-    },
-  )
+  const runCommitTx = deps.db.transaction((): MeetingCommitResult => {
+    const slug = allocateSessionSlug(deps.db, meetingDate, title)
+    const { page } = upsertWikiPage(
+      deps.db,
+      {
+        kind: 'session',
+        slug,
+        title,
+        summary,
+        tags,
+        body,
+        note: 'Meeting notes captured',
+        editedBy: 'operator',
+        sourceTainted: false,
+      },
+      {
+        dataDir: undefined,
+        now: nowMs,
+        createOnly: true,
+      },
+    )
 
-  const validBotIds = new Set(
-    (deps.db.prepare('SELECT id FROM bots').all() as Array<{ id: string }>).map((r) => r.id),
-  )
-  const existingOpenNorms = new Set(
-    listTodos(deps.db, { limit: 200 })
-      .filter((t) => t.status === 'open')
-      .map((t) => normalizeDedupeText(t.title))
-      .filter(Boolean),
-  )
+    const validBotIds = new Set(
+      (deps.db.prepare('SELECT id FROM bots').all() as Array<{ id: string }>).map((r) => r.id),
+    )
+    const existingOpenNorms = new Set(
+      listTodos(deps.db, { limit: 200 })
+        .filter((t) => t.status === 'open')
+        .map((t) => normalizeDedupeText(t.title))
+        .filter(Boolean),
+    )
 
-  const todosCreated: TodoRow[] = []
-  let todosSkippedDuplicate = 0
-  const wikiRef = `Wiki: [[session/${page.slug}]]`
+    const todosCreated: TodoRow[] = []
+    let todosSkippedDuplicate = 0
+    const wikiRef = `Wiki: [[session/${page.slug}]]`
 
-  deps.db.transaction(() => {
     for (const item of sanitizedTodoInputs) {
       if (isSimilarTodoTitle(existingOpenNorms, item.title)) {
         todosSkippedDuplicate += 1
@@ -2167,16 +2275,43 @@ export function commitMeetingNotes(
       })
       todosCreated.push(created)
     }
-  })()
+
+    return {
+      page,
+      todosCreated,
+      todosSkippedDuplicate,
+    }
+  })
+
+  const maxConflictAttempts = 5
+  let result: MeetingCommitResult | null = null
+  for (let attempt = 1; attempt <= maxConflictAttempts; attempt++) {
+    try {
+      result = runCommitTx()
+      break
+    } catch (err) {
+      if (err instanceof WikiConflictError) {
+        if (attempt < maxConflictAttempts) continue
+        throw new MeetingError(409, 'invalid_meeting_commit', err.message)
+      }
+      if (err instanceof WikiValidationError) {
+        throw new MeetingError(400, 'invalid_meeting_commit', err.message)
+      }
+      throw err
+    }
+  }
+  if (!result) {
+    throw new MeetingError(409, 'invalid_meeting_commit', 'Unable to allocate a unique session slug after retries.')
+  }
+
+  if (deps.dataDir) {
+    writeWikiMirror(deps.dataDir, result.page)
+  }
 
   deps.hub?.broadcast({ type: 'wiki_changed' })
-  if (todosCreated.length > 0) {
+  if (result.todosCreated.length > 0) {
     deps.hub?.broadcast({ type: 'feed_changed' })
   }
 
-  return {
-    page,
-    todosCreated,
-    todosSkippedDuplicate,
-  }
+  return result
 }

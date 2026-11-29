@@ -21,6 +21,7 @@ import {
   type MeetingErrorStatus,
   type MeetingTextFormat,
 } from './meetings.js'
+import { WikiConflictError, WikiValidationError } from './wiki/types.js'
 
 const MAX_JSON_BODY_BYTES = 1 * 1024 * 1024
 
@@ -356,6 +357,12 @@ export function mountMeetings(app: Hono, deps: MeetingsApiDeps): MountedMeetings
       if (err instanceof MeetingError) {
         const res = errorJson(err)
         return c.json(res.body, res.status)
+      }
+      if (err instanceof WikiValidationError) {
+        return c.json({ error: err.message, code: 'invalid_meeting_commit' }, 400)
+      }
+      if (err instanceof WikiConflictError) {
+        return c.json({ error: err.message, code: 'invalid_meeting_commit' }, 409)
       }
       throw err
     }

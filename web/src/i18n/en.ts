@@ -1546,6 +1546,7 @@ export const en = {
   'meetings.error.locked': 'One or more transcription settings are locked by environment variables.',
   'meetings.error.empty_title': 'Enter a meeting title before saving.',
   'meetings.error.invalid_meeting_commit': 'Check the meeting fields and try again.',
+  'meetings.error.textTooLarge': 'Transcript file exceeds the {max} limit. Trim or split it before importing.',
 } as const
 
 export type MessageKey = keyof typeof en

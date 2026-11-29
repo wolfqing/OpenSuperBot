@@ -480,4 +480,244 @@ describe('MeetingNotesDialog', () => {
     render(<MeetingNotesDialog roster={ROSTER} onSignedOut={onSignedOut} onClose={() => {}} />)
     await waitFor(() => expect(onSignedOut).toHaveBeenCalledTimes(1))
   })
+
+  it('prevents double-click concurrent getUserMedia and stops resolved tracks if switching to Step 2 or unmounting while pending', async () => {
+    const recorders: FakeMediaRecorder[] = []
+    class FakeMediaRecorder {
+      static isTypeSupported = vi.fn((mime: string) => mime === 'audio/webm')
+      state: 'inactive' | 'recording' | 'paused' = 'inactive'
+      mimeType = 'audio/webm'
+      ondataavailable: ((ev: { data: Blob }) => void) | null = null
+      onstop: (() => void) | null = null
+      constructor(public stream: MediaStream, _opts?: { mimeType?: string }) {
+        recorders.push(this)
+      }
+      start() { this.state = 'recording' }
+      stop() {
+        this.state = 'inactive'
+        this.ondataavailable?.({ data: new Blob([new Uint8Array([0x1a, 0x45, 0xdf, 0xa3])], { type: 'audio/webm' }) })
+        this.onstop?.()
+      }
+    }
+
+    vi.stubGlobal('MediaRecorder', FakeMediaRecorder)
+    vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:meeting-preview-race')
+    vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL) => {
+      const url = String(input)
+      if (url === '/api/meetings/capabilities') return jsonResponse(BASE_CAPABILITIES)
+      if (url === '/api/meetings/transcribe') {
+        return jsonResponse({
+          transcript: 'Captured clip transcript.',
+          engine: 'api',
+          format: 'webm',
+          charCount: 25,
+          truncated: false,
+        })
+      }
+      return jsonResponse({ error: 'not found' }, 404)
+    }))
+
+    // Case 1: Double-click while getUserMedia is pending only calls getUserMedia once,
+    // and unmounting before resolution immediately stops the resolved stream's tracks.
+    let resolvePending1!: (s: MediaStream) => void
+    const pending1 = new Promise<MediaStream>((resolve) => { resolvePending1 = resolve })
+    const trackStop1 = vi.fn()
+    const stream1 = { getTracks: () => [{ stop: trackStop1 }] } as unknown as MediaStream
+    const getUserMedia = vi.fn().mockReturnValueOnce(pending1)
+    vi.stubGlobal('navigator', { ...navigator, mediaDevices: { getUserMedia } })
+
+    const { unmount } = render(<MeetingNotesDialog roster={ROSTER} onClose={() => {}} />)
+    const startBtn = await screen.findByRole('button', { name: 'Start recording' })
+    fireEvent.click(startBtn)
+    expect(startBtn).toBeDisabled()
+    fireEvent.click(startBtn)
+    expect(getUserMedia).toHaveBeenCalledTimes(1)
+
+    unmount()
+    await act(async () => {
+      resolvePending1(stream1)
+      await Promise.resolve()
+    })
+    expect(trackStop1).toHaveBeenCalledTimes(1)
+    expect(recorders).toHaveLength(0)
+
+    // Case 2: Switching to Step 2 ("Edit manually") while getUserMedia is pending
+    // immediately stops the resolved stream's tracks and never starts background recording.
+    const quickTrackStop = vi.fn()
+    const quickStream = { getTracks: () => [{ stop: quickTrackStop }] } as unknown as MediaStream
+    let resolvePending2!: (s: MediaStream) => void
+    const pending2 = new Promise<MediaStream>((resolve) => { resolvePending2 = resolve })
+    const trackStop2 = vi.fn()
+    const stream2 = { getTracks: () => [{ stop: trackStop2 }] } as unknown as MediaStream
+    getUserMedia.mockResolvedValueOnce(quickStream).mockReturnValueOnce(pending2)
+
+    render(<MeetingNotesDialog roster={ROSTER} onClose={() => {}} />)
+    await userEvent.click(await screen.findByRole('button', { name: 'Start recording' }))
+    await userEvent.click(screen.getByRole('button', { name: 'Stop recording' }))
+    await userEvent.click(screen.getByRole('button', { name: 'Transcribe only' }))
+    expect(await screen.findByDisplayValue('Captured clip transcript.')).toBeInTheDocument()
+    expect(recorders).toHaveLength(1)
+
+    const startBtn2 = screen.getByRole('button', { name: 'Start recording' })
+    fireEvent.click(startBtn2)
+    expect(startBtn2).toBeDisabled()
+    expect(getUserMedia).toHaveBeenCalledTimes(3)
+
+    // Switch to Step 2 while getUserMedia is still pending
+    await userEvent.click(screen.getAllByRole('button', { name: 'Edit manually' })[0]!)
+    expect(await screen.findByLabelText('Meeting title')).toBeInTheDocument()
+
+    await act(async () => {
+      resolvePending2(stream2)
+      await Promise.resolve()
+    })
+    expect(trackStop2).toHaveBeenCalledTimes(1)
+    expect(recorders).toHaveLength(1)
+  })
+
+  it('isolates delayed async recorder1.onstop from clobbering recorder2 chunks, stream, or state', async () => {
+    const recorders: AsyncMediaRecorder[] = []
+    class AsyncMediaRecorder {
+      static isTypeSupported = vi.fn((mime: string) => mime === 'audio/webm')
+      state: 'inactive' | 'recording' | 'paused' = 'inactive'
+      mimeType = 'audio/webm'
+      ondataavailable: ((ev: { data: Blob }) => void) | null = null
+      onstop: (() => void) | null = null
+      constructor(public stream: MediaStream, _opts?: { mimeType?: string }) {
+        recorders.push(this)
+      }
+      start() { this.state = 'recording' }
+      stop() { this.state = 'inactive' }
+      flushStop(bytes: number[]) {
+        this.ondataavailable?.({ data: new Blob([new Uint8Array(bytes)], { type: 'audio/webm' }) })
+        this.onstop?.()
+      }
+    }
+
+    const trackStop1 = vi.fn()
+    const trackStop2 = vi.fn()
+    const stream1 = { getTracks: () => [{ stop: trackStop1 }] } as unknown as MediaStream
+    const stream2 = { getTracks: () => [{ stop: trackStop2 }] } as unknown as MediaStream
+    const getUserMedia = vi.fn().mockResolvedValueOnce(stream1).mockResolvedValueOnce(stream2)
+
+    vi.stubGlobal('MediaRecorder', AsyncMediaRecorder)
+    vi.stubGlobal('navigator', { ...navigator, mediaDevices: { getUserMedia } })
+    vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:meeting-preview-2')
+    vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL) => {
+      if (String(input) === '/api/meetings/capabilities') return jsonResponse(BASE_CAPABILITIES)
+      return jsonResponse({ error: 'not found' }, 404)
+    }))
+
+    render(<MeetingNotesDialog roster={ROSTER} onClose={() => {}} />)
+
+    // Start recorder 1, click Stop (async onstop not yet fired), then start recorder 2
+    await userEvent.click(await screen.findByRole('button', { name: 'Start recording' }))
+    await userEvent.click(screen.getByRole('button', { name: 'Stop recording' }))
+    await userEvent.click(screen.getByRole('button', { name: 'Start recording' }))
+    expect(recorders).toHaveLength(2)
+    expect(screen.getByText('Recording…')).toBeInTheDocument()
+
+    // Delayed recorder 1 events fire while recorder 2 is active
+    act(() => {
+      recorders[0]!.flushStop([1, 2, 3, 4])
+    })
+    expect(trackStop2).not.toHaveBeenCalled()
+    expect(screen.getByText('Recording…')).toBeInTheDocument()
+    expect(document.querySelector('audio.meeting-audio-preview')).toBeNull()
+
+    // Stopping recorder 2 produces only recorder 2's 2-byte clip
+    await userEvent.click(screen.getByRole('button', { name: 'Stop recording' }))
+    act(() => {
+      recorders[1]!.flushStop([9, 8])
+    })
+    expect(trackStop2).toHaveBeenCalledTimes(1)
+    expect(await screen.findByText('Recording ready (2 B)')).toBeInTheDocument()
+  })
+
+  it('keeps the Step 2 transcript textarea mounted when cleared so the user can type a replacement', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL) => {
+      if (String(input) === '/api/meetings/capabilities') return jsonResponse(BASE_CAPABILITIES)
+      return jsonResponse({ error: 'not found' }, 404)
+    }))
+
+    render(<MeetingNotesDialog roster={ROSTER} onClose={() => {}} />)
+
+    await userEvent.click(await screen.findByRole('tab', { name: 'Paste text' }))
+    await userEvent.type(screen.getByLabelText('Transcript or meeting notes'), 'Initial transcript text.')
+    await userEvent.click(screen.getByRole('button', { name: 'Edit manually' }))
+
+    const transcriptBox = await screen.findByLabelText('Transcript excerpt')
+    expect(transcriptBox).toHaveValue('Initial transcript text.')
+
+    await userEvent.clear(transcriptBox)
+    expect(screen.getByLabelText('Transcript excerpt')).toBeInTheDocument()
+    expect(screen.getByLabelText('Transcript excerpt')).toHaveValue('')
+
+    await userEvent.type(screen.getByLabelText('Transcript excerpt'), 'Replacement transcript text.')
+    expect(screen.getByLabelText('Transcript excerpt')).toHaveValue('Replacement transcript text.')
+  })
+
+  it('rejects oversized .txt files client-side without buffering or hitting the gateway', async () => {
+    const calls: string[] = []
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL) => {
+      const url = String(input)
+      calls.push(url)
+      if (url === '/api/meetings/capabilities') return jsonResponse(BASE_CAPABILITIES)
+      return jsonResponse({ error: 'not found' }, 404)
+    }))
+
+    const { container } = render(<MeetingNotesDialog roster={ROSTER} onClose={() => {}} />)
+
+    await userEvent.click(await screen.findByRole('tab', { name: 'Import file' }))
+    const dropzone = container.querySelector('.meeting-dropzone') as HTMLDivElement
+
+    const readSpy = vi.fn().mockResolvedValue('should never be read')
+    const oversizedTxt = new File(['x'], 'transcript-dump.txt', { type: 'text/plain' })
+    Object.defineProperty(oversizedTxt, 'size', { value: 3 * 1024 * 1024 })
+    Object.defineProperty(oversizedTxt, 'text', { value: readSpy })
+
+    fireEvent.drop(dropzone, { dataTransfer: { files: [oversizedTxt] } })
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('Transcript file exceeds')
+    expect(readSpy).not.toHaveBeenCalled()
+    expect(screen.queryByText('transcript-dump.txt')).not.toBeInTheDocument()
+    expect(calls.some((u) => u === '/api/meetings/transcribe')).toBe(false)
+  })
+
+  it('disables Add to-do at 10 items and enforces maxLength=140 on todo title inputs', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL) => {
+      if (String(input) === '/api/meetings/capabilities') return jsonResponse(BASE_CAPABILITIES)
+      return jsonResponse({ error: 'not found' }, 404)
+    }))
+
+    render(<MeetingNotesDialog roster={ROSTER} onClose={() => {}} />)
+
+    await userEvent.click(await screen.findByRole('tab', { name: 'Paste text' }))
+    await userEvent.type(screen.getByLabelText('Transcript or meeting notes'), 'Weekly planning notes')
+    await userEvent.click(screen.getByRole('button', { name: 'Edit manually' }))
+
+    const addTodoBtn = await screen.findByRole('button', { name: 'Add to-do' })
+    for (let i = 0; i < 10; i += 1) {
+      expect(addTodoBtn).toBeEnabled()
+      await userEvent.click(addTodoBtn)
+    }
+
+    const titleInputs = screen.getAllByPlaceholderText('Action item title…')
+    expect(titleInputs).toHaveLength(10)
+    for (const input of titleInputs) {
+      expect(input).toHaveAttribute('maxlength', '140')
+    }
+    expect(addTodoBtn).toBeDisabled()
+
+    // Attempting to click when disabled does not exceed 10 items
+    fireEvent.click(addTodoBtn)
+    expect(screen.getAllByPlaceholderText('Action item title…')).toHaveLength(10)
+
+    // Removing one re-enables Add to-do
+    await userEvent.click(screen.getAllByRole('button', { name: 'Remove to-do' })[0]!)
+    expect(screen.getAllByPlaceholderText('Action item title…')).toHaveLength(9)
+    expect(addTodoBtn).toBeEnabled()
+  })
 })

@@ -1972,6 +1972,7 @@ describe('Team Charter & Dispatch Plans API client', () => {
       'meetings.error.stt_invalid_url',
       'meetings.error.meeting_summarize_demo_unsupported',
       'meetings.error.locked',
+      'meetings.error.textTooLarge',
     ]
     for (const key of meetingKeys) {
       expect(en[key]).toBeTruthy()

@@ -1543,4 +1543,5 @@ export const zhCN: Record<MessageKey, string> = {
   'meetings.error.locked': '部分转写配置已由环境变量锁定，请在环境变量中修改。',
   'meetings.error.empty_title': '保存前请填写会议标题。',
   'meetings.error.invalid_meeting_commit': '请检查会议纪要字段后重试。',
+  'meetings.error.textTooLarge': '文本或字幕文件超过 {max} 上限，请裁剪或分段后再导入。',
 }

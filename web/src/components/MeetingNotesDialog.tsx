@@ -48,6 +48,8 @@ type EditableTodo = {
 }
 
 const DEFAULT_MAX_AUDIO_BYTES = 20 * 1024 * 1024
+const MAX_MEETING_TODOS = 10
+const MAX_TODO_TITLE_CHARS = 140
 const ACCEPT_FILES = '.webm,.wav,.mp3,.m4a,.mp4,.ogg,.flac,.txt,.srt,.vtt,audio/*,text/plain'
 const AUDIO_EXTS = new Set(['webm', 'wav', 'mp3', 'm4a', 'mp4', 'ogg', 'flac'])
 const TEXT_EXTS = new Set(['txt', 'srt', 'vtt'])
@@ -206,6 +208,7 @@ export function MeetingNotesDialog({
 
   // Step 1: recording state
   const [recordingState, setRecordingState] = useState<RecordingState>('idle')
+  const [startingMic, setStartingMic] = useState(false)
   const [elapsedSeconds, setElapsedSeconds] = useState(0)
   const [recordedAudio, setRecordedAudio] = useState<RecordedAudio | null>(null)
 
@@ -243,6 +246,7 @@ export function MeetingNotesDialog({
   const [draftOpenItems, setDraftOpenItems] = useState('')
   const [includeTranscript, setIncludeTranscript] = useState(true)
   const [draftTranscript, setDraftTranscript] = useState('')
+  const [hasTranscriptSection, setHasTranscriptSection] = useState(false)
   const [draftTodos, setDraftTodos] = useState<EditableTodo[]>([])
 
   // Step 3: committed result
@@ -250,18 +254,21 @@ export function MeetingNotesDialog({
 
   // Lifecycle & media hygiene refs
   const mountedRef = useRef(true)
+  const stepRef = useRef<WizardStep>(step)
+  stepRef.current = step
   const inputModeRef = useRef<InputMode>(inputMode)
   inputModeRef.current = inputMode
   const recordingStateRef = useRef<RecordingState>(recordingState)
   recordingStateRef.current = recordingState
+  const startingMicRef = useRef(false)
+  const recordAttemptRef = useRef(0)
   const mediaStreamRef = useRef<MediaStream | null>(null)
+  const activeStopStreamRef = useRef<(() => void) | null>(null)
   const mediaRecorderRef = useRef<MediaRecorder | null>(null)
-  const chunksRef = useRef<Blob[]>([])
   const timerRef = useRef<ReturnType<typeof setInterval> | undefined>(undefined)
   const audioUrlRef = useRef<string | null>(null)
   const requestAbortRef = useRef<AbortController | null>(null)
   const capsAbortRef = useRef<AbortController | null>(null)
-  const discardOnStopRef = useRef(false)
   const todoSeqRef = useRef(0)
   const scrimDown = useRef(false)
 
@@ -277,6 +284,12 @@ export function MeetingNotesDialog({
   }, [])
 
   const releaseStreamTracks = useCallback(() => {
+    const stopFn = activeStopStreamRef.current
+    activeStopStreamRef.current = null
+    if (stopFn) {
+      stopFn()
+      return
+    }
     const stream = mediaStreamRef.current
     mediaStreamRef.current = null
     if (!stream) return
@@ -303,11 +316,16 @@ export function MeetingNotesDialog({
   }, [])
 
   const stopActiveRecorder = useCallback((discard: boolean) => {
-    discardOnStopRef.current = discard
+    if (discard) {
+      recordAttemptRef.current += 1
+      startingMicRef.current = false
+      if (mountedRef.current) setStartingMic(false)
+    }
     clearTimer()
     recordingStateRef.current = 'idle'
     if (mountedRef.current) setRecordingState('idle')
     const recorder = mediaRecorderRef.current
+    mediaRecorderRef.current = null
     if (recorder && recorder.state !== 'inactive') {
       try {
         recorder.stop()
@@ -315,11 +333,7 @@ export function MeetingNotesDialog({
         // ignore
       }
     }
-    mediaRecorderRef.current = null
     releaseStreamTracks()
-    if (discard) {
-      chunksRef.current = []
-    }
   }, [clearTimer, releaseStreamTracks])
 
   const loadCapabilities = useCallback(async () => {
@@ -381,10 +395,9 @@ export function MeetingNotesDialog({
 
   const switchInputMode = (next: InputMode) => {
     if (next === inputMode) return
-    if (recordingStateRef.current !== 'idle' || mediaStreamRef.current) {
-      stopActiveRecorder(true)
-    }
+    stopActiveRecorder(true)
     setStepError(null)
+    inputModeRef.current = next
     setInputMode(next)
   }
 
@@ -397,23 +410,48 @@ export function MeetingNotesDialog({
   }
 
   const startRecording = async () => {
-    if (!canRecordMic || busyPhase !== null) return
+    if (!canRecordMic || busyPhase !== null || startingMicRef.current || recordingStateRef.current !== 'idle') return
     setStepError(null)
     stopActiveRecorder(true)
+    const attempt = ++recordAttemptRef.current
+    startingMicRef.current = true
+    setStartingMic(true)
     revokeAudioUrl()
     setRecordedAudio(null)
     setElapsedSeconds(0)
+
+    let stopLocalStream: (() => void) | null = null
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
-      if (!mountedRef.current || inputModeRef.current !== 'record') {
+      let localStreamStopped = false
+      stopLocalStream = () => {
+        if (localStreamStopped) return
+        localStreamStopped = true
         for (const track of stream.getTracks()) {
-          try { track.stop() } catch { /* ignore */ }
+          try {
+            track.stop()
+          } catch {
+            // ignore
+          }
         }
+        if (mediaStreamRef.current === stream) mediaStreamRef.current = null
+        if (activeStopStreamRef.current === stopLocalStream) activeStopStreamRef.current = null
+      }
+
+      if (
+        !mountedRef.current
+        || attempt !== recordAttemptRef.current
+        || inputModeRef.current !== 'record'
+        || stepRef.current !== 'capture'
+      ) {
+        stopLocalStream()
         return
       }
+
       mediaStreamRef.current = stream
-      chunksRef.current = []
-      discardOnStopRef.current = false
+      activeStopStreamRef.current = stopLocalStream
+
+      const localChunks: Blob[] = []
       const chosenMime = pickRecorderMimeType()
       const recorder = chosenMime
         ? new MediaRecorder(stream, { mimeType: chosenMime })
@@ -422,20 +460,25 @@ export function MeetingNotesDialog({
 
       recorder.ondataavailable = (ev) => {
         if (ev.data && ev.data.size > 0) {
-          chunksRef.current.push(ev.data)
+          localChunks.push(ev.data)
         }
       }
       recorder.onstop = () => {
-        clearTimer()
-        releaseStreamTracks()
+        if (attempt === recordAttemptRef.current) clearTimer()
+        stopLocalStream?.()
         if (mediaRecorderRef.current === recorder) mediaRecorderRef.current = null
-        if (discardOnStopRef.current || !mountedRef.current) {
-          chunksRef.current = []
+        if (
+          !mountedRef.current
+          || attempt !== recordAttemptRef.current
+          || inputModeRef.current !== 'record'
+          || stepRef.current !== 'capture'
+        ) {
           return
         }
+        recordingStateRef.current = 'idle'
+        setRecordingState('idle')
         const blobType = recorder.mimeType || chosenMime || 'audio/webm'
-        const blob = new Blob(chunksRef.current, { type: blobType })
-        chunksRef.current = []
+        const blob = new Blob(localChunks, { type: blobType })
         if (blob.size === 0) {
           setStepError(tRef.current('meetings.record.failed'))
           return
@@ -455,23 +498,35 @@ export function MeetingNotesDialog({
         })
       }
 
+      recorder.start()
       recordingStateRef.current = 'recording'
       setRecordingState('recording')
+      clearTimer()
       timerRef.current = setInterval(() => {
         if (recordingStateRef.current === 'recording') {
           setElapsedSeconds((prev) => prev + 1)
         }
       }, 1000)
-      recorder.start()
     } catch (err) {
-      releaseStreamTracks()
-      recordingStateRef.current = 'idle'
-      setRecordingState('idle')
-      const name = err instanceof Error ? err.name : ''
-      if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
-        setStepError(t('meetings.record.permissionDenied'))
-      } else {
-        setStepError(t('meetings.record.failed'))
+      stopLocalStream?.()
+      if (attempt === recordAttemptRef.current) {
+        clearTimer()
+        mediaRecorderRef.current = null
+        recordingStateRef.current = 'idle'
+        if (mountedRef.current) {
+          setRecordingState('idle')
+          const name = err instanceof Error ? err.name : ''
+          if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+            setStepError(tRef.current('meetings.record.permissionDenied'))
+          } else {
+            setStepError(tRef.current('meetings.record.failed'))
+          }
+        }
+      }
+    } finally {
+      if (attempt === recordAttemptRef.current) {
+        startingMicRef.current = false
+        if (mountedRef.current) setStartingMic(false)
       }
     }
   }
@@ -520,6 +575,12 @@ export function MeetingNotesDialog({
     const isAudioMime = mime.startsWith('audio/')
 
     if (isTextExt || (!isAudioExt && isTextMime)) {
+      const maxTextBytes = Math.min(2 * 1024 * 1024, (capabilities?.maxTextChars ?? 120_000) * 8)
+      if (file.size > maxTextBytes) {
+        setSelectedFile(null)
+        setStepError(t('meetings.error.textTooLarge', { max: humanSize(maxTextBytes) }))
+        return
+      }
       const format: 'txt' | 'srt' | 'vtt' = ext === 'srt' ? 'srt' : (ext === 'vtt' || mime === 'text/vtt') ? 'vtt' : 'txt'
       try {
         const text = await readFileAsText(file)
@@ -614,6 +675,8 @@ export function MeetingNotesDialog({
   }
 
   const populateReviewFromDraft = useCallback((draft: MeetingSummaryDraft, transcriptText: string) => {
+    stopActiveRecorder(true)
+    const hasTranscript = Boolean(transcriptText.trim())
     setDraftTitle(draft.title || titleHint.trim())
     setDraftDate(draft.meetingDate || todayDateString())
     setDraftSummary(draft.summary || '')
@@ -623,9 +686,10 @@ export function MeetingNotesDialog({
     setDraftDecisions(draft.decisions.join('\n'))
     setDraftOpenItems(draft.openItems.join('\n'))
     setDraftTranscript(transcriptText)
-    setIncludeTranscript(Boolean(transcriptText.trim()))
+    setHasTranscriptSection(hasTranscript)
+    setIncludeTranscript(hasTranscript)
     setDraftTodos(
-      draft.todos.map((item) => {
+      draft.todos.slice(0, MAX_MEETING_TODOS).map((item) => {
         const detailParts = [item.detail.trim()]
         if (item.dueHint.trim() && !item.detail.toLowerCase().includes(item.dueHint.trim().toLowerCase())) {
           detailParts.push(item.dueHint.trim())
@@ -640,10 +704,13 @@ export function MeetingNotesDialog({
         }
       }),
     )
+    stepRef.current = 'review'
     setStep('review')
-  }, [roster, titleHint])
+  }, [roster, stopActiveRecorder, titleHint])
 
   const enterManualReview = useCallback((transcriptText: string) => {
+    stopActiveRecorder(true)
+    const hasTranscript = Boolean(transcriptText.trim())
     setDraftTitle(titleHint.trim())
     setDraftDate(todayDateString())
     setDraftSummary('')
@@ -653,11 +720,13 @@ export function MeetingNotesDialog({
     setDraftDecisions('')
     setDraftOpenItems('')
     setDraftTranscript(transcriptText)
-    setIncludeTranscript(Boolean(transcriptText.trim()))
+    setHasTranscriptSection(hasTranscript)
+    setIncludeTranscript(hasTranscript)
     setDraftTodos([])
     setStepError(null)
+    stepRef.current = 'review'
     setStep('review')
-  }, [titleHint])
+  }, [stopActiveRecorder, titleHint])
 
   const runTranscribeRequest = async (signal: AbortSignal): Promise<{ transcript: string; truncated: boolean }> => {
     if (inputMode === 'paste') {
@@ -849,7 +918,9 @@ export function MeetingNotesDialog({
         controller.signal,
       )
       if (!mountedRef.current || controller.signal.aborted) return
+      stopActiveRecorder(true)
       setCommitResult(result)
+      stepRef.current = 'done'
       setStep('done')
       onCommitted?.(result)
     } catch (err) {
@@ -875,24 +946,30 @@ export function MeetingNotesDialog({
     setTitleHint('')
     setCleanedTranscript('')
     setTranscriptTruncated(false)
+    setDraftTranscript('')
+    setHasTranscriptSection(false)
     setDraftTodos([])
     setCommitResult(null)
     setStepError(null)
+    stepRef.current = 'capture'
     setStep('capture')
   }
 
   const addManualTodo = () => {
-    setDraftTodos((prev) => [
-      ...prev,
-      {
-        id: `todo-${++todoSeqRef.current}`,
-        selected: true,
-        title: '',
-        detail: '',
-        ownerBotId: '',
-        duplicateOfExisting: false,
-      },
-    ])
+    setDraftTodos((prev) => {
+      if (prev.length >= MAX_MEETING_TODOS) return prev
+      return [
+        ...prev,
+        {
+          id: `todo-${++todoSeqRef.current}`,
+          selected: true,
+          title: '',
+          detail: '',
+          ownerBotId: '',
+          duplicateOfExisting: false,
+        },
+      ]
+    })
   }
 
   const updateTodoRow = (id: string, patch: Partial<EditableTodo>) => {
@@ -1024,7 +1101,7 @@ export function MeetingNotesDialog({
                             <button
                               type="button"
                               className="meeting-primary-btn"
-                              disabled={busy}
+                              disabled={busy || startingMic}
                               onClick={() => { void startRecording() }}
                             >
                               <MicIcon size={14} />
@@ -1319,7 +1396,7 @@ export function MeetingNotesDialog({
                     <button
                       type="button"
                       className="vault-small-btn"
-                      disabled={busy || !hasReadyInput || recordingState !== 'idle'}
+                      disabled={busy || startingMic || !hasReadyInput || recordingState !== 'idle'}
                       onClick={() => { void handleTranscribe(false) }}
                     >
                       {busyPhase === 'transcribing' ? t('meetings.status.transcribing') : t('meetings.action.transcribeOnly')}
@@ -1328,7 +1405,7 @@ export function MeetingNotesDialog({
                   <button
                     type="button"
                     className="meeting-primary-btn"
-                    disabled={busy || !hasReadyInput || recordingState !== 'idle'}
+                    disabled={busy || startingMic || !hasReadyInput || recordingState !== 'idle'}
                     onClick={() => { void handleTranscribe(true) }}
                   >
                     {busyPhase === 'transcribing'
@@ -1437,7 +1514,7 @@ export function MeetingNotesDialog({
                   </label>
                 </div>
 
-                {draftTranscript ? (
+                {hasTranscriptSection || draftTranscript.length > 0 ? (
                   <div className="meeting-transcript-toggle-box">
                     <label className="meeting-checkbox-label">
                       <input
@@ -1467,7 +1544,7 @@ export function MeetingNotesDialog({
                     <button
                       type="button"
                       className="vault-small-btn"
-                      disabled={busy}
+                      disabled={busy || draftTodos.length >= MAX_MEETING_TODOS}
                       onClick={addManualTodo}
                     >
                       <PlusIcon size={12} />
@@ -1495,7 +1572,7 @@ export function MeetingNotesDialog({
                                 type="text"
                                 className="meeting-todo-title-input"
                                 value={item.title}
-                                maxLength={200}
+                                maxLength={MAX_TODO_TITLE_CHARS}
                                 disabled={busy}
                                 placeholder={t('meetings.review.todoTitlePlaceholder')}
                                 onChange={(e) => updateTodoRow(item.id, { title: e.target.value })}
@@ -1549,7 +1626,12 @@ export function MeetingNotesDialog({
                     type="button"
                     className="vault-small-btn"
                     disabled={busy}
-                    onClick={() => { setStepError(null); setStep('capture') }}
+                    onClick={() => {
+                      setStepError(null)
+                      setHasTranscriptSection(false)
+                      stepRef.current = 'capture'
+                      setStep('capture')
+                    }}
                   >
                     {t('meetings.review.back')}
                   </button>

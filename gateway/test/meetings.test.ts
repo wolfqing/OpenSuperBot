@@ -19,6 +19,7 @@ import { createHub } from '../src/hub.js'
 import { createStubLLM, type AssistantTurn, type ChatMsg, type ChatOptions, type LLM, type ToolDef } from '../src/llm.js'
 import { mountMeetings } from '../src/meetings-api.js'
 import {
+  buildCleanCliEnv,
   commitMeetingNotes,
   createMeetingConcurrencyState,
   DEFAULT_STT_MODEL,
@@ -31,6 +32,7 @@ import {
   MAX_MEETING_TRANSCRIPT_EXCERPT_CHARS,
   MeetingError,
   parseTranscriptText,
+  POSIX_SAFE_BIN_DIRS,
   readSttApiKey,
   resolveMeetingSttConfig,
   saveSttApiKey,
@@ -48,7 +50,7 @@ import { createApp } from '../src/server.js'
 import { readSavedSettings, saveSettings } from '../src/settings.js'
 import { wikiPageFilePath } from '../src/wiki/mirror.js'
 import { parseWikiSections } from '../src/wiki/sections.js'
-import { archiveWikiPage, getWikiPage } from '../src/wiki/store.js'
+import { archiveWikiPage, getWikiPage, listWikiPages, patchWikiPage } from '../src/wiki/store.js'
 import { WIKI_SLUG_RE } from '../src/wiki/types.js'
 
 const tempDirs: string[] = []
@@ -120,6 +122,46 @@ describe('audio magic-byte validation', () => {
     for (const sample of samples) {
       expect(validateAudioMagicBytes(sample, 'audio/wav')).toBeNull()
     }
+  })
+
+  it('rejects HTML/SVG polyglots in ftyp and ID3 headers while accepting valid M4A and ID3v2.3 headers', () => {
+    const polyglotsAndInvalid = [
+      Buffer.from('<!--ftypM4A --><script>alert(1)</script>'),
+      Buffer.from('ID3\n<script>alert(1)</script>'),
+      Buffer.concat([Buffer.from('ID3', 'ascii'), Buffer.from([0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])]), // major < 2
+      Buffer.concat([Buffer.from('ID3', 'ascii'), Buffer.from([0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])]), // major > 4
+      Buffer.concat([Buffer.from('ID3', 'ascii'), Buffer.from([0x03, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00])]), // revision != 0
+      Buffer.concat([Buffer.from('ID3', 'ascii'), Buffer.from([0x03, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00])]), // non-synchsafe size
+      Buffer.concat([Buffer.from('ID3', 'ascii'), Buffer.from([0x03, 0x00, 0x00, 0x00, 0x00, 0x00])]), // < 10 bytes
+      Buffer.concat([Buffer.from([0x00, 0x00, 0x00, 0x08]), Buffer.from('ftypM4A ', 'ascii')]), // boxSize < 12
+      Buffer.concat([Buffer.from([0x00, 0x01, 0x00, 0x04]), Buffer.from('ftypM4A ', 'ascii')]), // boxSize > 65536
+      Buffer.concat([Buffer.from([0x00, 0x00, 0x00, 0x0e]), Buffer.from('ftypM4A ', 'ascii')]), // boxSize % 4 !== 0
+      Buffer.concat([Buffer.from([0x00, 0x00, 0x00, 0x14]), Buffer.from('ftyphtml', 'ascii'), Buffer.alloc(8)]), // unknown brand
+    ]
+    for (const sample of polyglotsAndInvalid) {
+      expect(validateAudioMagicBytes(sample)).toBeNull()
+    }
+
+    const validM4aBox20 = Buffer.concat([
+      Buffer.from([0x00, 0x00, 0x00, 0x14]),
+      Buffer.from('ftypM4A ', 'ascii'),
+      Buffer.alloc(8),
+    ])
+    expect(validateAudioMagicBytes(validM4aBox20)).toEqual({
+      format: 'm4a',
+      ext: 'm4a',
+      mimeType: 'audio/mp4',
+    })
+
+    const validId3v23 = Buffer.concat([
+      Buffer.from('ID3', 'ascii'),
+      Buffer.from([0x03, 0x00, 0x00, 0x00, 0x00, 0x10, 0x7f]),
+    ])
+    expect(validateAudioMagicBytes(validId3v23)).toEqual({
+      format: 'mp3',
+      ext: 'mp3',
+      mimeType: 'audio/mpeg',
+    })
   })
 })
 
@@ -237,6 +279,37 @@ describe('STT URL SSRF validation', () => {
     for (const [input, expected] of allowed) {
       expect(validateSttBaseUrl(input)).toEqual({ ok: true, url: expected })
     }
+  })
+
+  it('rejects trailing ?, #, and backslashes, and canonicalizes uppercase hosts without wiping stored STT keys', () => {
+    for (const bad of [
+      'https://api.openai.com/v1?',
+      'https://api.openai.com/v1#',
+      'https://api.openai.com\\v1',
+    ]) {
+      expect(validateSttBaseUrl(bad).ok, `expected rejected: ${bad}`).toBe(false)
+    }
+
+    expect(validateSttBaseUrl('HTTPS://API.OPENAI.COM/v1/')).toEqual({
+      ok: true,
+      url: 'https://api.openai.com/v1',
+    })
+
+    const db = openDb(':memory:')
+    const dataDir = makeTempDir()
+    const key = synthOpenAiKey('canonical123456')
+    updateMeetingSttConfig(db, dataDir, {}, {
+      baseURL: 'https://api.openai.com/v1',
+      apiKey: key,
+    })
+    // Re-saving same host with uppercase letters and trailing slash must NOT falsely wipe stored key
+    const resaved = updateMeetingSttConfig(db, dataDir, {}, {
+      baseURL: 'HTTPS://API.OPENAI.COM/v1/',
+    })
+    expect(resaved.baseURL).toBe('https://api.openai.com/v1')
+    expect(resaved.key.set).toBe(true)
+    expect(readSttApiKey(dataDir)).toBe(key)
+    db.close()
   })
 })
 
@@ -608,6 +681,61 @@ describe('local Whisper CLI detection & execution', () => {
     expect(capPyBadModel.model).toBe('base')
   })
 
+  it('rejects relative or flag-like OPENSUPERBOT_WHISPER_MODEL paths for whisper-cli', () => {
+    for (const relPath of ['-evil.bin', 'models/ggml-base.bin', './ggml-base.bin']) {
+      const lstatSpy = vi.fn(() => ({ isFile: () => true, isSymbolicLink: () => false, size: 1024 }))
+      const cap = detectLocalWhisperCli({
+        platform: 'darwin',
+        env: { OPENSUPERBOT_WHISPER_MODEL: relPath },
+        exists: (p) => p === '/opt/homebrew/bin/whisper-cli',
+        isExecutable: () => true,
+        lstat: lstatSpy,
+      })
+      expect(cap).toEqual({
+        available: false,
+        engine: null,
+        model: null,
+        hasFfmpeg: false,
+        needsModelPath: true,
+      })
+      expect(lstatSpy).not.toHaveBeenCalled()
+    }
+  })
+
+  it('pins POSIX PATH in buildCleanCliEnv to POSIX_SAFE_BIN_DIRS while preserving Windows PATH', () => {
+    const expectedPosixPath = POSIX_SAFE_BIN_DIRS.join(':')
+
+    const macPackaged = buildCleanCliEnv(
+      {
+        PATH: '/usr/bin:/bin',
+        HOME: '/Users/operator',
+        OPENSUPERBOT_TOKEN: 'secret-token',
+      },
+      'darwin',
+    )
+    expect(macPackaged.PATH).toBe(expectedPosixPath)
+    expect(macPackaged.HOME).toBe('/Users/operator')
+    expect(macPackaged.OPENSUPERBOT_TOKEN).toBeUndefined()
+
+    const customPosix = buildCleanCliEnv(
+      { PATH: '/tmp/untrusted-bin:/custom/bin:/usr/bin' },
+      'linux',
+    )
+    expect(customPosix.PATH).toBe(expectedPosixPath)
+
+    const winEnv = buildCleanCliEnv(
+      {
+        PATH: 'C:\\Windows\\System32;C:\\Tools',
+        SystemRoot: 'C:\\Windows',
+        OPENSUPERBOT_TOKEN: 'secret-token',
+      },
+      'win32',
+    )
+    expect(winEnv.PATH).toBe('C:\\Windows\\System32;C:\\Tools')
+    expect(winEnv.SystemRoot).toBe('C:\\Windows')
+    expect(winEnv.OPENSUPERBOT_TOKEN).toBeUndefined()
+  })
+
   it('runs mock execFile with clean env, transcodes non-WAV when ffmpeg exists, enforces single-flight 409, and always cleans tmpDir', async () => {
     const modelPath = '/models/ggml-base.bin'
     const runtimeWithFfmpeg: LocalWhisperRuntime = {
@@ -943,6 +1071,169 @@ describe('meeting notes atomic commit', () => {
     // 4. Empty title rejected
     expect(() => commitMeetingNotes({ title: '   ' }, { db, dataDir })).toThrow(MeetingError)
     expect(listTodos(db)).toHaveLength(3) // 1 pre-existing + 2 created
+
+    db.close()
+  })
+
+  it('commits valid titles like "xAI roadmap review" and "SK Telecom weekly sync" with secret-safe fallback slugs', async () => {
+    const db = openDb(':memory:')
+    const dataDir = makeTempDir()
+    const app = new Hono()
+    mountMeetings(app, {
+      db,
+      dataDir,
+      env: {},
+      getLlm: () => createStubLLM(),
+      now: () => new Date(Date.UTC(2026, 10, 29, 10, 0, 0)),
+    })
+
+    for (const title of ['xAI roadmap review', 'SK Telecom weekly sync']) {
+      const res = await app.request('/api/meetings/commit', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title,
+          meetingDate: '2026-11-29',
+          summary: `Notes for ${title}`,
+        }),
+      })
+      expect(res.status, `expected 201 for "${title}"`).toBe(201)
+      const body = await res.json()
+      expect(body.page.title).toBe(title)
+      expect(body.page.slug).toMatch(/^2026-11-29-meeting-[0-9a-f]{6}$/)
+      expect(WIKI_SLUG_RE.test(body.page.slug)).toBe(true)
+      expect(existsSync(wikiPageFilePath(dataDir, 'session', body.page.slug))).toBe(true)
+    }
+
+    // Suffixed candidate whose -2 suffix makes it match secret regex must also fall back safely
+    const first = commitMeetingNotes(
+      { title: 'sk abcdef', meetingDate: '2026-11-29' },
+      { db, dataDir, now: Date.UTC(2026, 10, 29, 10, 5, 0) },
+    )
+    expect(first.page.slug).toBe('2026-11-29-sk-abcdef')
+    const second = commitMeetingNotes(
+      { title: 'sk abcdef', meetingDate: '2026-11-29' },
+      { db, dataDir, now: Date.UTC(2026, 10, 29, 10, 6, 0) },
+    )
+    expect(second.page.slug).toMatch(/^2026-11-29-meeting-[0-9a-f]{6}$/)
+    expect(getWikiPage(db, 'session', second.page.slug)?.title).toBe('sk abcdef')
+
+    db.close()
+  })
+
+  it('rolls back Wiki page and skips disk mirror & broadcasts if todo insertion fails inside commitMeetingNotes', () => {
+    const db = openDb(':memory:')
+    const dataDir = makeTempDir()
+    const hub = createHub()
+    const events: Array<{ type: string }> = []
+    hub.add({ send: (raw) => events.push(JSON.parse(raw)) })
+
+    db.exec(`
+      CREATE TRIGGER fail_todo_insert
+      BEFORE INSERT ON todos
+      BEGIN
+        SELECT RAISE(ABORT, 'simulated todo failure');
+      END;
+    `)
+
+    expect(() =>
+      commitMeetingNotes(
+        {
+          title: 'Atomic Rollback Check',
+          meetingDate: '2026-11-29',
+          summary: 'Should roll back completely.',
+          todos: [{ title: 'Trigger failure on insert', detail: 'Should abort' }],
+        },
+        { db, dataDir, hub, now: Date.UTC(2026, 10, 29, 11, 0, 0) },
+      ),
+    ).toThrow(/simulated todo failure/)
+
+    expect(listWikiPages(db).pages).toHaveLength(0)
+    expect(Number(db.prepare('SELECT COUNT(*) FROM wiki_revisions').pluck().get())).toBe(0)
+    expect(Number(db.prepare('SELECT COUNT(*) FROM wiki_fts').pluck().get())).toBe(0)
+    expect(listTodos(db)).toHaveLength(0)
+    expect(existsSync(wikiPageFilePath(dataDir, 'session', '2026-11-29-atomic-rollback-check'))).toBe(false)
+    expect(events).toHaveLength(0)
+
+    db.close()
+  })
+
+  it('auto-closes unclosed markdown code fences in ## Transcript (short & truncated mid-fence) so ## Change Log remains intact for wiki_patch', () => {
+    const db = openDb(':memory:')
+    const dataDir = makeTempDir()
+
+    // 1. Short transcript with unclosed backtick fence
+    const shortRes = commitMeetingNotes(
+      {
+        title: 'Unclosed Backtick Fence',
+        meetingDate: '2026-11-29',
+        summary: 'Code snippet left unclosed.',
+        transcript: 'Speaker: Here is the snippet\n```ts\nconst answer = 42',
+      },
+      { db, dataDir, now: Date.UTC(2026, 10, 29, 12, 0, 0) },
+    )
+    const shortParsed = parseWikiSections(shortRes.page.body)
+    expect(shortParsed.sections.map((s) => s.heading)).toEqual(['Overview', 'Transcript', 'Change Log'])
+    expect(shortParsed.sections[2]!.managedKey).toBe('changeLog')
+
+    // Subsequent wiki_patch preserves ## Transcript and updates ## Change Log cleanly
+    const patchedShort = patchWikiPage(
+      db,
+      {
+        kind: 'session',
+        slug: shortRes.page.slug,
+        editedBy: 'chief',
+        keyFacts: { add: [{ text: 'Follow-up patch preserved Change Log' }] },
+      },
+      { dataDir, now: Date.UTC(2026, 10, 29, 12, 5, 0) },
+    )
+    const patchedShortParsed = parseWikiSections(patchedShort.page.body)
+    expect(patchedShortParsed.sections.some((s) => s.heading === 'Transcript')).toBe(true)
+    expect(patchedShortParsed.sections.filter((s) => s.managedKey === 'changeLog')).toHaveLength(1)
+
+    // 2. Short transcript with unclosed 4-tilde fence
+    const tildeRes = commitMeetingNotes(
+      {
+        title: 'Unclosed Tilde Fence',
+        meetingDate: '2026-11-29',
+        transcript: 'Notes:\n~~~~yaml\nkey: value',
+      },
+      { db, dataDir, now: Date.UTC(2026, 10, 29, 12, 10, 0) },
+    )
+    const tildeParsed = parseWikiSections(tildeRes.page.body)
+    expect(tildeParsed.sections.map((s) => s.heading)).toEqual(['Overview', 'Transcript', 'Change Log'])
+    expect(tildeParsed.sections[2]!.managedKey).toBe('changeLog')
+
+    // 3. Long transcript truncated mid-fence (> MAX_MEETING_TRANSCRIPT_EXCERPT_CHARS)
+    const longFencedTranscript =
+      'Intro\n```python\n' + 'print("meeting line")\n'.repeat(1200) + '\n```'
+    const truncRes = commitMeetingNotes(
+      {
+        title: 'Truncated Mid Fence',
+        meetingDate: '2026-11-29',
+        transcript: longFencedTranscript,
+      },
+      { db, dataDir, now: Date.UTC(2026, 10, 29, 12, 15, 0) },
+    )
+    const truncParsed = parseWikiSections(truncRes.page.body)
+    expect(truncParsed.sections.map((s) => s.heading)).toEqual(['Overview', 'Transcript', 'Change Log'])
+    expect(truncParsed.sections[2]!.managedKey).toBe('changeLog')
+    const truncTranscriptContent = truncParsed.sections[1]!.content.trimEnd()
+    expect(truncTranscriptContent.length).toBeLessThanOrEqual(MAX_MEETING_TRANSCRIPT_EXCERPT_CHARS)
+    expect(truncTranscriptContent).toContain('…[transcript truncated]')
+
+    const patchedTrunc = patchWikiPage(
+      db,
+      {
+        kind: 'session',
+        slug: truncRes.page.slug,
+        editedBy: 'chief',
+        decisions: { add: [{ text: 'Patch after mid-fence truncation succeeded' }] },
+      },
+      { dataDir, now: Date.UTC(2026, 10, 29, 12, 20, 0) },
+    )
+    const patchedTruncParsed = parseWikiSections(patchedTrunc.page.body)
+    expect(patchedTruncParsed.sections.filter((s) => s.managedKey === 'changeLog')).toHaveLength(1)
 
     db.close()
   })
