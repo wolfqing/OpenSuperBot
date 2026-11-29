@@ -1,6 +1,6 @@
 # Phase 15 设计规格：本机硬件探测与本地模型推荐（Model Autopilot）
 
-- **状态**：待审阅
+- **状态**：已批准
 - **分支 / 工作树**：`feat/model-autopilot`（`.superpowers/worktree-phase15-autopilot`）
 - **日期**：2026-11-29
 - **数据库 Schema 变更**：无（保持 `SCHEMA_VERSION = 28`）
