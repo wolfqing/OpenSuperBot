@@ -1,7 +1,7 @@
 # Phase 14 设计规格：个人工作画像（Personal Profile）与群聊防漏回钩子（`room-reply-guard`）
 
 **日期：** 2026-11-29  
-**状态：** 待审阅  
+**状态：** 已批准  
 **分支：** `feat/personal-profile-room-guard`（基于 `origin/main`）  
 **范围：** 包含两个零额外重依赖的协作与个性化加固子系统：（1）**操作者个人工作画像**（`<data>/profile.md`，由网关原子托管、以有界预算注入全员系统提示词，并提供受鉴权保护的 `GET/PUT /api/profile`、`POST /api/profile/suggest` 干净对话建议草稿及设置页可视化编辑界面）；（2）**群聊防漏回钩子（`room-reply-guard`）**（`gateway/src/room-reply-guard.ts` + `agent.ts` + `server.ts`，覆盖群聊被 `@点名` / Chief 收尾 / 执行工具后漏答的自动追回补答，以及未点名全员发问时的 `[NO_REPLY]` 静默礼让与防全员静默兜底）。
 
