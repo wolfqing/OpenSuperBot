@@ -185,7 +185,7 @@ export async function assertPublicUrl(rawUrl: string, lookup: LookupLike = defau
   return parsed
 }
 
-async function readBoundedText(res: Response, maxBytes = MAX_BODY_BYTES): Promise<string> {
+export async function readBoundedText(res: Response, maxBytes = MAX_BODY_BYTES): Promise<string> {
   if (!res.body) return (await res.text()).slice(0, maxBytes)
   const reader = res.body.getReader()
   const chunks: Uint8Array[] = []

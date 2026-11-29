@@ -28,7 +28,7 @@ export const MANAGE_SPACE_TOOL: ToolDef = {
   function: {
     name: MANAGE_SPACE_TOOL_NAME,
     description:
-      'Create or update a Space (live dashboard, rich card gallery, or full sandboxed HTML/CSS/SVG/JS canvas) when your operator asks. Call read_skill("space-design") first to craft strong visual hierarchy, themes, Bento layouts, rich image cards, or bespoke HTML designs. Only available in operator-started turns.',
+      'Create or update a general Space when your operator asks. For real NBA schedules, scores, or standings, use create_nba_space instead. Call read_skill("space-design") first to craft strong visual hierarchy, themes, rich image cards, or a custom HTML canvas. Only available in operator-started turns.',
     parameters: {
       type: 'object',
       properties: {

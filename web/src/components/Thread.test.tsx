@@ -32,6 +32,18 @@ describe('Thread', () => {
     expect(screen.getByText('Done.')).toBeInTheDocument()
   })
 
+  it('opens a valid Space link in the current window and leaves other fragments as text', () => {
+    const message: Message = {
+      id: 4, thread_id: 'dm:researcher', sender: 'researcher', kind: 'text', payload: null, created_at: 4,
+      content: '[NBA Space](#space=space-0123abcd) [Other fragment](#thread=dm:other)',
+    }
+    render(<Thread conversation={dm} roster={roster} messages={[message]} thinking={false} onSend={() => {}} onDecide={() => {}} />)
+    const anchor = screen.getByRole('link', { name: 'NBA Space' })
+    expect(anchor).toHaveAttribute('href', '#space=space-0123abcd')
+    expect(anchor).not.toHaveAttribute('target')
+    expect(screen.queryByRole('link', { name: 'Other fragment' })).toBeNull()
+  })
+
   it('shows a file the operator sent under its name, and says so once it was removed', () => {
     const withFiles: Message[] = [...messages, {
       id: 4, thread_id: 'dm:researcher', sender: 'user', kind: 'attachment', content: '', created_at: 4,
