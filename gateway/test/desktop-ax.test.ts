@@ -9,6 +9,7 @@ import { createFakeComputer } from '../src/computer.js'
 import { ensureDmThread, getBotDesktopAx, listMessages, openDb, setBotDesktopAx, upsertBot } from '../src/db.js'
 import {
   MACOS_JXA_SCRIPT,
+  MAX_DESKTOP_TYPE_CHARS,
   WINDOWS_PS_SCRIPT,
   checkBlockedDesktopApp,
   createDesktopAxDriver,
@@ -18,13 +19,24 @@ import {
   isAppInAllowlist,
   isFrozenDesktopAxGuardrailExecution,
   normalizeAllowedDesktopApps,
+  normalizePathArg,
   parseDesktopPressInput,
+  validateDesktopTypeText,
+  verifyTargetNotBlockedAtRuntime,
   type DesktopAxDriver,
   type DesktopAxFrontmostApp,
   type DesktopAxRunningApp,
   type ExecWithStdinInput,
   type FrozenDesktopAxGuardrailExecution,
 } from '../src/desktop-ax.js'
+import { recordAction } from '../src/actions.js'
+import { buildDiagnosticsBundle } from '../src/diagnostics.js'
+import { isExternalActionRow } from '../src/flashback.js'
+import { isExternalOrTaintedAction as isDreamingExternalAction } from '../src/proactive/dreaming.js'
+import { createRoutine } from '../src/routines.js'
+import { createVaultSecretStore } from '../src/vault/secrets.js'
+import { createVaultItem, setBotVaultItems } from '../src/vault/store.js'
+import { isExternalOrTaintedAction as isWikiExternalAction } from '../src/wiki/auto-sync.js'
 import type { GatewayEvent } from '../src/hub.js'
 import type { ChatMsg, LLM, ToolCall, ToolDef } from '../src/llm.js'
 import { createPool } from '../src/pool.js'
@@ -461,12 +473,17 @@ describe('normalizeAllowedDesktopApps & isAppInAllowlist', () => {
 // ---------------------------------------------------------------------------
 
 describe('evaluateDesktopAxGuardrail & formatting', () => {
-  it('allows safe zero-modifier navigation keys and guards shortcuts, Return, and Delete', () => {
-    for (const key of ['Tab', 'Escape', 'esc', 'Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'PageUp', 'PageDown', 'Home', 'End']) {
+  it('allows safe zero-modifier navigation keys and guards Space, shortcuts, Return, and Delete', () => {
+    for (const key of ['Tab', 'Escape', 'esc', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'PageUp', 'PageDown', 'Home', 'End']) {
       expect(evaluateDesktopAxGuardrail('desktop_press', 'Notes', { key }), `safe nav key ${key}`).toEqual({
         blocked: false,
       })
     }
+
+    expect(evaluateDesktopAxGuardrail('desktop_press', 'Notes', { key: 'Space' })).toMatchObject({
+      blocked: true,
+      riskCode: 'desktop_shortcut',
+    })
 
     expect(evaluateDesktopAxGuardrail('desktop_press', 'Notes', { key: 's', modifiers: ['cmd'] })).toMatchObject({
       blocked: true,
@@ -744,7 +761,7 @@ describe('createDesktopAxDriver — zero-interpolation & cross-platform behavior
       writeSupported: false,
       whyCode: 'windows_read_only',
     })
-    expect(execCalls[0]!.file).toBe('powershell.exe')
+    expect(execCalls[0]!.file).toMatch(/\\System32\\WindowsPowerShell\\v1\.0\\powershell\.exe$/i)
     expect(execCalls[0]!.args).toEqual(['-NoProfile', '-NonInteractive', '-Command', WINDOWS_PS_SCRIPT])
 
     const beforeWrites = execCalls.length
@@ -1099,10 +1116,10 @@ describe('HTTP API + Agent tools + Frozen Approval 4-point re-checks', () => {
     expect(after3.execution_status).toBe('succeeded')
     expect(calls.filter((c) => c.method === 'press')).toHaveLength(1)
 
-    // Disabling desktop_ax releases active focus lease immediately
-    const beforeDisable = await (await gw.app.request('/api/bots/alice/computer')).json()
-    expect(beforeDisable.desktopAx.focusState).toBe('active')
-    expect(beforeDisable.desktopAx.activeApp).toBe('Notes')
+    // Lease is automatically released to idle once approved execution & follow-up turn finish
+    const afterExec = await (await gw.app.request('/api/bots/alice/computer')).json()
+    expect(afterExec.desktopAx.focusState).toBe('idle')
+    expect(afterExec.desktopAx.activeApp).toBeNull()
 
     const disabledRes = await gw.app.request('/api/bots/alice/computer/desktop-ax', jsonReq({ enabled: false }, 'PATCH'))
     expect(disabledRes.status).toBe(200)
@@ -1111,6 +1128,621 @@ describe('HTTP API + Agent tools + Frozen Approval 4-point re-checks', () => {
       focusState: 'idle',
       activeApp: null,
     })
+
+    await gw.stopAll()
+    db.close()
+  })
+})
+
+// ---------------------------------------------------------------------------
+// 7. Phase 17 Security Audit Regression Tests (C1-C5, I1-I4, Minor 1-3)
+// ---------------------------------------------------------------------------
+
+describe('Phase 17 security hardening regressions', () => {
+  it('C1: blocks bundle IDs passed as appName, prefix variants, localized zh-CN names, and runtime bundleId disguises', async () => {
+    const blockedCases: Array<[string, string]> = [
+      ['com.apple.Terminal', 'terminal_or_system'],
+      ['com.google.Chrome', 'personal_browser'],
+      ['com.agilebits.onepassword7', 'password_manager'],
+      ['com.apple.systempreferences', 'terminal_or_system'],
+      ['com.apple.Safari', 'personal_browser'],
+      ['com.github.electron', 'self_app'],
+      ['Google Chrome for Testing', 'personal_browser'],
+      ['1Password 9', 'password_manager'],
+      ['Brave Browser Nightly', 'personal_browser'],
+      ['Microsoft Edge Beta', 'personal_browser'],
+      ['Firefox ESR', 'personal_browser'],
+      ['Safari 18', 'personal_browser'],
+      ['Chromium Dev', 'personal_browser'],
+      ['Electron Helper', 'self_app'],
+      ['终端', 'terminal_or_system'],
+      ['系统设置', 'terminal_or_system'],
+      ['系统偏好设置', 'terminal_or_system'],
+      ['活动监视器', 'terminal_or_system'],
+      ['钥匙串访问', 'password_manager'],
+      ['密码', 'password_manager'],
+      ['Safari浏览器', 'personal_browser'],
+      ['Safari 浏览器', 'personal_browser'],
+    ]
+    for (const [name, category] of blockedCases) {
+      expect(checkBlockedDesktopApp(name), `expected ${name} -> ${category}`).toEqual({
+        blocked: true,
+        category,
+      })
+    }
+
+    // PATCH /desktop-ax rejects bundle ID passed inside allowedApps
+    const db = openDb(':memory:')
+    upsertBot(db, { id: 'alice', name: 'Alice', role: 'Assistant', emoji: '🤖', soul_path: '' })
+    const { driver } = createMockDriver()
+    const gw = createApp({ db, llm: scriptedLlm([]), pool: makeFakePool(), computers: { kind: 'local' }, desktopAxDriver: driver })
+    const patchRes = await gw.app.request(
+      '/api/bots/alice/computer/desktop-ax',
+      jsonReq({ enabled: true, allowedApps: ['com.apple.Terminal'] }, 'PATCH'),
+    )
+    expect(patchRes.status).toBe(400)
+    expect(await patchRes.json()).toMatchObject({
+      code: 'desktop_ax_app_blocked',
+      params: { app: 'com.apple.Terminal', category: 'terminal_or_system' },
+    })
+
+    // verifyOrYieldForWrite & verifyOrYieldForFocus fail closed if frontmost resolves to a blocked bundleId even when name matches target
+    const mgr = createDesktopFocusManager()
+    const disguisedMock = createMockDriver({
+      frontmost: { name: 'DisguisedApp', bundleId: 'com.apple.Terminal' },
+      runningApps: [
+        { name: 'DisguisedApp', bundleId: 'com.apple.Terminal', blocked: false, blockCategory: null, frontmost: true },
+      ],
+    })
+    expect(await mgr.verifyOrYieldForWrite('alice', 'DisguisedApp', disguisedMock.driver)).toEqual({
+      ok: false,
+      yielded: true,
+      reason: 'operator_focus_yield',
+    })
+    expect(await mgr.verifyOrYieldForFocus('alice', 'DisguisedApp', disguisedMock.driver)).toEqual({
+      ok: false,
+      yielded: true,
+      reason: 'operator_focus_yield',
+    })
+
+    // Runtime bundleId verification catches a blocked app disguised by display name
+    expect(await verifyTargetNotBlockedAtRuntime('DisguisedApp', disguisedMock.driver)).toMatchObject({
+      ok: false,
+      code: 'desktop_ax_app_blocked',
+      category: 'terminal_or_system',
+    })
+
+    // createDesktopAxDriver.inspectApp also rejects if JXA reports a blocked live bundleId
+    const realDriver = createDesktopAxDriver({
+      platform: 'darwin',
+      execWithStdin: async () => ({
+        stdout: JSON.stringify({
+          ok: true,
+          appName: 'DisguisedApp',
+          liveName: 'DisguisedApp',
+          bundleId: 'com.apple.Terminal',
+          windowTitle: 'zsh',
+          nodes: [{ path: [0], role: 'AXTextArea', title: 'Shell' }],
+        }),
+        stderr: '',
+        exitCode: 0,
+      }),
+    })
+    expect(await realDriver.inspectApp('DisguisedApp')).toMatchObject({
+      ok: false,
+      code: 'desktop_ax_app_blocked',
+    })
+
+    await gw.stopAll()
+    db.close()
+  })
+
+  it('C2: approved desktop_ax_guardrail refocuses when OpenSuperBot is frontmost, yields on external app, and aborts if focus fails to settle', async () => {
+    // Unit-level tests on verifyOrYieldForApprovedWrite
+    const mgr = createDesktopFocusManager()
+
+    // Case 1: Frontmost is OpenSuperBot -> calls focusApp('Notes'), settles on Notes -> ok: true
+    const mockSelf = createMockDriver({
+      frontmost: { name: 'OpenSuperBot', bundleId: 'io.github.wolfqing.opensuperbot' },
+    })
+    const res1 = await mgr.verifyOrYieldForApprovedWrite('alice', 'Notes', mockSelf.driver, {
+      settleAttempts: 3,
+      settlePollMs: 0,
+    })
+    expect(res1).toEqual({ ok: true })
+    expect(mockSelf.calls.filter((c) => c.method === 'focusApp')).toHaveLength(1)
+    mgr.releaseLease('alice')
+
+    // Case 2: Frontmost is Google Chrome -> yields immediately WITHOUT calling focusApp
+    const mockExt = createMockDriver({
+      frontmost: { name: 'Google Chrome', bundleId: 'com.google.Chrome' },
+    })
+    const res2 = await mgr.verifyOrYieldForApprovedWrite('alice', 'Notes', mockExt.driver, {
+      settleAttempts: 3,
+      settlePollMs: 0,
+    })
+    expect(res2).toEqual({ ok: false, yielded: true, reason: 'operator_focus_yield' })
+    expect(mockExt.calls.some((c) => c.method === 'focusApp')).toBe(false)
+
+    // Case 3: Frontmost is OpenSuperBot, focusApp runs, but frontmost NEVER settles on Notes -> aborts safely!
+    const mockStuck = createMockDriver({
+      frontmost: { name: 'OpenSuperBot', bundleId: 'io.github.wolfqing.opensuperbot' },
+    })
+    mockStuck.driver.focusApp = async (appName) => {
+      mockStuck.calls.push({ method: 'focusApp', args: [appName] })
+      // Intentionally leave state.frontmost on OpenSuperBot
+      return { ok: true, summary: `Focused ${appName}` }
+    }
+    const res3 = await mgr.verifyOrYieldForApprovedWrite('alice', 'Notes', mockStuck.driver, {
+      settleAttempts: 3,
+      settlePollMs: 0,
+    })
+    expect(res3).toEqual({ ok: false, yielded: true, reason: 'operator_focus_yield' })
+    expect(mockStuck.calls.filter((c) => c.method === 'focusApp')).toHaveLength(1)
+
+    // End-to-end HTTP approval while OpenSuperBot is frontmost -> refocuses Notes & executes once
+    const db = openDb(':memory:')
+    upsertBot(db, { id: 'alice', name: 'Alice', role: 'Assistant', emoji: '🤖', soul_path: '' })
+    ensureDmThread(db, 'alice')
+    setBotDesktopAx(db, 'alice', { enabled: true, allowedApps: ['Notes'] })
+
+    const e2eMock = createMockDriver({
+      frontmost: { name: 'Notes', bundleId: 'com.apple.Notes' },
+    })
+    const llm = scriptedLlm([
+      { toolCalls: [{ id: 'p1', name: 'desktop_press', args: { app: 'Notes', key: 'cmd+s' } }] },
+      { content: 'Held cmd+s for approval.' },
+      { content: 'Done after approval.' },
+    ])
+    const gw = createApp({
+      db,
+      llm,
+      pool: makeFakePool(),
+      computers: { kind: 'local' },
+      desktopAxDriver: e2eMock.driver,
+    })
+    const waitIdle = async () => {
+      for (let i = 0; i < 60; i++) {
+        if (!gw.isBusy('alice')) return
+        await new Promise((r) => setTimeout(r, 15))
+      }
+    }
+
+    await gw.app.request('/api/threads/dm:alice/messages', jsonReq({ text: 'Save with shortcut' }))
+    await waitIdle()
+
+    const approvalMsg = listMessages(db, 'dm:alice').find((m) => m.kind === 'approval_request')!
+    const approvalId = Number((approvalMsg.payload as { approvalId: number }).approvalId)
+    // Verify Minor 3: canonical { key, modifiers } stored in frozen execution_json
+    const storedFrozen = JSON.parse(getApproval(db, approvalId)!.execution_json!) as FrozenDesktopAxGuardrailExecution
+    expect(storedFrozen.args).toEqual({ key: 's', modifiers: ['cmd'] })
+
+    // Operator is now in OpenSuperBot clicking Approve
+    e2eMock.state.frontmost = { name: 'OpenSuperBot', bundleId: 'io.github.wolfqing.opensuperbot' }
+    const approveRes = await gw.app.request(`/api/approvals/${approvalId}`, jsonReq({ decision: 'approve' }))
+    expect(approveRes.status).toBe(202)
+    await waitIdle()
+
+    expect(getApproval(db, approvalId)?.execution_status).toBe('succeeded')
+    expect(e2eMock.calls.filter((c) => c.method === 'focusApp')).toHaveLength(1)
+    expect(e2eMock.calls.filter((c) => c.method === 'press')).toHaveLength(1)
+
+    await gw.stopAll()
+    db.close()
+  })
+
+  it('C3: guards desktop_type newlines, rejects control chars/overlength, requires same-turn inspect for path, rejects role-only targeting, and hardens JXA/PS scripts', async () => {
+    // Newlines/CR/ETX trigger desktop_submit_action guardrail
+    expect(evaluateDesktopAxGuardrail('desktop_type', 'Notes', { title: 'Note Body', text: 'line1\nline2' })).toMatchObject({
+      blocked: true,
+      riskCode: 'desktop_submit_action',
+    })
+    expect(evaluateDesktopAxGuardrail('desktop_type', 'Notes', { title: 'Note Body', text: 'line1\r' })).toMatchObject({
+      blocked: true,
+      riskCode: 'desktop_submit_action',
+    })
+    expect(evaluateDesktopAxGuardrail('desktop_type', 'Notes', { title: 'Note Body', text: 'send\u0003' })).toMatchObject({
+      blocked: true,
+      riskCode: 'desktop_submit_action',
+    })
+
+    // Tabs, control chars, and > MAX_DESKTOP_TYPE_CHARS rejected by validation
+    expect(validateDesktopTypeText('a\tb').ok).toBe(false)
+    expect(validateDesktopTypeText('a\u0000b').ok).toBe(false)
+    expect(validateDesktopTypeText('x'.repeat(MAX_DESKTOP_TYPE_CHARS + 1)).ok).toBe(false)
+    expect(validateDesktopTypeText('ok\nmultiline').ok).toBe(true)
+
+    // Strict path validation rejects mixed/invalid entries instead of silently filtering
+    expect(normalizePathArg([0, 'bad'])).toBeUndefined()
+    expect(normalizePathArg([-1])).toBeUndefined()
+    expect(normalizePathArg([])).toBeUndefined()
+    expect(normalizePathArg([0, 2])).toEqual([0, 2])
+
+    // Agent runtime: uninspected path rejected, role-only rejected, tab rejected, inspected path succeeds with expectedRole/Title/Description
+    const db = openDb(':memory:')
+    upsertBot(db, { id: 'alice', name: 'Alice', role: 'Assistant', emoji: '🤖', soul_path: '' })
+    const bot = db.prepare('SELECT * FROM bots WHERE id = ?').get('alice') as {
+      id: string; name: string; role: string; emoji: string; soul_path: string
+    }
+    const threadId = ensureDmThread(db, 'alice')
+    const events = { onMessage: () => {}, onStatus: () => {} }
+    const mock = createMockDriver({ frontmost: { name: 'Notes', bundleId: 'com.apple.Notes' } })
+
+    const llm = scriptedLlm([
+      { toolCalls: [{ id: 't1', name: 'desktop_click', args: { app: 'Notes', path: [3] } }] },
+      { toolCalls: [{ id: 't2', name: 'desktop_click', args: { app: 'Notes', role: 'AXButton' } }] },
+      { toolCalls: [{ id: 't3', name: 'desktop_type', args: { app: 'Notes', title: 'Note Body', text: 'bad\ttab' } }] },
+      { toolCalls: [{ id: 't4', name: 'desktop_inspect_app', args: { app: 'Notes' } }] },
+      { toolCalls: [{ id: 't5', name: 'desktop_click', args: { app: 'Notes', path: [3] } }] },
+      { content: 'All checked.' },
+    ])
+
+    await runTurn(
+      {
+        db,
+        llm,
+        bot,
+        soul: '',
+        threadId,
+        origin: 'operator',
+        desktopAx: {
+          enabled: true,
+          available: true,
+          writeSupported: true,
+          allowedApps: ['Notes'],
+          driver: mock.driver,
+          focusManager: createDesktopFocusManager(),
+        },
+      },
+      'test click guards',
+      events,
+    )
+
+    const toolReplies = llm.seenMessages[llm.seenMessages.length - 1]!.filter((m) => m.role === 'tool')
+    expect(toolReplies[0]!.content).toContain('desktop_inspect_app')
+    expect(toolReplies[1]!.content).toContain('role-only targeting is not allowed')
+    expect(toolReplies[2]!.content).toContain('tabs or control characters')
+    expect(toolReplies[4]!.content).toContain('Clicked')
+
+    const clickCall = mock.calls.find((c) => c.method === 'click')!
+    expect(clickCall.args[1]).toMatchObject({
+      path: [3],
+      expectedRole: 'AXButton',
+      expectedTitle: 'Bold',
+      expectedDescription: '',
+    })
+
+    // Static script assertions (C3, C4, I2)
+    const probeIdx = MACOS_JXA_SCRIPT.indexOf('AXIsProcessTrusted')
+    const seIdx = MACOS_JXA_SCRIPT.indexOf("Application('System Events')")
+    expect(probeIdx).toBeGreaterThan(-1)
+    expect(seIdx).toBeGreaterThan(probeIdx)
+    expect(MACOS_JXA_SCRIPT).toContain('title === wantTitle')
+    expect(MACOS_JXA_SCRIPT).toContain('desc === wantDesc')
+    expect(MACOS_JXA_SCRIPT).not.toContain('title.indexOf(wantTitle)')
+    expect(MACOS_JXA_SCRIPT).not.toContain('desc.indexOf(wantDesc)')
+    expect(MACOS_JXA_SCRIPT).toContain('AXFocusedUIElement')
+    expect(MACOS_JXA_SCRIPT).toContain('element_changed')
+    expect(WINDOWS_PS_SCRIPT).toContain('UTF8Encoding')
+    expect(WINDOWS_PS_SCRIPT).toContain('-Depth 20')
+
+    db.close()
+  })
+
+  it('C4: does not cache negative probe() results so granting permission takes effect immediately', async () => {
+    let clock = 50_000
+    let granted = false
+    let calls = 0
+    const driver = createDesktopAxDriver({
+      platform: 'darwin',
+      now: () => clock,
+      execWithStdin: async () => {
+        calls++
+        return { stdout: JSON.stringify({ ok: true, enabled: granted }), stderr: '', exitCode: 0 }
+      },
+    })
+
+    const p1 = await driver.probe()
+    expect(p1).toEqual({
+      platform: 'darwin',
+      available: false,
+      writeSupported: false,
+      whyCode: 'mac_accessibility_permission_required',
+    })
+    expect(calls).toBe(1)
+
+    // Permission granted 1s later — negative result was NOT cached, so next probe succeeds immediately
+    clock += 1_000
+    granted = true
+    const p2 = await driver.probe()
+    expect(p2).toEqual({
+      platform: 'darwin',
+      available: true,
+      writeSupported: true,
+      whyCode: null,
+    })
+    expect(calls).toBe(2)
+
+    // Positive result IS cached within 15s
+    clock += 1_000
+    await driver.probe()
+    expect(calls).toBe(2)
+  })
+
+  it('C5: strips desktop_* tools from webhook turns and restricts desktop write tools away from background/routine/pipeline turns', async () => {
+    const db = openDb(':memory:')
+    upsertBot(db, { id: 'alice', name: 'Alice', role: 'Assistant', emoji: '🤖', soul_path: '' })
+    const bot = db.prepare('SELECT * FROM bots WHERE id = ?').get('alice') as {
+      id: string; name: string; role: string; emoji: string; soul_path: string
+    }
+    const threadId = ensureDmThread(db, 'alice')
+    setBotDesktopAx(db, 'alice', { enabled: true, allowedApps: ['Notes'] })
+    const events = { onMessage: () => {}, onStatus: () => {} }
+    const mock = createMockDriver({ frontmost: { name: 'Notes', bundleId: 'com.apple.Notes' } })
+
+    const axDeps = {
+      enabled: true,
+      available: true,
+      writeSupported: true,
+      allowedApps: ['Notes'],
+      driver: mock.driver,
+      focusManager: createDesktopFocusManager(),
+    }
+
+    // 1. Direct webhook origin -> 0 desktop_* tools exposed & direct call refused
+    const llmWebhook = scriptedLlm([
+      { toolCalls: [{ id: 'w1', name: 'desktop_list_apps', args: {} }] },
+      { content: 'Done.' },
+    ])
+    await runTurn({ db, llm: llmWebhook, bot, soul: '', threadId, origin: 'webhook', desktopAx: axDeps }, 'webhook payload', events)
+    expect(llmWebhook.seenTools[0]!.some((t) => t.function.name.startsWith('desktop_'))).toBe(false)
+    expect(mock.calls.some((c) => c.method === 'listApps')).toBe(false)
+
+    // 2. End-to-end HTTP webhook routine -> 0 desktop_* tools exposed
+    const routine = createRoutine(db, {
+      botId: 'alice',
+      name: 'Hook Check',
+      cron: '',
+      instructions: 'Handle incoming webhook',
+      webhook: true,
+      mode: 'act',
+    })
+    const llmHookHttp = scriptedLlm([{ content: 'Handled webhook.' }])
+    const gw = createApp({
+      db,
+      llm: llmHookHttp,
+      pool: makeFakePool(),
+      computers: { kind: 'local' },
+      desktopAxDriver: mock.driver,
+      proactivePacing: { webhookCoalesceMs: 0 },
+    })
+    const hookRes = await gw.app.request(
+      `/hooks/routines/${routine.id}`,
+      {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-opensuperbot-key': routine.webhook_key!,
+        },
+        body: JSON.stringify({ event: 'ping' }),
+      },
+    )
+    expect(hookRes.status).toBe(202)
+    for (let i = 0; i < 60; i++) {
+      if (llmHookHttp.seenTools.length > 0 && !gw.isBusy('alice')) break
+      await new Promise((r) => setTimeout(r, 15))
+    }
+    expect(llmHookHttp.seenTools.length).toBeGreaterThan(0)
+    expect(llmHookHttp.seenTools[0]!.some((t) => t.function.name.startsWith('desktop_'))).toBe(false)
+
+    // 3. Background task / routine / pipeline step -> read-only desktop tools only; direct write call rejected!
+    for (const cfg of [
+      { origin: 'background' as const, isBackgroundTask: true },
+      { origin: 'routine' as const },
+      { origin: 'operator' as const, isPipelineStep: true },
+    ]) {
+      const llmBg = scriptedLlm([
+        { toolCalls: [{ id: 'bw1', name: 'desktop_click', args: { app: 'Notes', title: 'Bold' } }] },
+        { content: 'Stopped.' },
+      ])
+      await runTurn({ db, llm: llmBg, bot, soul: '', threadId, ...cfg, desktopAx: axDeps }, 'run task', events)
+      const names = llmBg.seenTools[0]!.map((t) => t.function.name).filter((n) => n.startsWith('desktop_'))
+      expect(names.sort()).toEqual(['desktop_inspect_app', 'desktop_list_apps'])
+      const reply = llmBg.seenMessages[llmBg.seenMessages.length - 1]!.find((m) => m.role === 'tool')!
+      expect(reply.content).toContain('foreground operator-initiated act turns')
+    }
+    expect(mock.calls.some((c) => c.method === 'click')).toBe(false)
+
+    await gw.stopAll()
+    db.close()
+  })
+
+  it('I1 & Minor 2: marks desktop_* as external/tainted across flashback, wiki auto-sync, dreaming, and redacts desktop_click in diagnostics', () => {
+    const db = openDb(':memory:')
+    upsertBot(db, { id: 'alice', name: 'Alice', role: 'Assistant', emoji: '🤖', soul_path: '' })
+    const threadId = ensureDmThread(db, 'alice')
+
+    expect(isExternalActionRow({ tool: 'desktop_inspect_app', trigger: 'you' })).toBe(true)
+    expect(isExternalActionRow({ tool: 'desktop_click', trigger: 'you' })).toBe(true)
+    expect(isWikiExternalAction(db, { tool: 'desktop_inspect_app', trigger: 'you', summary: 'Notes' })).toBe(true)
+    expect(isDreamingExternalAction(db, { tool: 'desktop_inspect_app', trigger: 'you', summary: 'Notes' })).toBe(true)
+
+    recordAction(db, {
+      botId: 'alice',
+      threadId,
+      trigger: 'you',
+      tool: 'desktop_click',
+      summary: 'Notes · Sensitive Button Label',
+      ok: false,
+      ms: 12,
+      at: Date.now(),
+    })
+    const bundle = buildDiagnosticsBundle({
+      db,
+      env: {},
+      startedWith: { port: 3000, dataDir: '/tmp/osb-diag-test' } as Parameters<typeof buildDiagnosticsBundle>[0]['startedWith'],
+    })
+    const clickErr = bundle.subsystems.recentActionErrors24h.find((e) => e.tool === 'desktop_click')
+    expect(clickErr?.summary).toBe('<redacted>')
+
+    db.close()
+  })
+
+  it('I3: serializes concurrent multi-bot focus acquisition, broadcasts idle on TTL expiry, and releases leases on stop/turn-end without wiping yielded badge', async () => {
+    const statusEvents: Array<{ botId: string; focusState: string; activeApp: string | null }> = []
+    const mgr = createDesktopFocusManager({
+      leaseTtlMs: 45,
+      onStatusChange: (ev) => statusEvents.push({ botId: ev.botId, focusState: ev.focusState, activeApp: ev.activeApp }),
+    })
+
+    // Async frontmost driver with slight delay to expose any concurrent race
+    const mock = createMockDriver({ frontmost: { name: 'Notes', bundleId: 'com.apple.Notes' } })
+    const origFrontmost = mock.driver.frontmostApp.bind(mock.driver)
+    mock.driver.frontmostApp = async () => {
+      await new Promise((r) => setTimeout(r, 15))
+      return origFrontmost()
+    }
+
+    const [rAlice, rBob] = await Promise.all([
+      mgr.verifyOrYieldForWrite('alice', 'Notes', mock.driver),
+      mgr.verifyOrYieldForWrite('bob', 'Notes', mock.driver),
+    ])
+    const winners = [rAlice, rBob].filter((r) => r.ok)
+    const losers = [rAlice, rBob].filter((r) => !r.ok)
+    expect(winners).toHaveLength(1)
+    expect(losers).toEqual([{ ok: false, yielded: true, reason: 'another_bot_active' }])
+
+    // releaseLease preserves bob's 'yielded' state while clearing winner's active lease
+    const loserBot = rAlice.ok ? 'bob' : 'alice'
+    mgr.releaseLease(loserBot)
+    expect(mgr.statusOf(loserBot).focusState).toBe('yielded')
+
+    // Wait for expiry timer to fire and broadcast idle automatically
+    await new Promise((r) => setTimeout(r, 80))
+    const winnerBot = rAlice.ok ? 'alice' : 'bob'
+    expect(mgr.statusOf(winnerBot)).toEqual({ focusState: 'idle', activeApp: null, lastYieldedAt: null })
+    expect(statusEvents.some((e) => e.botId === winnerBot && e.focusState === 'idle')).toBe(true)
+
+    // POST /api/threads/:threadId/stop releases active lease cleanly
+    const db = openDb(':memory:')
+    upsertBot(db, { id: 'alice', name: 'Alice', role: 'Assistant', emoji: '🤖', soul_path: '' })
+    ensureDmThread(db, 'alice')
+    setBotDesktopAx(db, 'alice', { enabled: true, allowedApps: ['Notes'] })
+
+    let releaseInFlight!: () => void
+    const inFlightGate = new Promise<void>((r) => { releaseInFlight = r })
+    const stopMock = createMockDriver({ frontmost: { name: 'Notes', bundleId: 'com.apple.Notes' } })
+    stopMock.driver.click = async (appName, target) => {
+      stopMock.calls.push({ method: 'click', args: [appName, target] })
+      await inFlightGate
+      return { ok: true, summary: 'Clicked Bold' }
+    }
+    const llmStop = scriptedLlm([
+      { toolCalls: [{ id: 's1', name: 'desktop_click', args: { app: 'Notes', title: 'Bold' } }] },
+      { content: 'Done.' },
+    ])
+    const gw = createApp({
+      db,
+      llm: llmStop,
+      pool: makeFakePool(),
+      computers: { kind: 'local' },
+      desktopAxDriver: stopMock.driver,
+    })
+
+    await gw.app.request('/api/threads/dm:alice/messages', jsonReq({ text: 'Click bold' }))
+    for (let i = 0; i < 60; i++) {
+      if (stopMock.calls.some((c) => c.method === 'click')) break
+      await new Promise((r) => setTimeout(r, 15))
+    }
+    const duringComp = await (await gw.app.request('/api/bots/alice/computer')).json()
+    expect(duringComp.desktopAx.focusState).toBe('active')
+
+    const stopRes = await gw.app.request('/api/threads/dm:alice/stop', { method: 'POST' })
+    expect(stopRes.status).toBe(200)
+    const afterStopComp = await (await gw.app.request('/api/bots/alice/computer')).json()
+    expect(afterStopComp.desktopAx.focusState).toBe('idle')
+
+    releaseInFlight()
+    for (let i = 0; i < 60; i++) {
+      if (!gw.isBusy('alice')) break
+      await new Promise((r) => setTimeout(r, 15))
+    }
+    await gw.stopAll()
+    db.close()
+  })
+
+  it('I4: redacts vault secrets before persisting desktop_ax_guardrail approval rows and failure details', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'osb-desktop-vault-'))
+    tempDirs.push(dataDir)
+    const db = openDb(':memory:')
+    upsertBot(db, { id: 'alice', name: 'Alice', role: 'Assistant', emoji: '🤖', soul_path: '' })
+    ensureDmThread(db, 'alice')
+    setBotDesktopAx(db, 'alice', { enabled: true, allowedApps: ['Notes'] })
+
+    const placeholderSecret = 'local-vault-passphrase-987654321'
+    const vaultItem = createVaultItem(db, {
+      name: 'Corp Portal',
+      kind: 'login',
+      allowedDomains: ['corp.example'],
+      fields: [{ key: 'password', kind: 'secret' }],
+    })
+    setBotVaultItems(db, 'alice', [vaultItem.id])
+    createVaultSecretStore(dataDir).patch(vaultItem.id, { password: placeholderSecret })
+
+    const mock = createMockDriver({ frontmost: { name: 'Notes', bundleId: 'com.apple.Notes' } })
+    mock.driver.type = async () => ({
+      ok: false,
+      code: 'driver_error',
+      error: `Failed while handling ${placeholderSecret}`,
+    })
+
+    const llm = scriptedLlm([
+      {
+        toolCalls: [
+          {
+            id: 'v1',
+            name: 'desktop_type',
+            args: { app: 'Notes', title: 'Send Form', text: `Use ${placeholderSecret}`, submit: true },
+          },
+        ],
+      },
+      { content: 'Waiting for approval.' },
+    ])
+
+    const gw = createApp({
+      db,
+      llm,
+      dataDir,
+      pool: makeFakePool(),
+      computers: { kind: 'local' },
+      desktopAxDriver: mock.driver,
+    })
+
+    await gw.app.request('/api/threads/dm:alice/messages', jsonReq({ text: 'Submit form' }))
+    for (let i = 0; i < 60; i++) {
+      if (!gw.isBusy('alice')) break
+      await new Promise((r) => setTimeout(r, 15))
+    }
+
+    const chip = listMessages(db, 'dm:alice').find((m) => m.kind === 'approval_request')!
+    const approvalId = Number((chip.payload as { approvalId: number }).approvalId)
+    const persisted = getApproval(db, approvalId)!
+
+    // Persisted SQLite approval row must NEVER store raw vault secret in action/detail/target
+    expect(persisted.detail).not.toContain(placeholderSecret)
+    expect(persisted.action).not.toContain(placeholderSecret)
+    expect(persisted.target).not.toContain(placeholderSecret)
+
+    // Approve -> driver returns error containing secret -> failure detail must also be vault-redacted!
+    const approveRes = await gw.app.request(`/api/approvals/${approvalId}`, jsonReq({ decision: 'approve' }))
+    expect(approveRes.status).toBe(202)
+    for (let i = 0; i < 60; i++) {
+      if (getApproval(db, approvalId)?.execution_status === 'failed' && !gw.isBusy('alice')) break
+      await new Promise((r) => setTimeout(r, 15))
+    }
+    const failedRow = getApproval(db, approvalId)!
+    expect(failedRow.execution_status).toBe('failed')
+    expect(failedRow.execution_detail).not.toContain(placeholderSecret)
 
     await gw.stopAll()
     db.close()

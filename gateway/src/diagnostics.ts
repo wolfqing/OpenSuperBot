@@ -70,6 +70,7 @@ const CONTENT_BEARING_TOOLS = new Set([
   'wiki_upsert',
   'wiki_patch',
   'space_upsert_item',
+  'desktop_click',
   'desktop_type',
   'desktop_inspect_app',
 ])

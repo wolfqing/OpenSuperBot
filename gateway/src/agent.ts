@@ -28,7 +28,10 @@ import {
   isAppInAllowlist,
   isDesktopAxGuardrailTool,
   normalizeDesktopAppName,
+  normalizePathArg,
   parseDesktopPressInput,
+  validateDesktopTypeText,
+  verifyTargetNotBlockedAtRuntime,
   type DesktopAxDriver,
   type DesktopAxElementNode,
   type DesktopAxFocusManager,
@@ -541,11 +544,17 @@ export async function runTurn(
       hasEditableSpaces: Boolean(deps.spaces?.some((s) => s.role === 'editor') && deps.onSpaceUpsertItem),
       hasWebResearch: Boolean(deps.onWebSearch || deps.onWebFetch),
     })
-    const desktopAxEnabledForTurn = Boolean(deps.desktopAx?.enabled && deps.desktopAx.available)
-    const desktopAxWriteForTurn =
+    const desktopAxEnabledForTurn = Boolean(
+      deps.desktopAx?.enabled && deps.desktopAx.available && deps.origin !== 'webhook',
+    )
+    const desktopAxWriteForTurn = Boolean(
       desktopAxEnabledForTurn &&
       deps.desktopAx?.writeSupported === true &&
-      effectiveMode === 'act'
+      effectiveMode === 'act' &&
+      deps.origin === 'operator' &&
+      !isBackgroundTask &&
+      !isPipelineStep,
+    )
     const desktopAxTools =
       desktopAxEnabledForTurn && !deps.browserOnly
         ? buildDesktopAxTools({ writeSupported: desktopAxWriteForTurn })
@@ -1679,7 +1688,7 @@ async function execToolCall(
       walk(nodes)
       deps.inspectedDesktopNodes.set(appKey, byPath)
     }
-    if (!deps.desktopAx) {
+    if (!deps.desktopAx || deps.origin === 'webhook') {
       log(false)
       return { text: 'Native desktop accessibility is not enabled for this teammate.' }
     }
@@ -1691,16 +1700,30 @@ async function execToolCall(
         log(false, 'desktop accessibility disabled')
         return { text: 'Native desktop accessibility is disabled or unavailable for this teammate.' }
       }
-      if (DESKTOP_AX_WRITE_TOOL_NAMES.has(call.name) && !live.writeSupported) {
-        activity.finish(step, false, Date.now() - started)
-        log(false, 'desktop write unsupported')
-        return { text: 'Native desktop write actions are not supported on this platform (read-only mode).' }
+      if (DESKTOP_AX_WRITE_TOOL_NAMES.has(call.name)) {
+        if (!live.writeSupported) {
+          activity.finish(step, false, Date.now() - started)
+          log(false, 'desktop write unsupported')
+          return { text: 'Native desktop write actions are not supported on this platform (read-only mode).' }
+        }
+        if (
+          deps.effectiveMode !== 'act' ||
+          deps.origin !== 'operator' ||
+          deps.isBackgroundTask ||
+          deps.isPipelineStep
+        ) {
+          activity.finish(step, false, Date.now() - started)
+          log(false, 'desktop write restricted to foreground operator turns')
+          return {
+            text: 'Native desktop write actions are only allowed during foreground operator-initiated act turns.',
+          }
+        }
       }
 
       if (call.name === 'desktop_list_apps') {
         const running = await deps.desktopAx.driver.listApps()
         const visible = running
-          .filter((a) => !a.blocked)
+          .filter((a) => !a.blocked && !checkBlockedDesktopApp(a.name, a.bundleId).blocked)
           .map((a) => ({
             name: a.name,
             bundleId: a.bundleId,
@@ -1734,6 +1757,15 @@ async function execToolCall(
         log(false, 'app not allowlisted')
         return {
           text: `Blocked: "${redactDesktop(appName)}" is not in your allowed desktop apps list. Ask your operator to add it in your computer panel.`,
+        }
+      }
+
+      const runtimeBlock = await verifyTargetNotBlockedAtRuntime(appName, deps.desktopAx.driver)
+      if (!runtimeBlock.ok) {
+        activity.finish(step, false, Date.now() - started)
+        log(false, `blocked app at runtime (${runtimeBlock.category})`)
+        return {
+          text: `Blocked: "${redactDesktop(appName)}" resolves to a hard-blocked desktop application (${runtimeBlock.category}) and cannot be accessed.`,
         }
       }
 
@@ -1786,22 +1818,59 @@ async function execToolCall(
 
       if (isDesktopAxGuardrailTool(call.name)) {
         let resolvedLabel: string | undefined
+        let execArgs: Record<string, unknown> = { ...args }
+
+        if (call.name === 'desktop_type') {
+          const textCheck = validateDesktopTypeText(args.text)
+          if (!textCheck.ok) {
+            activity.finish(step, false, Date.now() - started)
+            log(false, 'invalid desktop_type text')
+            return { text: textCheck.error }
+          }
+          execArgs.text = textCheck.text
+        }
+
         if (call.name === 'desktop_click' || call.name === 'desktop_type') {
-          const normPath = Array.isArray(args.path)
-            ? args.path.filter((n): n is number => typeof n === 'number' && Number.isInteger(n) && n >= 0)
-            : []
-          if (normPath.length > 0) {
+          if (args.path !== undefined) {
+            const normPath = normalizePathArg(args.path)
+            if (!normPath) {
+              activity.finish(step, false, Date.now() - started)
+              log(false, 'invalid element path')
+              return { text: 'Invalid "path": must be a non-empty array of non-negative integers from desktop_inspect_app.' }
+            }
             const cachedNode = deps.inspectedDesktopNodes
               .get(normalizeDesktopAppName(appName))
               ?.get(normPath.join('.'))
-            if (cachedNode?.isPassword) {
+            if (!cachedNode) {
+              activity.finish(step, false, Date.now() - started)
+              log(false, 'uninspected element path')
+              return {
+                text: `Cannot target element path [${normPath.join(', ')}] in "${redactDesktop(appName)}" without inspecting it first in this turn. Call desktop_inspect_app for "${redactDesktop(appName)}" first.`,
+              }
+            }
+            if (cachedNode.isPassword) {
               activity.finish(step, false, Date.now() - started)
               log(false, 'blocked: password field')
               return { text: 'Refused: password fields cannot be clicked or typed into.' }
             }
-            if (cachedNode) {
-              const joined = [cachedNode.title, cachedNode.description].filter(Boolean).join(' ').trim()
-              if (joined) resolvedLabel = joined
+            const joined = [cachedNode.title, cachedNode.description].filter(Boolean).join(' ').trim()
+            if (joined) resolvedLabel = joined
+            execArgs = {
+              ...execArgs,
+              path: normPath,
+              expectedRole: cachedNode.role,
+              expectedTitle: cachedNode.title,
+              expectedDescription: cachedNode.description ?? '',
+            }
+          } else {
+            const targetTitle = typeof args.title === 'string' ? args.title.trim() : ''
+            const targetDesc = typeof args.description === 'string' ? args.description.trim() : ''
+            if (!targetTitle && !targetDesc) {
+              activity.finish(step, false, Date.now() - started)
+              log(false, 'missing target title or description')
+              return {
+                text: `${call.name} requires either a "path" from desktop_inspect_app or a non-empty "title" or "description" (role-only targeting is not allowed).`,
+              }
             }
           }
         }
@@ -1813,12 +1882,13 @@ async function execToolCall(
             log(false, 'invalid key')
             return { text: parsedKey.error }
           }
+          execArgs = { key: parsedKey.key, modifiers: parsedKey.modifiers }
         }
 
         const guardrailRes = evaluateDesktopAxGuardrail(
           call.name,
           appName,
-          args,
+          execArgs,
           resolvedLabel ? { resolvedLabel } : undefined,
         )
         if (guardrailRes.blocked) {
@@ -1833,7 +1903,7 @@ async function execToolCall(
             kind: 'desktop_ax_guardrail',
             tool: call.name,
             appName,
-            args: { ...args },
+            args: execArgs,
             riskCode: guardrailRes.riskCode,
           }
           const held = await deps.onDesktopAxGuardrailApproval({ hit: guardrailRes, frozen })
@@ -1881,7 +1951,7 @@ async function execToolCall(
           }
         }
 
-        const res = await executeDesktopAxWrite(deps.desktopAx.driver, call.name, appName, args)
+        const res = await executeDesktopAxWrite(deps.desktopAx.driver, call.name, appName, execArgs)
         if (!res.ok) {
           activity.finish(step, false, Date.now() - started)
           log(false)

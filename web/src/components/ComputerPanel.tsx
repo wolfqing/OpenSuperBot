@@ -353,7 +353,7 @@ export function ComputerPanel({ info, botName, onClose, ...actions }: {
         </button>
       </header>
 
-      {!info ? <Waking botName={botName} /> : <PanelBody info={info} botName={botName} {...actions} />}
+      {!info ? <Waking botName={botName} /> : <PanelBody key={info.botId} info={info} botName={botName} {...actions} />}
 
       <div className="panel-foot">{t('panel.foot')}</div>
     </aside>
@@ -362,7 +362,18 @@ export function ComputerPanel({ info, botName, onClose, ...actions }: {
 
 type PanelBusy = 'shell' | 'window' | 'desktop-ax' | `connector:${string}` | `mcp:${string}` | `vault:${string}` | `space:${string}`
 
-const normalizeDesktopAppName = (name: string) => name.trim().replace(/\.(app|exe)$/i, '').toLowerCase()
+// eslint-disable-next-line no-control-regex
+const DESKTOP_AX_CONTROL_CHARS_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g
+
+const normalizeDesktopAppName = (raw: string): string =>
+  raw
+    .replace(/\r|\n|\t/g, ' ')
+    .replace(DESKTOP_AX_CONTROL_CHARS_RE, '')
+    .trim()
+    .replace(/\s+/g, ' ')
+    .toLowerCase()
+    .replace(/(?:\.(?:app|exe))+$/i, '')
+    .trim()
 
 function LockGlyph() {
   return (
@@ -444,7 +455,7 @@ function DesktopAxSection({
     const trimmed = draftApp.trim()
     if (!trimmed || !onDesktopAx || busy !== null) return
     const target = normalizeDesktopAppName(trimmed)
-    if (ax.allowedApps.some((item) => normalizeDesktopAppName(item) === target)) {
+    if (target && ax.allowedApps.some((item) => normalizeDesktopAppName(item) === target)) {
       setDraftApp('')
       return
     }
@@ -478,7 +489,7 @@ function DesktopAxSection({
         <input
           type="checkbox"
           checked={ax.enabled}
-          disabled={!ax.available || !onDesktopAx || busy !== null}
+          disabled={(!ax.available && !ax.enabled) || !onDesktopAx || busy !== null}
           onChange={(e) => {
             const next = e.target.checked
             void act('desktop-ax', () => onDesktopAx?.({ enabled: next }))

@@ -44,6 +44,7 @@ import {
   isAppInAllowlist,
   isFrozenDesktopAxGuardrailExecution,
   normalizeAllowedDesktopApps,
+  verifyTargetNotBlockedAtRuntime,
   type DesktopAxDriver,
   type DesktopAxView,
 } from './desktop-ax.js'
@@ -1699,7 +1700,7 @@ export function createApp(deps: AppDeps): GatewayApp {
     }))
     const skills = await loadSkills()
     const turnDesktopAx = await (async () => {
-      if (computerKind !== 'local' || params.browserOnly) return undefined
+      if (computerKind !== 'local' || params.browserOnly || origin === 'webhook') return undefined
       const cfg = getBotDesktopAx(db, bot.id)
       if (!cfg.enabled) return undefined
       const probe = await desktopAxDriver.probe()
@@ -2142,13 +2143,20 @@ export function createApp(deps: AppDeps): GatewayApp {
             onDesktopAxGuardrailApproval: async ({ hit, frozen }) => {
               const at = now().getTime()
               const operationId = randomUUID()
+              const botVaultIds = listBotVaultItemIds(db, bot.id)
+              const redactDesktopApproval = (value: string) => {
+                let out = redactSecrets(value, { redactHomePath: false })
+                if (workflowSensitiveValues) out = redactWorkflowText(out, workflowSensitiveValues)
+                if (botVaultIds.length > 0) out = vaultSecrets.redactText(botVaultIds, out)
+                return out
+              }
               const approval = createApproval(db, {
                 threadId,
                 botId: bot.id,
-                action: hit.action,
-                detail: hit.detail,
+                action: redactDesktopApproval(hit.action),
+                detail: redactDesktopApproval(hit.detail),
                 kind: hit.approvalKind,
-                target: hit.target,
+                target: redactDesktopApproval(hit.target),
                 executionJson: JSON.stringify(frozen),
                 operationId,
                 now: at,
@@ -2720,6 +2728,7 @@ Complete your step and post a concise summary of your findings or output in this
           }
         }
         browserLeases.release(bot.id, fgHolder)
+        desktopFocus.releaseLease(bot.id)
         if (opts.onTurnFinished) {
           notifiedFinished = true
           const finalOutcome: TurnOutcome = finished ? outcome : signal.aborted ? 'stopped' : 'error'
@@ -3955,8 +3964,16 @@ Complete your step and post a concise summary of your findings or output in this
 
       if ((parsedExec as { kind?: unknown }).kind === 'desktop_ax_guardrail') {
         const execStarted = Date.now()
+        const botVaultIds = listBotVaultItemIds(db, approval.bot_id)
+        const redactOut = (text: string) => {
+          const base = redactSecrets(text, { redactHomePath: false })
+          return botVaultIds.length > 0 ? vaultSecrets.redactText(botVaultIds, base) : base
+        }
+        const clampOut = (text: string, max = 4_000) =>
+          text.length <= max ? text : `${text.slice(0, max - 15)}\n…(truncated)`
+
         const failDesktopApproval = (failDetail: string, toolName: string) => {
-          const safeDetail = redactSecrets(failDetail, { redactHomePath: false })
+          const safeDetail = redactOut(failDetail)
           recordApprovalExecution(db, approval.id, 'failed', safeDetail)
           patchChip({ executionStatus: 'failed', executionDetail: safeDetail })
           recordAction(db, {
@@ -3969,7 +3986,10 @@ Complete your step and post a concise summary of your findings or output in this
             ms: Date.now() - execStarted,
             at: now().getTime(),
           })
-          postNotice({ notice: 'connector_execution', params: { status: 'failed', action: approval.action, detail: safeDetail } })
+          postNotice({
+            notice: 'connector_execution',
+            params: { status: 'failed', action: redactOut(approval.action), detail: safeDetail },
+          })
           failWaitingStep(safeDetail)
           publishPresence(approval.bot_id)
           return 'ok' as const
@@ -3989,10 +4009,20 @@ Complete your step and post a concise summary of your findings or output in this
           )
         }
 
-        // Re-check 2: appName not on hard blocklist & still in allowlist
-        if (checkBlockedDesktopApp(frozenDesktop.appName).blocked || !isAppInAllowlist(frozenDesktop.appName, liveDesktopCfg.allowedApps)) {
+        // Re-check 2: appName not on hard blocklist (static + runtime bundleId) & still in allowlist
+        if (
+          checkBlockedDesktopApp(frozenDesktop.appName).blocked ||
+          !isAppInAllowlist(frozenDesktop.appName, liveDesktopCfg.allowedApps)
+        ) {
           return failDesktopApproval(
             `Target desktop app "${frozenDesktop.appName}" is blocked or no longer in this teammate's allowlist; nothing was executed.`,
+            frozenDesktop.tool,
+          )
+        }
+        const runtimeBlock = await verifyTargetNotBlockedAtRuntime(frozenDesktop.appName, desktopAxDriver)
+        if (!runtimeBlock.ok) {
+          return failDesktopApproval(
+            `Target desktop app "${frozenDesktop.appName}" resolves to a hard-blocked application (${runtimeBlock.category}); nothing was executed.`,
             frozenDesktop.tool,
           )
         }
@@ -4006,8 +4036,12 @@ Complete your step and post a concise summary of your findings or output in this
           )
         }
 
-        // Re-check 4: live frontmost focus still matches target app (yield safely if operator switched away)
-        const focusRes = await desktopFocus.verifyOrYieldForWrite(approval.bot_id, frozenDesktop.appName, desktopAxDriver)
+        // Re-check 4: live frontmost check (refocus gently ONLY when OpenSuperBot/idle is frontmost; yield immediately if operator is in another app)
+        const focusRes = await desktopFocus.verifyOrYieldForApprovedWrite(
+          approval.bot_id,
+          frozenDesktop.appName,
+          desktopAxDriver,
+        )
         if (!focusRes.ok) {
           const detail =
             focusRes.reason === 'another_bot_active'
@@ -4015,14 +4049,6 @@ Complete your step and post a concise summary of your findings or output in this
               : 'operator_focus_yield: operator switched to another window before execution; nothing was executed.'
           return failDesktopApproval(detail, frozenDesktop.tool)
         }
-
-        const botVaultIds = listBotVaultItemIds(db, approval.bot_id)
-        const redactOut = (text: string) => {
-          const base = redactSecrets(text, { redactHomePath: false })
-          return botVaultIds.length > 0 ? vaultSecrets.redactText(botVaultIds, base) : base
-        }
-        const clampOut = (text: string, max = 4_000) =>
-          text.length <= max ? text : `${text.slice(0, max - 15)}\n…(truncated)`
 
         try {
           const execRes = await executeDesktopAxWrite(
@@ -4095,6 +4121,8 @@ Complete your step and post a concise summary of your findings or output in this
           return 'ok'
         } catch (err) {
           return failDesktopApproval(err instanceof Error ? err.message : String(err), frozenDesktop.tool)
+        } finally {
+          desktopFocus.releaseLease(approval.bot_id)
         }
       }
 
@@ -5414,7 +5442,13 @@ Complete your step and post a concise summary of your findings or output in this
           : 'Native desktop accessibility is not supported on this platform.'
       return c.json({ error: message, code }, 409)
     }
-    const apps = await desktopAxDriver.listApps()
+    const rawApps = await desktopAxDriver.listApps()
+    const apps = rawApps.map((a) => {
+      const blk = checkBlockedDesktopApp(a.name, a.bundleId)
+      return blk.blocked
+        ? { ...a, blocked: true, blockCategory: blk.category }
+        : a
+    })
     return c.json({ apps })
   })
 
@@ -5688,6 +5722,15 @@ Complete your step and post a concise summary of your findings or output in this
       }
     }
     waiting.delete(threadId)
+    const stopBots = new Set<string>(threadMembers(db, threadId))
+    const threadBotRow = db
+      .prepare('SELECT bot_id FROM threads WHERE id = ?')
+      .get(threadId) as { bot_id: string | null } | undefined
+    if (threadBotRow?.bot_id) stopBots.add(threadBotRow.bot_id)
+    if (threadId.startsWith('dm:')) stopBots.add(threadId.slice(3))
+    for (const bid of stopBots) {
+      desktopFocus.releaseLease(bid)
+    }
     return c.json({ stopped })
   })
 

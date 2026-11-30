@@ -112,19 +112,24 @@ export type FrozenDesktopAxGuardrailExecution = {
 
 ### 6.2 确定性触发规则（`evaluateDesktopAxGuardrail`）
 - **`desktop_press`**：
-  - 仅允许零修饰键的安全导航按键直接执行（`Tab`、`Escape`、`Space`、`ArrowUp`、`ArrowDown`、`ArrowLeft`、`ArrowRight`、`PageUp`、`PageDown`、`Home`、`End`）；
-  - 含任意修饰键（`cmd`、`ctrl`、`alt`、`shift`）或 `Return` / `Enter` / `Delete` / `Backspace` → 必进冻结审批（`desktop_shortcut` / `desktop_destructive_action` / `desktop_submit_action`）。
+  - 仅允许零修饰键的安全导航按键直接执行（`Tab`、`Escape`、`ArrowUp`、`ArrowDown`、`ArrowLeft`、`ArrowRight`、`PageUp`、`PageDown`、`Home`、`End`）；
+  - 含任意修饰键（`cmd`、`ctrl`、`alt`、`shift`）或 `Space`、`Return` / `Enter`、`Delete` / `Backspace` 及其他非导航键 → 必进冻结审批（`desktop_shortcut` / `desktop_destructive_action` / `desktop_submit_action`），防止通过 `Tab` + `Space` 绕过按钮点击审批。
 - **`desktop_type`**：
-  - `submit === true` 或目标控件文案命中敏感提交/支付/删除词 → 必进冻结审批；普通文本输入（非密码框）在白名单 + 焦点匹配前提下直接执行。
+  - 拒绝制表符与控制字符及超长文本（上限 `4,000` 字符）；
+  - `submit === true`、文本包含 `\r`/`\n`/`\u0003`、或目标控件文案命中敏感提交/支付/删除词 → 必进冻结审批；普通文本输入（非密码框）在白名单 + 焦点匹配前提下直接执行。
 - **`desktop_click`**：
+  - 按 `path` 定位时必须在当前回合先经 `desktop_inspect_app` 检查且验证目标控件未发生 UI 位移（角色/标题/描述一致）；省略 `path` 时必须提供非空 `title` 或 `description`（禁止纯 `role` 定位）并做精确匹配；
   - 目标控件标题/描述/角色命中中英文高危词表（支付/结账/购买/订阅/转账 → `desktop_purchase_action`；删除/移除/清空/销毁/注销/退出/卸载/覆盖 → `desktop_destructive_action`；发送/提交/发布/确认发送/群发/授权/同意权限 → `desktop_submit_action`）→ 必进冻结审批；普通安全按钮点击在白名单 + 焦点匹配前提下直接执行。
 
 ### 6.3 批准执行瞬间的四重复核（`server.ts` `settleApproval`）
 操作者点击批准后，网关从 `approvals.execution_json` 取出冻结参数执行前**必须再次复核**：
 1. 网关仍为 `local` 模式且该同事 `desktop_ax_enabled === 1`；
-2. `appName` 仍不在硬黑名单且仍在白名单中；
-3. 平台支持写操作（macOS 已授权）；
-4. 实时 `frontmostApp()` 仍匹配 `appName`（若操作者在决定期间已切去其他窗口，则安全礼让失败而不误点到别的软件！）。
+2. `appName` 仍不在硬黑名单（含实时运行进程 Bundle ID 核验）且仍在白名单中；
+3. 平台支持写操作（macOS 已通过 `AXIsProcessTrusted()` 授权）；
+4. 实时 `frontmostApp()` 复核（`verifyOrYieldForApprovedWrite`）：
+   - 若当前前台已为 `appName` 且非拦截应用 → 直接续租并执行；
+   - 若当前前台为 `OpenSuperBot`（操作者刚在 OpenSuperBot 窗口内点击「批准」）或空桌面 → 温和切回 `appName` 并轮询确认前台已真正落回 `appName` 后再执行（未能落回则安全礼让中止，绝不向 OpenSuperBot 或错误窗口发送按键）；
+   - 若操作者在决定期间已切去其他外部应用（如个人 Chrome、VS Code 等）→ 绝不抢焦，立即安全礼让失败（`operator_focus_yield`），并在执行结束后立即释放焦点租约。
 
 ---
 

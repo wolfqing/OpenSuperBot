@@ -976,4 +976,82 @@ describe('native desktop accessibility controls', () => {
     expect(screen.getByText('原生桌面无障碍控制')).toBeInTheDocument()
     expect(screen.getByRole('status')).toHaveTextContent('已礼让焦点（你切换了窗口）')
   })
+
+  it('still allows disabling desktop accessibility when macOS permission is revoked while enabled', async () => {
+    const onDesktopAx = vi.fn().mockResolvedValue(undefined)
+    render(
+      <ComputerPanel
+        info={{
+          ...local,
+          desktopAx: {
+            ...baseAx,
+            enabled: true,
+            available: false,
+            writeSupported: false,
+            whyCode: 'mac_accessibility_permission_required',
+          },
+        }}
+        botName="Scout"
+        onClose={() => {}}
+        onDesktopAx={onDesktopAx}
+      />,
+    )
+
+    const toggle = screen.getByRole('checkbox', { name: 'Allow native desktop accessibility' })
+    expect(toggle).toBeChecked()
+    expect(toggle).not.toBeDisabled()
+    expect(screen.getByText(/System Settings → Privacy & Security → Accessibility/)).toBeInTheDocument()
+
+    await userEvent.click(toggle)
+    expect(onDesktopAx).toHaveBeenCalledWith({ enabled: false })
+  })
+
+  it('clears panel problem state when rerendered with a different botId', async () => {
+    const onDesktopAx = vi.fn().mockRejectedValue(
+      new ApiError('blocked', 400, 'desktop_ax_app_blocked', { app: 'Google Chrome', category: 'personal_browser' }),
+    )
+    const { rerender } = render(
+      <ComputerPanel
+        info={{ ...local, botId: 'researcher', desktopAx: { ...baseAx, enabled: true, allowedApps: ['Notes'] } }}
+        botName="Scout"
+        onClose={() => {}}
+        onDesktopAx={onDesktopAx}
+      />,
+    )
+
+    const input = screen.getByRole('textbox', { name: 'Allowed app name' })
+    await userEvent.type(input, 'Google Chrome')
+    await userEvent.click(screen.getByRole('button', { name: 'Add' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('Google Chrome cannot be allowed')
+
+    rerender(
+      <ComputerPanel
+        info={{ ...local, botId: 'writer', desktopAx: { ...baseAx, enabled: true, allowedApps: [] } }}
+        botName="Quill"
+        onClose={() => {}}
+        onDesktopAx={onDesktopAx}
+      />,
+    )
+
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(screen.getByRole('textbox', { name: 'Allowed app name' })).toHaveValue('')
+  })
+
+  it('normalizes whitespace, control characters, and repeated .app/.exe suffixes when deduplicating apps', async () => {
+    const onDesktopAx = vi.fn().mockResolvedValue(undefined)
+    render(
+      <ComputerPanel
+        info={{ ...local, desktopAx: { ...baseAx, enabled: true, allowedApps: ['Visual\u0007  Studio   Code.app.app'] } }}
+        botName="Scout"
+        onClose={() => {}}
+        onDesktopAx={onDesktopAx}
+      />,
+    )
+
+    const input = screen.getByRole('textbox', { name: 'Allowed app name' })
+    await userEvent.type(input, '  Visual   Studio Code.exe.app  ')
+    await userEvent.click(screen.getByRole('button', { name: 'Add' }))
+    expect(onDesktopAx).not.toHaveBeenCalled()
+    expect(input).toHaveValue('')
+  })
 })

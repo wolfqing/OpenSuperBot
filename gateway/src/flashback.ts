@@ -616,7 +616,7 @@ function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v)
 }
 
-function isExternalActionRow(action: { tool: string; trigger: string }): boolean {
+export function isExternalActionRow(action: { tool: string; trigger: string }): boolean {
   if (action.trigger === 'webhook') return true
   const tool = action.tool
   return (
@@ -629,6 +629,7 @@ function isExternalActionRow(action: { tool: string; trigger: string }): boolean
     tool === 'space_read' ||
     tool === 'search_history' ||
     tool.startsWith('browser_') ||
+    tool.startsWith('desktop_') ||
     tool.startsWith('mcp__') ||
     tool.startsWith('mail_') ||
     tool.startsWith('calendar_') ||

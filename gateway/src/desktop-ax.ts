@@ -165,11 +165,29 @@ export type DesktopAxDriver = {
   focusApp(appName: string): Promise<DesktopAxActionResult>
   click(
     appName: string,
-    target: { path?: number[]; title?: string; role?: string; description?: string },
+    target: {
+      path?: number[]
+      title?: string
+      role?: string
+      description?: string
+      expectedRole?: string
+      expectedTitle?: string
+      expectedDescription?: string
+    },
   ): Promise<DesktopAxActionResult>
   type(
     appName: string,
-    target: { path?: number[]; title?: string; role?: string; text: string; submit?: boolean },
+    target: {
+      path?: number[]
+      title?: string
+      role?: string
+      description?: string
+      text: string
+      submit?: boolean
+      expectedRole?: string
+      expectedTitle?: string
+      expectedDescription?: string
+    },
   ): Promise<DesktopAxActionResult>
   press(
     appName: string,
@@ -198,7 +216,14 @@ export type DesktopFocusCheckResult =
 export type DesktopAxFocusManager = {
   verifyOrYieldForWrite(botId: string, targetApp: string, driver: DesktopAxDriver): Promise<DesktopFocusCheckResult>
   verifyOrYieldForFocus(botId: string, targetApp: string, driver: DesktopAxDriver): Promise<DesktopFocusCheckResult>
+  verifyOrYieldForApprovedWrite(
+    botId: string,
+    targetApp: string,
+    driver: DesktopAxDriver,
+    opts?: { settlePollMs?: number; settleAttempts?: number },
+  ): Promise<DesktopFocusCheckResult>
   release(botId: string): void
+  releaseLease(botId: string): void
   releaseIfAppRemoved(botId: string, allowedApps: readonly string[]): void
   releaseAll(): void
   statusOf(botId: string): DesktopAxFocusStatus
@@ -356,6 +381,13 @@ export function normalizeBundleId(raw?: string | null): string {
   return raw.replace(/\r|\n|\t/g, '').replace(CONTROL_CHARS_RE, '').trim().toLowerCase()
 }
 
+const SELF_APP_BUNDLES: readonly string[] = [
+  'io.github.wolfqing.opensuperbot',
+  'com.github.electron',
+]
+
+const SELF_APP_PREFIX_RE = /^electron\b/
+
 const PERSONAL_BROWSER_NAMES: ReadonlySet<string> = new Set([
   'chrome',
   'google chrome',
@@ -365,6 +397,8 @@ const PERSONAL_BROWSER_NAMES: ReadonlySet<string> = new Set([
   'chromium',
   'safari',
   'safari technology preview',
+  'safari浏览器',
+  'safari 浏览器',
   'firefox',
   'firefox developer edition',
   'firefox nightly',
@@ -387,6 +421,15 @@ const PERSONAL_BROWSER_NAMES: ReadonlySet<string> = new Set([
   'floorp',
   'helium',
 ])
+
+const PERSONAL_BROWSER_PREFIX_RES: readonly RegExp[] = [
+  /^google chrome\b/,
+  /^brave browser\b/,
+  /^microsoft edge\b/,
+  /^firefox\b/,
+  /^safari\b/,
+  /^chromium\b/,
+]
 
 const PERSONAL_BROWSER_BUNDLES: readonly string[] = [
   'com.google.chrome',
@@ -426,7 +469,11 @@ const PASSWORD_MANAGER_NAMES: ReadonlySet<string> = new Set([
   'keychain access',
   'passwords',
   'apple passwords',
+  '钥匙串访问',
+  '密码',
 ])
+
+const PASSWORD_MANAGER_PREFIX_RES: readonly RegExp[] = [/^1password\b/]
 
 const PASSWORD_MANAGER_BUNDLES: readonly string[] = [
   'com.agilebits.onepassword',
@@ -478,6 +525,15 @@ const TERMINAL_OR_SYSTEM_NAMES: ReadonlySet<string> = new Set([
   'securityagent',
   'coreautha',
   'loginwindow',
+  '终端',
+  '系统设置',
+  '系统偏好设置',
+  '活动监视器',
+  '磁盘工具',
+  '控制台',
+  '脚本编辑器',
+  '自动操作',
+  '快捷指令',
 ])
 
 const TERMINAL_OR_SYSTEM_BUNDLES: readonly string[] = [
@@ -509,6 +565,13 @@ function matchesBundlePrefix(bundleId: string, prefixes: readonly string[]): boo
   return false
 }
 
+function matchesAnyBundlePrefix(candidates: readonly string[], prefixes: readonly string[]): boolean {
+  for (const candidate of candidates) {
+    if (matchesBundlePrefix(candidate, prefixes)) return true
+  }
+  return false
+}
+
 function candidateNames(normalized: string): string[] {
   if (!normalized) return []
   const candidates = [normalized]
@@ -531,13 +594,14 @@ export function checkBlockedDesktopApp(
   const rawName = typeof appName === 'string' ? appName : ''
   const normName = normalizeDesktopAppName(rawName)
   const normBundle = normalizeBundleId(bundleId)
+  const normRawBundle = normalizeBundleId(rawName)
   const names = candidateNames(normName)
+  const bundleCandidates = [normBundle, normRawBundle, ...names].filter(Boolean)
 
   // 1. Self-app block FIRST: prevents an out-of-control teammate from clicking "Approve" inside OpenSuperBot!
   if (
-    names.some((n) => n.includes('opensuperbot') || n === 'electron' || n.startsWith('electron ')) ||
-    normBundle.startsWith('io.github.wolfqing.opensuperbot') ||
-    normBundle.startsWith('com.github.electron') ||
+    names.some((n) => n.includes('opensuperbot') || SELF_APP_PREFIX_RE.test(n)) ||
+    matchesAnyBundlePrefix(bundleCandidates, SELF_APP_BUNDLES) ||
     normBundle.includes('opensuperbot')
   ) {
     return { blocked: true, category: 'self_app' }
@@ -545,16 +609,16 @@ export function checkBlockedDesktopApp(
 
   // 2. Personal browsers
   if (
-    names.some((n) => PERSONAL_BROWSER_NAMES.has(n)) ||
-    matchesBundlePrefix(normBundle, PERSONAL_BROWSER_BUNDLES)
+    names.some((n) => PERSONAL_BROWSER_NAMES.has(n) || PERSONAL_BROWSER_PREFIX_RES.some((re) => re.test(n))) ||
+    matchesAnyBundlePrefix(bundleCandidates, PERSONAL_BROWSER_BUNDLES)
   ) {
     return { blocked: true, category: 'personal_browser' }
   }
 
   // 3. Password managers & Keychain
   if (
-    names.some((n) => PASSWORD_MANAGER_NAMES.has(n)) ||
-    matchesBundlePrefix(normBundle, PASSWORD_MANAGER_BUNDLES)
+    names.some((n) => PASSWORD_MANAGER_NAMES.has(n) || PASSWORD_MANAGER_PREFIX_RES.some((re) => re.test(n))) ||
+    matchesAnyBundlePrefix(bundleCandidates, PASSWORD_MANAGER_BUNDLES)
   ) {
     return { blocked: true, category: 'password_manager' }
   }
@@ -562,7 +626,7 @@ export function checkBlockedDesktopApp(
   // 4. Terminals & system administration utilities
   if (
     names.some((n) => TERMINAL_OR_SYSTEM_NAMES.has(n)) ||
-    matchesBundlePrefix(normBundle, TERMINAL_OR_SYSTEM_BUNDLES)
+    matchesAnyBundlePrefix(bundleCandidates, TERMINAL_OR_SYSTEM_BUNDLES)
   ) {
     return { blocked: true, category: 'terminal_or_system' }
   }
@@ -649,6 +713,51 @@ export function isAppInAllowlist(
     if (normalizeDesktopAppName(entry) === target) return true
   }
   return false
+}
+
+export async function verifyTargetNotBlockedAtRuntime(
+  appName: string,
+  driver: DesktopAxDriver,
+): Promise<
+  | { ok: true }
+  | { ok: false; code: 'desktop_ax_app_blocked'; category: DesktopAxBlockCategory; error: string }
+> {
+  const staticBlock = checkBlockedDesktopApp(appName)
+  if (staticBlock.blocked) {
+    return {
+      ok: false,
+      code: 'desktop_ax_app_blocked',
+      category: staticBlock.category,
+      error: `"${appName}" is a hard-blocked desktop application (${staticBlock.category}) and cannot be accessed.`,
+    }
+  }
+  const targetNorm = normalizeDesktopAppName(appName)
+  const targetBundleNorm = normalizeBundleId(appName)
+  let running: DesktopAxRunningApp[] = []
+  try {
+    running = await driver.listApps()
+  } catch {
+    running = []
+  }
+  for (const proc of running) {
+    const procNorm = normalizeDesktopAppName(proc.name)
+    const procBundleNorm = normalizeBundleId(proc.bundleId)
+    const matches =
+      (Boolean(targetNorm) && procNorm === targetNorm) ||
+      (Boolean(targetBundleNorm) && Boolean(procBundleNorm) && procBundleNorm === targetBundleNorm)
+    if (!matches) continue
+    const liveBlock = checkBlockedDesktopApp(proc.name, proc.bundleId)
+    if (liveBlock.blocked || proc.blocked) {
+      const category = liveBlock.blocked ? liveBlock.category : (proc.blockCategory ?? 'terminal_or_system')
+      return {
+        ok: false,
+        code: 'desktop_ax_app_blocked',
+        category,
+        error: `"${appName}" resolves to a hard-blocked desktop application (${category}) and cannot be accessed.`,
+      }
+    }
+  }
+  return { ok: true }
 }
 
 // ---------------------------------------------------------------------------
@@ -757,6 +866,11 @@ function winSafeEnv(): Record<string, string> {
   }
 }
 
+function winPowerShellPath(): string {
+  const sysRoot = process.env.SystemRoot || 'C:\\Windows'
+  return `${sysRoot}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe`
+}
+
 /**
  * 100% static macOS JXA script. ZERO dynamic interpolation — every argument arrives
  * strictly through stdin JSON (`NSFileHandle.fileHandleWithStandardInput`).
@@ -791,13 +905,29 @@ function normName(s) {
   return String(s || '').trim().toLowerCase().replace(/(?:\\.(?:app|exe))+$/i, '').trim();
 }
 
+function isSelfProcess(name, bundleId) {
+  var n = normName(name);
+  var b = String(bundleId || '').trim().toLowerCase();
+  return (
+    n.indexOf('opensuperbot') !== -1 ||
+    /^electron\\b/.test(n) ||
+    b.indexOf('io.github.wolfqing.opensuperbot') === 0 ||
+    b.indexOf('com.github.electron') === 0 ||
+    b.indexOf('opensuperbot') !== -1
+  );
+}
+
 function findProcess(se, appName) {
   var wanted = normName(appName);
   var procs = safeCall(function () { return se.applicationProcesses.whose({ backgroundOnly: false })(); }, []);
   for (var i = 0; i < procs.length; i++) {
     var p = procs[i];
-    var nm = normName(safeCall(function () { return p.name(); }, ''));
-    if (nm === wanted) return p;
+    var rawName = clipText(safeCall(function () { return p.name(); }, ''), 120);
+    var nm = normName(rawName);
+    if (nm === wanted) {
+      var bid = safeCall(function () { var b = p.bundleIdentifier(); return b ? String(b) : null; }, null);
+      return { proc: p, name: rawName, bundleId: bid };
+    }
   }
   return null;
 }
@@ -876,29 +1006,47 @@ function locateElement(win, target) {
     var cur = win;
     for (var i = 0; i < target.path.length; i++) {
       var idx = Number(target.path[i]);
-      if (!Number.isInteger(idx) || idx < 0) return null;
+      if (!Number.isInteger(idx) || idx < 0) {
+        return { ok: false, code: 'element_not_found', error: 'Invalid element path.' };
+      }
       var kids = safeCall(function () { return cur.uiElements(); }, []);
-      if (!kids || idx >= kids.length) return null;
+      if (!kids || idx >= kids.length) {
+        return { ok: false, code: 'element_not_found', error: 'Target UI element was not found.' };
+      }
       cur = kids[idx];
     }
-    return cur;
+    var liveRole = clipText(safeCall(function () { return cur.role(); }, ''), 80).trim().toLowerCase();
+    var liveTitle = (clipText(safeCall(function () { return cur.title(); }, ''), 200) || clipText(safeCall(function () { return cur.name(); }, ''), 200)).trim().toLowerCase();
+    var liveDesc = clipText(safeCall(function () { return cur.description(); }, ''), 200).trim().toLowerCase();
+    if (typeof target.expectedRole === 'string' && target.expectedRole.trim() && liveRole !== target.expectedRole.trim().toLowerCase()) {
+      return { ok: false, code: 'element_changed', error: 'Target UI element changed since last inspection; call desktop_inspect_app again.' };
+    }
+    if (typeof target.expectedTitle === 'string' && liveTitle !== target.expectedTitle.trim().toLowerCase()) {
+      return { ok: false, code: 'element_changed', error: 'Target UI element changed since last inspection; call desktop_inspect_app again.' };
+    }
+    if (typeof target.expectedDescription === 'string' && liveDesc !== target.expectedDescription.trim().toLowerCase()) {
+      return { ok: false, code: 'element_changed', error: 'Target UI element changed since last inspection; call desktop_inspect_app again.' };
+    }
+    return { ok: true, el: cur };
   }
 
   var wantTitle = String(target.title || '').trim().toLowerCase();
   var wantRole = String(target.role || '').trim().toLowerCase();
   var wantDesc = String(target.description || '').trim().toLowerCase();
-  if (!wantTitle && !wantRole && !wantDesc) return null;
+  if (!wantTitle && !wantDesc) {
+    return { ok: false, code: 'invalid_target', error: 'Target requires a non-empty title or description when path is omitted.' };
+  }
 
   var visited = 0;
   function search(el, depth) {
     if (visited >= 150 || depth > 6) return null;
     visited++;
-    var role = clipText(safeCall(function () { return el.role(); }, ''), 80).toLowerCase();
+    var role = clipText(safeCall(function () { return el.role(); }, ''), 80).trim().toLowerCase();
     var title = (clipText(safeCall(function () { return el.title(); }, ''), 200) || clipText(safeCall(function () { return el.name(); }, ''), 200)).trim().toLowerCase();
     var desc = clipText(safeCall(function () { return el.description(); }, ''), 200).trim().toLowerCase();
     var roleOk = !wantRole || role === wantRole;
-    var titleOk = !wantTitle || title === wantTitle || title.indexOf(wantTitle) !== -1;
-    var descOk = !wantDesc || desc === wantDesc || desc.indexOf(wantDesc) !== -1;
+    var titleOk = !wantTitle || title === wantTitle;
+    var descOk = !wantDesc || desc === wantDesc;
     if (roleOk && titleOk && descOk) return el;
     var kids = safeCall(function () { return el.uiElements(); }, []);
     for (var i = 0; i < kids.length; i++) {
@@ -911,9 +1059,9 @@ function locateElement(win, target) {
   var rootKids = safeCall(function () { return win.uiElements(); }, []);
   for (var j = 0; j < rootKids.length; j++) {
     var match = search(rootKids[j], 1);
-    if (match) return match;
+    if (match) return { ok: true, el: match };
   }
-  return null;
+  return { ok: false, code: 'element_not_found', error: 'Target UI element was not found.' };
 }
 
 var KEY_CODES = {
@@ -947,13 +1095,16 @@ var MOD_MAP = {
 
 function runMain() {
   var payload = readPayload();
-  var se = Application('System Events');
   var cmd = payload.cmd;
 
   if (cmd === 'probe') {
-    var enabled = Boolean(safeCall(function () { return se.uiElementsEnabled(); }, false));
-    return { ok: true, enabled: enabled };
+    ObjC.import('ApplicationServices');
+    var trusted = false;
+    try { trusted = Boolean($.AXIsProcessTrusted()); } catch (e) { trusted = false; }
+    return { ok: true, enabled: trusted };
   }
+
+  var se = Application('System Events');
 
   if (cmd === 'frontmost') {
     var fProcs = safeCall(function () { return se.applicationProcesses.whose({ frontmost: true })(); }, []);
@@ -985,58 +1136,114 @@ function runMain() {
   }
 
   if (cmd === 'inspect_app') {
-    var proc = findProcess(se, payload.appName);
-    if (!proc) return { ok: false, code: 'app_not_running', error: 'Target app is not running.' };
+    var info = findProcess(se, payload.appName);
+    if (!info) return { ok: false, code: 'app_not_running', error: 'Target app is not running.' };
+    var proc = info.proc;
     var wins = safeCall(function () { return proc.windows(); }, []);
     if (!wins || wins.length === 0) return { ok: false, code: 'no_window', error: 'Target app has no open window.' };
     var win = wins[0];
     var winTitle = clipText(safeCall(function () { return win.name(); }, ''), 200);
     var depth = Math.max(1, Math.min(6, Number(payload.maxDepth || 6)));
     var inspected = inspectWindow(win, depth, 150);
-    return { ok: true, appName: payload.appName, windowTitle: winTitle, nodes: inspected.nodes, truncated: inspected.truncated };
+    return {
+      ok: true,
+      appName: payload.appName,
+      liveName: info.name,
+      bundleId: info.bundleId,
+      windowTitle: winTitle,
+      nodes: inspected.nodes,
+      truncated: inspected.truncated
+    };
   }
 
   if (cmd === 'focus_app') {
-    var fProc = findProcess(se, payload.appName);
-    if (!fProc) return { ok: false, code: 'app_not_running', error: 'Target app is not running.' };
-    fProc.frontmost = true;
-    return { ok: true, summary: 'Focused ' + payload.appName };
+    var fInfo = findProcess(se, payload.appName);
+    if (!fInfo) return { ok: false, code: 'app_not_running', error: 'Target app is not running.' };
+    var curFrontProcs = safeCall(function () { return se.applicationProcesses.whose({ frontmost: true })(); }, []);
+    if (curFrontProcs && curFrontProcs.length > 0) {
+      var cfp = curFrontProcs[0];
+      var cfName = clipText(safeCall(function () { return cfp.name(); }, ''), 120);
+      var cfBundle = safeCall(function () { var b = cfp.bundleIdentifier(); return b ? String(b) : ''; }, '');
+      if (cfName && normName(cfName) !== normName(fInfo.name) && !isSelfProcess(cfName, cfBundle)) {
+        return { ok: false, code: 'operator_focus_yield', error: 'Operator is active in another application.' };
+      }
+    }
+    fInfo.proc.frontmost = true;
+    return { ok: true, bundleId: fInfo.bundleId, summary: 'Focused ' + payload.appName };
   }
 
   if (cmd === 'click') {
-    var cProc = findProcess(se, payload.appName);
-    if (!cProc) return { ok: false, code: 'app_not_running', error: 'Target app is not running.' };
+    var cInfo = findProcess(se, payload.appName);
+    if (!cInfo) return { ok: false, code: 'app_not_running', error: 'Target app is not running.' };
+    var cProc = cInfo.proc;
+    if (!Boolean(safeCall(function () { return cProc.frontmost(); }, false))) {
+      return { ok: false, code: 'operator_focus_yield', error: 'Operator switched focus away from target app.' };
+    }
     var cWins = safeCall(function () { return cProc.windows(); }, []);
     if (!cWins || cWins.length === 0) return { ok: false, code: 'no_window', error: 'Target app has no open window.' };
-    var el = locateElement(cWins[0], payload);
-    if (!el) return { ok: false, code: 'element_not_found', error: 'Target UI element was not found.' };
+    var locatedClick = locateElement(cWins[0], payload);
+    if (!locatedClick.ok) return locatedClick;
+    var el = locatedClick.el;
     if (isSecureElement(el)) return { ok: false, code: 'password_field_blocked', error: 'Refused to click a password field.' };
+    if (!Boolean(safeCall(function () { return cProc.frontmost(); }, false))) {
+      return { ok: false, code: 'operator_focus_yield', error: 'Operator switched focus away from target app.' };
+    }
     el.click();
-    return { ok: true, summary: 'Clicked target element in ' + payload.appName };
+    return { ok: true, bundleId: cInfo.bundleId, summary: 'Clicked target element in ' + payload.appName };
   }
 
   if (cmd === 'type') {
-    var tProc = findProcess(se, payload.appName);
-    if (!tProc) return { ok: false, code: 'app_not_running', error: 'Target app is not running.' };
+    var tInfo = findProcess(se, payload.appName);
+    if (!tInfo) return { ok: false, code: 'app_not_running', error: 'Target app is not running.' };
+    var tProc = tInfo.proc;
+    if (!Boolean(safeCall(function () { return tProc.frontmost(); }, false))) {
+      return { ok: false, code: 'operator_focus_yield', error: 'Target app is no longer frontmost.' };
+    }
     var tWins = safeCall(function () { return tProc.windows(); }, []);
     if (!tWins || tWins.length === 0) return { ok: false, code: 'no_window', error: 'Target app has no open window.' };
-    var tEl = locateElement(tWins[0], payload);
-    if (!tEl) return { ok: false, code: 'element_not_found', error: 'Target text element was not found.' };
+    var locatedType = locateElement(tWins[0], payload);
+    if (!locatedType.ok) return locatedType;
+    var tEl = locatedType.el;
     if (isSecureElement(tEl)) return { ok: false, code: 'password_field_blocked', error: 'Refused to type into a password field.' };
+    if (!Boolean(safeCall(function () { return tProc.frontmost(); }, false))) {
+      return { ok: false, code: 'operator_focus_yield', error: 'Target app is no longer frontmost.' };
+    }
     try { tEl.focused = true; } catch (e) {}
     var text = String(payload.text || '');
     try {
       tEl.value = text;
     } catch (e) {
+      if (/[\\r\\n\\t\\u0000-\\u001f\\u007f]/.test(text)) {
+        return { ok: false, code: 'keystroke_control_char_blocked', error: 'Refused to send keystrokes containing newlines or control characters.' };
+      }
+      if (!Boolean(safeCall(function () { return tEl.focused(); }, false))) {
+        return { ok: false, code: 'focus_verification_failed', error: 'Target field could not be focused; refused to send keystrokes.' };
+      }
+      var focusedEl = safeCall(function () { return tProc.attributes.byName('AXFocusedUIElement').value(); }, null);
+      if (!focusedEl || isSecureElement(focusedEl)) {
+        return { ok: false, code: 'password_field_blocked', error: 'Refused keystroke fallback: focused element could not be verified as non-secure.' };
+      }
+      if (!Boolean(safeCall(function () { return tProc.frontmost(); }, false))) {
+        return { ok: false, code: 'operator_focus_yield', error: 'Target app is no longer frontmost.' };
+      }
       se.keystroke(text);
     }
     if (payload.submit === true) {
+      if (!Boolean(safeCall(function () { return tProc.frontmost(); }, false))) {
+        return { ok: false, code: 'operator_focus_yield', error: 'Target app is no longer frontmost.' };
+      }
       se.keyCode(36);
     }
-    return { ok: true, summary: 'Typed into target element in ' + payload.appName };
+    return { ok: true, bundleId: tInfo.bundleId, summary: 'Typed into target element in ' + payload.appName };
   }
 
   if (cmd === 'press') {
+    var pInfo = findProcess(se, payload.appName);
+    if (!pInfo) return { ok: false, code: 'app_not_running', error: 'Target app is not running.' };
+    var pProc = pInfo.proc;
+    if (!Boolean(safeCall(function () { return pProc.frontmost(); }, false))) {
+      return { ok: false, code: 'operator_focus_yield', error: 'Operator switched focus away from target app.' };
+    }
     var key = String(payload.key || '').toLowerCase();
     var mods = Array.isArray(payload.modifiers) ? payload.modifiers : [];
     var usingMods = [];
@@ -1045,6 +1252,9 @@ function runMain() {
       if (mapped) usingMods.push(mapped);
     }
     var opts = usingMods.length > 0 ? { using: usingMods } : undefined;
+    if (!Boolean(safeCall(function () { return pProc.frontmost(); }, false))) {
+      return { ok: false, code: 'operator_focus_yield', error: 'Operator switched focus away from target app.' };
+    }
     if (Object.prototype.hasOwnProperty.call(KEY_CODES, key)) {
       if (opts) se.keyCode(KEY_CODES[key], opts);
       else se.keyCode(KEY_CODES[key]);
@@ -1054,7 +1264,7 @@ function runMain() {
     } else {
       return { ok: false, code: 'invalid_key', error: 'Unsupported key: ' + key };
     }
-    return { ok: true, summary: 'Pressed key in ' + payload.appName };
+    return { ok: true, bundleId: pInfo.bundleId, summary: 'Pressed key in ' + payload.appName };
   }
 
   return { ok: false, code: 'unknown_cmd', error: 'Unknown driver command.' };
@@ -1069,6 +1279,9 @@ JSON.stringify(runMain());
  */
 export const WINDOWS_PS_SCRIPT = `
 $ErrorActionPreference = 'Stop'
+[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false)
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $raw = [Console]::In.ReadToEnd()
 $payload = if ($raw) { $raw | ConvertFrom-Json } else { @{} }
 Add-Type -AssemblyName UIAutomationClient
@@ -1129,7 +1342,14 @@ switch ($payload.cmd) {
     function Walk-Node($el, [int[]]$path, [int]$depth) {
       if ($script:count -ge 150) { $script:truncated = $true; return $null }
       $script:count++
-      $isPwd = [bool]$el.Current.IsPassword
+      $isPwd = $false
+      $roleName = 'ControlType.Unknown'
+      $titleText = ''
+      $enabledVal = $true
+      try { $isPwd = [bool]$el.Current.IsPassword } catch {}
+      try { $roleName = Clip-Text ([string]$el.Current.ControlType.ProgrammaticName) 80 } catch {}
+      try { $titleText = Clip-Text ([string]$el.Current.Name) 200 } catch {}
+      try { $enabledVal = [bool]$el.Current.IsEnabled } catch {}
       $val = ''
       if (-not $isPwd) {
         try {
@@ -1141,9 +1361,9 @@ switch ($payload.cmd) {
       }
       $node = [ordered]@{
         path = $path
-        role = Clip-Text ([string]$el.Current.ControlType.ProgrammaticName) 80
-        title = Clip-Text ([string]$el.Current.Name) 200
-        enabled = [bool]$el.Current.IsEnabled
+        role = $roleName
+        title = $titleText
+        enabled = $enabledVal
       }
       if ($isPwd) {
         $node.isPassword = $true
@@ -1153,36 +1373,48 @@ switch ($payload.cmd) {
       }
       if ($depth -lt $maxDepth) {
         $kids = @()
-        $child = $walker.GetFirstChild($el)
+        $child = $null
+        try { $child = $walker.GetFirstChild($el) } catch {}
         $idx = 0
         while ($null -ne $child) {
           if ($script:count -ge 150) { $script:truncated = $true; break }
           $cn = Walk-Node $child ($path + $idx) ($depth + 1)
           if ($null -ne $cn) { $kids += $cn }
-          $child = $walker.GetNextSibling($child)
+          $nextChild = $null
+          try { $nextChild = $walker.GetNextSibling($child) } catch {}
+          $child = $nextChild
           $idx++
         }
         if ($kids.Count -gt 0) { $node.children = $kids }
+      } else {
+        $moreChild = $null
+        try { $moreChild = $walker.GetFirstChild($el) } catch {}
+        if ($null -ne $moreChild) { $script:truncated = $true }
       }
       return $node
     }
     $topNodes = @()
-    $c = $walker.GetFirstChild($root)
+    $c = $null
+    try { $c = $walker.GetFirstChild($root) } catch {}
     $i = 0
     while ($null -ne $c) {
       if ($script:count -ge 150) { $script:truncated = $true; break }
       $n = Walk-Node $c @($i) 1
       if ($null -ne $n) { $topNodes += $n }
-      $c = $walker.GetNextSibling($c)
+      $nextTop = $null
+      try { $nextTop = $walker.GetNextSibling($c) } catch {}
+      $c = $nextTop
       $i++
     }
+    $winTitle = ''
+    try { $winTitle = Clip-Text ([string]$root.Current.Name) 200 } catch {}
     @{
       ok = $true
       appName = [string]$payload.appName
-      windowTitle = Clip-Text ([string]$root.Current.Name) 200
+      windowTitle = $winTitle
       nodes = $topNodes
       truncated = $script:truncated
-    } | ConvertTo-Json -Compress -Depth 12
+    } | ConvertTo-Json -Compress -Depth 20
   }
   default {
     @{ ok = $false; code = 'desktop_ax_write_unsupported'; error = 'Windows desktop accessibility is read-only.' } | ConvertTo-Json -Compress
@@ -1302,7 +1534,7 @@ export function createDesktopAxDriver(deps?: {
     }
     if (platform === 'win32') {
       const res = await execWithStdin({
-        file: 'powershell.exe',
+        file: winPowerShellPath(),
         args: ['-NoProfile', '-NonInteractive', '-Command', WINDOWS_PS_SCRIPT],
         stdin: JSON.stringify(payload),
         timeoutMs: DRIVER_TIMEOUT_MS,
@@ -1317,7 +1549,7 @@ export function createDesktopAxDriver(deps?: {
 
   async function probe(opts?: { refresh?: boolean }): Promise<DesktopAxProbeResult> {
     const ts = now()
-    if (!opts?.refresh && cachedProbe && ts - cachedProbe.at < probeCacheMs) {
+    if (!opts?.refresh && cachedProbe && cachedProbe.value.available && ts - cachedProbe.at < probeCacheMs) {
       return cachedProbe.value
     }
 
@@ -1346,7 +1578,8 @@ export function createDesktopAxDriver(deps?: {
       value = { platform, available: false, writeSupported: false, whyCode: 'platform_unsupported' }
     }
 
-    cachedProbe = { at: ts, value }
+    // Only cache positive probe results so granting macOS Accessibility permission takes effect immediately
+    cachedProbe = value.available ? { at: ts, value } : null
     return value
   }
 
@@ -1412,6 +1645,15 @@ export function createDesktopAxDriver(deps?: {
     if (platform !== 'darwin' && platform !== 'win32') {
       return { ok: false, appName, code: 'platform_unsupported', error: 'Native desktop accessibility is not supported on this platform.' }
     }
+    const staticBlock = checkBlockedDesktopApp(appName)
+    if (staticBlock.blocked) {
+      return {
+        ok: false,
+        appName,
+        code: 'desktop_ax_app_blocked',
+        error: `"${appName}" is a hard-blocked desktop application (${staticBlock.category}) and cannot be accessed.`,
+      }
+    }
     const maxDepth = Math.max(1, Math.min(MAX_INSPECT_DEPTH, Math.floor(opts?.maxDepth ?? MAX_INSPECT_DEPTH)))
     try {
       const res = await runPlatformCmd({ cmd: 'inspect_app', appName, maxDepth })
@@ -1424,6 +1666,17 @@ export function createDesktopAxDriver(deps?: {
           appName,
           code: typeof res.code === 'string' ? res.code : 'driver_error',
           error: typeof res.error === 'string' ? res.error : 'Could not inspect desktop application.',
+        }
+      }
+      const liveName = typeof res.liveName === 'string' && res.liveName.trim() ? res.liveName.trim() : appName
+      const liveBundleId = typeof res.bundleId === 'string' && res.bundleId.trim() ? res.bundleId.trim() : null
+      const liveBlock = checkBlockedDesktopApp(liveName, liveBundleId)
+      if (liveBlock.blocked) {
+        return {
+          ok: false,
+          appName,
+          code: 'desktop_ax_app_blocked',
+          error: `"${appName}" resolves to a hard-blocked desktop application (${liveBlock.category}) and cannot be accessed.`,
         }
       }
       const sanitized = sanitizeElementNodes(res.nodes, maxDepth)
@@ -1456,6 +1709,15 @@ export function createDesktopAxDriver(deps?: {
 
   async function runWrite(payload: Record<string, unknown>): Promise<DesktopAxActionResult> {
     if (platform !== 'darwin') return writeUnsupported()
+    const targetApp = typeof payload.appName === 'string' ? payload.appName : ''
+    const staticBlock = checkBlockedDesktopApp(targetApp)
+    if (staticBlock.blocked) {
+      return {
+        ok: false,
+        code: 'desktop_ax_app_blocked',
+        error: `"${targetApp}" is a hard-blocked desktop application (${staticBlock.category}) and cannot be accessed.`,
+      }
+    }
     try {
       const res = await runPlatformCmd(payload)
       if (!res) return { ok: false, code: 'driver_error', error: 'Desktop accessibility driver returned an empty response.' }
@@ -1490,6 +1752,9 @@ export function createDesktopAxDriver(deps?: {
         ...(target.title ? { title: target.title } : {}),
         ...(target.role ? { role: target.role } : {}),
         ...(target.description ? { description: target.description } : {}),
+        ...(typeof target.expectedRole === 'string' ? { expectedRole: target.expectedRole } : {}),
+        ...(typeof target.expectedTitle === 'string' ? { expectedTitle: target.expectedTitle } : {}),
+        ...(typeof target.expectedDescription === 'string' ? { expectedDescription: target.expectedDescription } : {}),
       }),
     type: (appName, target) =>
       runWrite({
@@ -1500,6 +1765,10 @@ export function createDesktopAxDriver(deps?: {
         ...(target.path ? { path: target.path } : {}),
         ...(target.title ? { title: target.title } : {}),
         ...(target.role ? { role: target.role } : {}),
+        ...(target.description ? { description: target.description } : {}),
+        ...(typeof target.expectedRole === 'string' ? { expectedRole: target.expectedRole } : {}),
+        ...(typeof target.expectedTitle === 'string' ? { expectedTitle: target.expectedTitle } : {}),
+        ...(typeof target.expectedDescription === 'string' ? { expectedDescription: target.expectedDescription } : {}),
       }),
     press: (appName, input) => {
       const parsed = parseDesktopPressInput(input.key, input.modifiers)
@@ -1519,6 +1788,8 @@ export function createDesktopAxDriver(deps?: {
 // ---------------------------------------------------------------------------
 
 const DEFAULT_FOCUS_LEASE_TTL_MS = 30_000
+const DEFAULT_APPROVED_SETTLE_POLL_MS = 60
+const DEFAULT_APPROVED_SETTLE_ATTEMPTS = 5
 
 export function createDesktopFocusManager(opts?: {
   leaseTtlMs?: number
@@ -1531,6 +1802,21 @@ export function createDesktopFocusManager(opts?: {
 
   let lease: { botId: string; appName: string; acquiredAt: number; lastActiveAt: number } | null = null
   const yieldedByBot = new Map<string, { targetApp: string; yieldedAt: number; reason: DesktopFocusYieldReason }>()
+  let expiryTimer: ReturnType<typeof setTimeout> | null = null
+  let queue: Promise<void> = Promise.resolve()
+
+  function serialize<T>(fn: () => Promise<T>): Promise<T> {
+    const run = queue.then(fn, fn)
+    queue = run.then(() => undefined, () => undefined)
+    return run
+  }
+
+  function clearExpiryTimer(): void {
+    if (expiryTimer !== null) {
+      clearTimeout(expiryTimer)
+      expiryTimer = null
+    }
+  }
 
   function emit(ev: DesktopAxFocusStatusEvent): void {
     try {
@@ -1544,8 +1830,36 @@ export function createDesktopFocusManager(opts?: {
     if (lease && ts - lease.lastActiveAt >= leaseTtlMs) {
       const expiredBot = lease.botId
       lease = null
-      emit({ botId: expiredBot, focusState: 'idle', activeApp: null, lastYieldedAt: null })
+      clearExpiryTimer()
+      const yielded = yieldedByBot.get(expiredBot)
+      emit({
+        botId: expiredBot,
+        focusState: yielded ? 'yielded' : 'idle',
+        activeApp: null,
+        lastYieldedAt: yielded?.yieldedAt ?? null,
+      })
     }
+  }
+
+  function scheduleExpiryTimer(): void {
+    clearExpiryTimer()
+    if (!lease || leaseTtlMs <= 0) return
+    expiryTimer = setTimeout(() => {
+      expiryTimer = null
+      if (!lease) return
+      const ts = now()
+      if (ts - lease.lastActiveAt >= leaseTtlMs) {
+        pruneExpired(ts)
+      } else {
+        const remaining = leaseTtlMs - (ts - lease.lastActiveAt)
+        expiryTimer = setTimeout(() => {
+          expiryTimer = null
+          pruneExpired(now())
+        }, Math.max(1, remaining))
+        expiryTimer.unref?.()
+      }
+    }, leaseTtlMs)
+    expiryTimer.unref?.()
   }
 
   function frontmostMatchesTarget(frontmost: DesktopAxFrontmostApp, targetApp: string): boolean {
@@ -1564,6 +1878,7 @@ export function createDesktopFocusManager(opts?: {
   function recordYield(botId: string, targetApp: string, reason: DesktopFocusYieldReason, ts: number): DesktopFocusCheckResult {
     if (lease && lease.botId === botId) {
       lease = null
+      clearExpiryTimer()
     }
     yieldedByBot.set(botId, { targetApp, yieldedAt: ts, reason })
     emit({
@@ -1581,6 +1896,7 @@ export function createDesktopFocusManager(opts?: {
     const acquiredAt = lease?.botId === botId ? lease.acquiredAt : ts
     lease = { botId, appName: targetApp, acquiredAt, lastActiveAt: ts }
     yieldedByBot.delete(botId)
+    scheduleExpiryTimer()
     emit({
       botId,
       focusState: 'active',
@@ -1592,45 +1908,162 @@ export function createDesktopFocusManager(opts?: {
   }
 
   return {
-    async verifyOrYieldForWrite(botId, targetApp, driver) {
-      const ts = now()
-      pruneExpired(ts)
-      if (lease && lease.botId !== botId) {
-        return recordYield(botId, targetApp, 'another_bot_active', ts)
-      }
-      const frontmost = await driver.frontmostApp()
-      if (!frontmost || !frontmostMatchesTarget(frontmost, targetApp)) {
-        return recordYield(botId, targetApp, 'operator_focus_yield', ts)
-      }
-      return grantLease(botId, targetApp, ts)
+    verifyOrYieldForWrite(botId, targetApp, driver) {
+      return serialize(async () => {
+        const ts = now()
+        pruneExpired(ts)
+        if (checkBlockedDesktopApp(targetApp).blocked) {
+          return recordYield(botId, targetApp, 'operator_focus_yield', ts)
+        }
+        if (lease && lease.botId !== botId) {
+          return recordYield(botId, targetApp, 'another_bot_active', ts)
+        }
+        const frontmost = await driver.frontmostApp()
+        const afterTs = now()
+        pruneExpired(afterTs)
+        if (lease && lease.botId !== botId) {
+          return recordYield(botId, targetApp, 'another_bot_active', afterTs)
+        }
+        if (
+          !frontmost ||
+          checkBlockedDesktopApp(frontmost.name, frontmost.bundleId).blocked ||
+          !frontmostMatchesTarget(frontmost, targetApp)
+        ) {
+          return recordYield(botId, targetApp, 'operator_focus_yield', afterTs)
+        }
+        return grantLease(botId, targetApp, afterTs)
+      })
     },
 
-    async verifyOrYieldForFocus(botId, targetApp, driver) {
-      const ts = now()
-      pruneExpired(ts)
-      if (lease && lease.botId !== botId) {
-        return recordYield(botId, targetApp, 'another_bot_active', ts)
-      }
-      const frontmost = await driver.frontmostApp()
-      // Allow activating targetApp ONLY when desktop is idle, already in targetApp, or operator is in OpenSuperBot
-      if (!frontmost || frontmostMatchesTarget(frontmost, targetApp) || isSelfFrontmost(frontmost)) {
-        return grantLease(botId, targetApp, ts)
-      }
-      return recordYield(botId, targetApp, 'operator_focus_yield', ts)
+    verifyOrYieldForFocus(botId, targetApp, driver) {
+      return serialize(async () => {
+        const ts = now()
+        pruneExpired(ts)
+        if (checkBlockedDesktopApp(targetApp).blocked) {
+          return recordYield(botId, targetApp, 'operator_focus_yield', ts)
+        }
+        if (lease && lease.botId !== botId) {
+          return recordYield(botId, targetApp, 'another_bot_active', ts)
+        }
+        const frontmost = await driver.frontmostApp()
+        const afterTs = now()
+        pruneExpired(afterTs)
+        if (lease && lease.botId !== botId) {
+          return recordYield(botId, targetApp, 'another_bot_active', afterTs)
+        }
+        if (!frontmost || isSelfFrontmost(frontmost)) {
+          return grantLease(botId, targetApp, afterTs)
+        }
+        if (checkBlockedDesktopApp(frontmost.name, frontmost.bundleId).blocked) {
+          return recordYield(botId, targetApp, 'operator_focus_yield', afterTs)
+        }
+        if (frontmostMatchesTarget(frontmost, targetApp)) {
+          return grantLease(botId, targetApp, afterTs)
+        }
+        return recordYield(botId, targetApp, 'operator_focus_yield', afterTs)
+      })
+    },
+
+    verifyOrYieldForApprovedWrite(botId, targetApp, driver, approveOpts) {
+      return serialize(async () => {
+        const ts = now()
+        pruneExpired(ts)
+        if (checkBlockedDesktopApp(targetApp).blocked) {
+          return recordYield(botId, targetApp, 'operator_focus_yield', ts)
+        }
+        if (lease && lease.botId !== botId) {
+          return recordYield(botId, targetApp, 'another_bot_active', ts)
+        }
+
+        const frontmost = await driver.frontmostApp()
+        const afterFrontTs = now()
+        pruneExpired(afterFrontTs)
+        if (lease && lease.botId !== botId) {
+          return recordYield(botId, targetApp, 'another_bot_active', afterFrontTs)
+        }
+
+        // Already focused on targetApp -> verify not blocked and proceed
+        if (frontmost && frontmostMatchesTarget(frontmost, targetApp)) {
+          if (checkBlockedDesktopApp(frontmost.name, frontmost.bundleId).blocked) {
+            return recordYield(botId, targetApp, 'operator_focus_yield', afterFrontTs)
+          }
+          return grantLease(botId, targetApp, afterFrontTs)
+        }
+
+        // Operator just clicked Approve in OpenSuperBot (or desktop is idle) -> gently refocus targetApp and verify settle
+        if (!frontmost || isSelfFrontmost(frontmost)) {
+          const focused = await driver.focusApp(targetApp)
+          if (!focused.ok) {
+            return recordYield(botId, targetApp, 'operator_focus_yield', now())
+          }
+
+          const maxAttempts = Math.max(1, Math.floor(approveOpts?.settleAttempts ?? DEFAULT_APPROVED_SETTLE_ATTEMPTS))
+          const pollMs = Math.max(0, Math.floor(approveOpts?.settlePollMs ?? DEFAULT_APPROVED_SETTLE_POLL_MS))
+          let settled = false
+          for (let attempt = 0; attempt < maxAttempts; attempt++) {
+            if (attempt > 0 && pollMs > 0) {
+              await new Promise<void>((resolve) => {
+                const timer = setTimeout(resolve, pollMs)
+                timer.unref?.()
+              })
+            }
+            const current = await driver.frontmostApp()
+            if (
+              current &&
+              !isSelfFrontmost(current) &&
+              !checkBlockedDesktopApp(current.name, current.bundleId).blocked &&
+              frontmostMatchesTarget(current, targetApp)
+            ) {
+              settled = true
+              break
+            }
+          }
+
+          const settleTs = now()
+          pruneExpired(settleTs)
+          if (!settled) {
+            return recordYield(botId, targetApp, 'operator_focus_yield', settleTs)
+          }
+          if (lease && lease.botId !== botId) {
+            return recordYield(botId, targetApp, 'another_bot_active', settleTs)
+          }
+          return grantLease(botId, targetApp, settleTs)
+        }
+
+        // Operator switched to ANY other external application -> yield immediately without stealing focus
+        return recordYield(botId, targetApp, 'operator_focus_yield', afterFrontTs)
+      })
     },
 
     release(botId) {
       const hadLease = lease?.botId === botId
       const hadYield = yieldedByBot.delete(botId)
-      if (hadLease) lease = null
+      if (hadLease) {
+        lease = null
+        clearExpiryTimer()
+      }
       if (hadLease || hadYield) {
         emit({ botId, focusState: 'idle', activeApp: null, lastYieldedAt: null })
       }
     },
 
+    releaseLease(botId) {
+      if (lease?.botId !== botId) return
+      lease = null
+      clearExpiryTimer()
+      const yielded = yieldedByBot.get(botId)
+      emit({
+        botId,
+        focusState: yielded ? 'yielded' : 'idle',
+        activeApp: null,
+        lastYieldedAt: yielded?.yieldedAt ?? null,
+      })
+    },
+
     releaseIfAppRemoved(botId, allowedApps) {
       if (lease?.botId === botId && !isAppInAllowlist(lease.appName, allowedApps)) {
         lease = null
+        clearExpiryTimer()
         emit({ botId, focusState: 'idle', activeApp: null, lastYieldedAt: null })
       }
     },
@@ -1639,6 +2072,7 @@ export function createDesktopFocusManager(opts?: {
       const affected = new Set<string>(yieldedByBot.keys())
       if (lease) affected.add(lease.botId)
       lease = null
+      clearExpiryTimer()
       yieldedByBot.clear()
       for (const botId of affected) {
         emit({ botId, focusState: 'idle', activeApp: null, lastYieldedAt: null })
@@ -1663,13 +2097,39 @@ export function createDesktopFocusManager(opts?: {
 // High-Risk Guardrail Classifier, Key Parser & Approval Formatting
 // ---------------------------------------------------------------------------
 
+export const MAX_DESKTOP_TYPE_CHARS = 4_000
+// eslint-disable-next-line no-control-regex
+const DESKTOP_TYPE_FORBIDDEN_CTRL_RE = /[\t\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/
+// eslint-disable-next-line no-control-regex
+const DESKTOP_TYPE_NEWLINE_RE = /[\r\n\u0003]/
+
+export function validateDesktopTypeText(
+  raw: unknown,
+): { ok: true; text: string } | { ok: false; error: string } {
+  if (typeof raw !== 'string') {
+    return { ok: false, error: 'desktop_type requires a string "text".' }
+  }
+  if (raw.length > MAX_DESKTOP_TYPE_CHARS) {
+    return {
+      ok: false,
+      error: `desktop_type text exceeds the ${MAX_DESKTOP_TYPE_CHARS}-character limit.`,
+    }
+  }
+  if (DESKTOP_TYPE_FORBIDDEN_CTRL_RE.test(raw)) {
+    return {
+      ok: false,
+      error: 'desktop_type text cannot contain tabs or control characters; use desktop_press for special keys.',
+    }
+  }
+  return { ok: true, text: raw }
+}
+
 export type DesktopModifier = 'cmd' | 'ctrl' | 'alt' | 'shift'
 
 export const DESKTOP_SAFE_NAV_KEYS: ReadonlySet<string> = new Set([
   'tab',
   'escape',
   'esc',
-  'space',
   'arrowup',
   'arrowdown',
   'arrowleft',
@@ -1756,6 +2216,7 @@ export function parseDesktopPressInput(rawKey: unknown, rawModifiers?: unknown):
   const canonicalKey = KEY_ALIASES[keyToken] ?? keyToken
   const allowedSpecial =
     DESKTOP_SAFE_NAV_KEYS.has(canonicalKey) ||
+    canonicalKey === 'space' ||
     canonicalKey === 'return' ||
     canonicalKey === 'delete' ||
     canonicalKey === 'backspace' ||
@@ -1944,7 +2405,12 @@ export function evaluateDesktopAxGuardrail(
   if (tool === 'desktop_type') {
     const labelRisk = classifyDesktopLabelRisk(labelBlob)
     const submit = args.submit === true
-    const matched = labelRisk ?? (submit ? { riskCode: 'desktop_submit_action' as const, approvalKind: 'other' as const } : null)
+    const hasNewlineOrEnter = typeof args.text === 'string' && DESKTOP_TYPE_NEWLINE_RE.test(args.text)
+    const matched =
+      labelRisk ??
+      (submit || hasNewlineOrEnter
+        ? { riskCode: 'desktop_submit_action' as const, approvalKind: 'other' as const }
+        : null)
     if (!matched) return { blocked: false }
     const frozen: FrozenDesktopAxGuardrailExecution = {
       kind: 'desktop_ax_guardrail',
@@ -1992,14 +2458,14 @@ export function isFrozenDesktopAxGuardrailExecution(value: unknown): value is Fr
   return true
 }
 
-function normalizePathArg(raw: unknown): number[] | undefined {
-  if (!Array.isArray(raw)) return undefined
+export function normalizePathArg(raw: unknown): number[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > 12) return undefined
   const out: number[] = []
   for (const item of raw) {
     if (typeof item !== 'number' || !Number.isInteger(item) || item < 0) return undefined
     out.push(item)
   }
-  return out.length > 0 ? out : undefined
+  return out
 }
 
 export async function executeDesktopAxWrite(
@@ -2008,22 +2474,72 @@ export async function executeDesktopAxWrite(
   appName: string,
   args: Record<string, unknown>,
 ): Promise<DesktopAxActionResult> {
+  const runtimeBlock = await verifyTargetNotBlockedAtRuntime(appName, driver)
+  if (!runtimeBlock.ok) {
+    return { ok: false, code: runtimeBlock.code, error: runtimeBlock.error }
+  }
+
   switch (tool) {
-    case 'desktop_click':
+    case 'desktop_click': {
+      let normPath: number[] | undefined
+      if (args.path !== undefined) {
+        normPath = normalizePathArg(args.path)
+        if (!normPath) {
+          return { ok: false, code: 'invalid_target', error: 'desktop_click "path" must be a non-empty array of non-negative integers.' }
+        }
+      }
+      const title = typeof args.title === 'string' && args.title.trim() ? args.title.trim() : undefined
+      const description = typeof args.description === 'string' && args.description.trim() ? args.description.trim() : undefined
+      if (!normPath && !title && !description) {
+        return {
+          ok: false,
+          code: 'invalid_target',
+          error: 'desktop_click requires either a "path" or a non-empty "title" or "description".',
+        }
+      }
       return driver.click(appName, {
-        ...(normalizePathArg(args.path) ? { path: normalizePathArg(args.path) } : {}),
-        ...(typeof args.title === 'string' && args.title.trim() ? { title: args.title.trim() } : {}),
+        ...(normPath ? { path: normPath } : {}),
+        ...(title ? { title } : {}),
         ...(typeof args.role === 'string' && args.role.trim() ? { role: args.role.trim() } : {}),
-        ...(typeof args.description === 'string' && args.description.trim() ? { description: args.description.trim() } : {}),
+        ...(description ? { description } : {}),
+        ...(typeof args.expectedRole === 'string' ? { expectedRole: args.expectedRole } : {}),
+        ...(typeof args.expectedTitle === 'string' ? { expectedTitle: args.expectedTitle } : {}),
+        ...(typeof args.expectedDescription === 'string' ? { expectedDescription: args.expectedDescription } : {}),
       })
-    case 'desktop_type':
+    }
+    case 'desktop_type': {
+      const textCheck = validateDesktopTypeText(args.text)
+      if (!textCheck.ok) {
+        return { ok: false, code: 'invalid_text', error: textCheck.error }
+      }
+      let normPath: number[] | undefined
+      if (args.path !== undefined) {
+        normPath = normalizePathArg(args.path)
+        if (!normPath) {
+          return { ok: false, code: 'invalid_target', error: 'desktop_type "path" must be a non-empty array of non-negative integers.' }
+        }
+      }
+      const title = typeof args.title === 'string' && args.title.trim() ? args.title.trim() : undefined
+      const description = typeof args.description === 'string' && args.description.trim() ? args.description.trim() : undefined
+      if (!normPath && !title && !description) {
+        return {
+          ok: false,
+          code: 'invalid_target',
+          error: 'desktop_type requires either a "path" or a non-empty "title" or "description".',
+        }
+      }
       return driver.type(appName, {
-        ...(normalizePathArg(args.path) ? { path: normalizePathArg(args.path) } : {}),
-        ...(typeof args.title === 'string' && args.title.trim() ? { title: args.title.trim() } : {}),
+        ...(normPath ? { path: normPath } : {}),
+        ...(title ? { title } : {}),
         ...(typeof args.role === 'string' && args.role.trim() ? { role: args.role.trim() } : {}),
-        text: String(args.text ?? ''),
+        ...(description ? { description } : {}),
+        text: textCheck.text,
         submit: args.submit === true,
+        ...(typeof args.expectedRole === 'string' ? { expectedRole: args.expectedRole } : {}),
+        ...(typeof args.expectedTitle === 'string' ? { expectedTitle: args.expectedTitle } : {}),
+        ...(typeof args.expectedDescription === 'string' ? { expectedDescription: args.expectedDescription } : {}),
       })
+    }
     case 'desktop_press': {
       const parsed = parseDesktopPressInput(args.key, args.modifiers)
       if (!parsed.ok) return { ok: false, code: 'invalid_key', error: parsed.error }
