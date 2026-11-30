@@ -39,7 +39,7 @@ body:
     attributes:
       label: Version & OS
       description: Paste output from Settings → About → Copy diagnostics (already redacted), or state version + OS + computer mode (local / Docker).
-      placeholder: "OpenSuperBot 0.8.2 · macOS 15 arm64 · local computer"
+      placeholder: "OpenSuperBot 0.9.0 · macOS 15 arm64 · local computer"
     validations:
       required: true
   - type: textarea

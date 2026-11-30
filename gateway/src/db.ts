@@ -845,6 +845,7 @@ const MIGRATIONS: Migration[] = [
   // v29：本机模式显式 Opt-in 原生桌面无障碍控制开关与应用白名单
   (db) => {
     const have = new Set((db.pragma('table_info(bots)') as { name: string }[]).map((c) => c.name))
+    if (have.size === 0) return
     if (!have.has('desktop_ax_enabled')) {
       db.exec(`ALTER TABLE bots ADD COLUMN desktop_ax_enabled INTEGER NOT NULL DEFAULT 0;`)
     }

@@ -7,8 +7,36 @@ names.
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-11-30
+
+Major capability and safety release (schema v26–v29): **Personal Profile & Room Reply Guard**, **Hardware Detection / Model Autopilot**, **Lightweight Meeting Recording & Transcription to Wiki `session` + Today To-dos**, **Explicit Opt-in Native Desktop Accessibility with Focus Yield**, **Team Wiki Section Patching & Auto-Sync**, **Conversational Dreaming & 3D Delivery Pacing**, **Associative Flashback Recall**, **Deterministic High-Risk Action Guardrails**, **Redacted Diagnostics Bundle**, **Six Built-in Starter Playbooks**, **Rich Bento/HTML Spaces & Verified NBA Scoreboard**, and **Workflow Page-Drift Handoff**.
+
 ### Added
 
+- **Explicit opt-in native desktop accessibility & focus yield (schema v29).** Local-mode per-teammate opt-in toggle and
+  allowlist in **Computer Panel** (`gateway/src/desktop-ax.ts`, `PATCH /api/bots/:botId/computer/desktop-ax`,
+  `GET /api/bots/:botId/computer/desktop-ax/apps`) with zero native C++ build dependencies: macOS JXA Accessibility
+  (read/write + local `AXIsProcessTrusted()` probing), Windows PowerShell UIAutomation (read-only + foreground focus
+  detection), and honest Linux/Docker fallback. Automatically yields and stops whenever the operator switches windows
+  (global single-owner focus lease), refuses to steal focus from active external apps, and gently refocuses + verifies
+  target focus when executing an approval clicked inside OpenSuperBot.
+- **Lightweight meeting recording & transcription loop.** End-to-end **Meeting Notes** dialog accessible from **Today**
+  and **Wiki** (`web/src/components/MeetingNotesDialog.tsx`, `gateway/src/meetings.ts`, `gateway/src/meetings-api.ts`)
+  supporting browser/desktop microphone recording, audio/subtitle file import (`.webm`/`.wav`/`.mp3`/`.m4a`/`.ogg`/`.flac`
+  + `.txt`/`.srt`/`.vtt`), and pasted transcripts. Three-in-one transcription supports OpenAI-compatible
+  `/audio/transcriptions` endpoints (`<data>/stt-key` `0600`), optional local `whisper-cli` / `whisper` CLI, and built-in
+  subtitle parsing; LLM summarization previews editable structured notes and deduplicated To-dos before atomically
+  committing a new Wiki `session` page (`WIKI_KINDS` extended with `'session'`, zero schema change) and Today `todos`.
+- **Hardware detection & local Ollama recommendation (Model Autopilot).** On-demand `GET /api/hardware/autopilot`
+  (`gateway/src/hardware-probe.ts`) probes host CPU, RAM, Apple Silicon unified memory (`0.75×` budget), and
+  NVIDIA/ROCm GPUs alongside strictly loopback-only local Ollama status, SemVer validation, and installed models.
+  Five-tier deterministic recommendations surface in **Setup Wizard**, **Settings** (dynamic recommended
+  `localLlmConcurrency` with one-click apply), and **Models** (`LocalModelAutopilot.tsx`).
+- **Personal operator profile (`profile.md`) & group-chat room reply guard.** Operator-custodied `<data>/profile.md`
+  (`GET`/`PUT /api/profile`, `POST /api/profile/suggest` at `P3 low` over clean 30-day operator text) injects personal
+  working context into teammate prompts (`Settings → Personal profile`). Group rounds enforce bounded reply nudges and
+  explicit `[NO_REPLY]` / `PASS` recognition (`gateway/src/room-reply-guard.ts`) to prevent dropped direct replies or
+  all-silent rounds.
 - **Verified NBA Scoreboard & Standings Space tool (`create_nba_space`), zoned match times & `#space` links.**
   - Added operator-only `create_nba_space` (`gateway/src/spaces/nba.ts`) to populate a live `scoreboard` Space directly
     from public ESPN scoreboard and Eastern/Western Conference standings feeds (`redirect: 'error'`, bounded body reads,
@@ -71,6 +99,19 @@ names.
 
 ### Security
 
+- **Hardened native desktop accessibility boundaries.** Unbypassable code-level blocklist blocks personal browsers,
+  password managers/Keychain, terminals/system administration tools, and OpenSuperBot/Electron itself (preventing
+  self-approval bypass) by display name, localized name, and bundle ID. Static scripts receive parameters solely over
+  `stdin` JSON (`spawn`, `shell: false`), skip password fields (`AXSecureTextField` / `IsPassword`), propagate
+  `outside-data` taint across Flashback, Wiki Auto-Sync, and Dreaming, block webhooks and unattended writes, and freeze
+  high-risk actions (shortcuts, `Return`/`Delete`/`Space`, newline text, high-risk clicks) into non-rememberable
+  one-shot approvals with four-way live re-verification at execution.
+- **Electron top-level audio-only microphone isolation & meeting upload safeguards.** Electron desktop shell grants
+  `media` strictly for audio-only requests originating from the primary window's top-level gateway main frame
+  (`isMainFrame === true`, rejecting sandboxed `about:srcdoc` iframes, opaque `securityOrigin: 'null'`, child windows,
+  and camera `video`). Meeting audio uploads stay on `application/json` (20 MiB cap + strict 6-format magic-byte
+  validation rejecting HTML/SVG polyglots), redact secrets before LLM nonce fencing, and block SSRF metadata/redirect
+  endpoints.
 - **Deterministic computer action guardrail.** High-risk `shell` commands (destructive deletes, credential-path reads,
   outbound uploads/pipes, force-pushes, privilege/system mutations) and irreversible browser submits (checkout/pay,
   permanent delete, outbound send/publish) are intercepted deterministically in gateway code (`gateway/src/action-guardrail.ts`),
