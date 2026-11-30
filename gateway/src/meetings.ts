@@ -14,11 +14,12 @@ import {
   readFileSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs'
 import { isIP } from 'node:net'
 import { tmpdir } from 'node:os'
-import { delimiter, isAbsolute, join } from 'node:path'
+import { isAbsolute, join, posix, win32 } from 'node:path'
 import { promisify } from 'node:util'
 import { restrictToOwner } from './auth.js'
 import type { Config } from './config.js'
@@ -565,7 +566,13 @@ export function saveSttApiKey(
     ])
   }
   const filePath = sttKeyPath(dataDir)
-  if (isDisallowedKeyTarget(filePath)) {
+  let dirIsNonDirectory = false
+  try {
+    dirIsNonDirectory = !statSync(dataDir).isDirectory()
+  } catch {
+    dirIsNonDirectory = false
+  }
+  if (dirIsNonDirectory || isDisallowedKeyTarget(filePath)) {
     throw new MeetingError(400, 'invalid_stt_config', 'Refusing to overwrite a non-regular stt-key target.', [
       { key: 'apiKey', code: 'invalid' },
     ])
@@ -573,7 +580,11 @@ export function saveSttApiKey(
 
   const trimmed = key.trim()
   if (!trimmed) {
-    rmSync(filePath, { force: true })
+    try {
+      rmSync(filePath, { force: true })
+    } catch {
+      // Ignore ENOTDIR/ENOENT when removing nonexistent key
+    }
     return
   }
   if (!validApiKey(trimmed) || isSubscriptionToken(trimmed)) {
@@ -582,7 +593,17 @@ export function saveSttApiKey(
     ])
   }
 
-  mkdirSync(dataDir, { recursive: true })
+  try {
+    mkdirSync(dataDir, { recursive: true })
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code
+    if (code === 'EEXIST' || code === 'ENOTDIR') {
+      throw new MeetingError(400, 'invalid_stt_config', 'Refusing to overwrite a non-regular stt-key target.', [
+        { key: 'apiKey', code: 'invalid' },
+      ])
+    }
+    throw err
+  }
   const tmpPath = join(dataDir, `.stt-key.${process.pid}.${randomBytes(4).toString('hex')}.tmp`)
   try {
     writeFileSync(tmpPath, `${trimmed}\n`, { encoding: 'utf8', mode: 0o600, flag: 'wx' })
@@ -1326,11 +1347,11 @@ function findSafeBinary(
   if (deps.platform === 'win32') {
     const rawPath = deps.env.PATH ?? deps.env.Path ?? ''
     const dirs = rawPath
-      .split(delimiter)
+      .split(win32.delimiter)
       .map((d) => d.trim())
-      .filter((d) => d.length > 0 && isAbsolute(d))
+      .filter((d) => d.length > 0 && (win32.isAbsolute(d) || isAbsolute(d)))
     for (const dir of dirs) {
-      for (const candidate of [join(dir, `${name}.exe`), join(dir, name)]) {
+      for (const candidate of [win32.join(dir, `${name}.exe`), win32.join(dir, name)]) {
         if (deps.exists(candidate) && deps.isExecutable(candidate)) {
           return candidate
         }
@@ -1340,7 +1361,7 @@ function findSafeBinary(
   }
 
   for (const dir of POSIX_SAFE_BIN_DIRS) {
-    const candidate = join(dir, name)
+    const candidate = posix.join(dir, name)
     if (deps.exists(candidate) && deps.isExecutable(candidate)) {
       return candidate
     }

@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto'
 import { constants } from 'node:fs'
-import { lstat, mkdir, open, rename, rm, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, open, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import type { Db } from './db.js'
 import { redactSecrets } from './diagnostics.js'
@@ -141,7 +141,9 @@ export async function writePersonalProfile(
   }
 
   const filePath = profilePath(dataDir)
-  if (await isDisallowedTarget(filePath)) {
+  const dir = dirname(filePath)
+  const dirStat = await stat(dir).catch(() => null)
+  if ((dirStat && !dirStat.isDirectory()) || (await isDisallowedTarget(filePath))) {
     return {
       ok: false,
       code: 'invalid_target',
@@ -150,12 +152,23 @@ export async function writePersonalProfile(
   }
 
   if (!normalized.trim()) {
-    await rm(filePath, { force: true })
+    await rm(filePath, { force: true }).catch(() => {})
     return { ok: true, content: '', updatedAt: null }
   }
 
-  const dir = dirname(filePath)
-  await mkdir(dir, { recursive: true })
+  try {
+    await mkdir(dir, { recursive: true })
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code
+    if (code === 'EEXIST' || code === 'ENOTDIR') {
+      return {
+        ok: false,
+        code: 'invalid_target',
+        error: 'Refusing to overwrite a non-regular profile.md target.',
+      }
+    }
+    throw err
+  }
   const tmpPath = join(dir, `.profile.md.${process.pid}.${randomBytes(4).toString('hex')}.tmp`)
   try {
     await writeFile(tmpPath, normalized, { encoding: 'utf8', mode: 0o600, flag: 'wx' })

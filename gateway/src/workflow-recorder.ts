@@ -386,8 +386,9 @@ export async function createWorkflowRecorder(page: PageLike, title: string, inte
             throw new Error('Chromium did not create the isolated workflow world')
           }
           if (current !== target || target.documentKey !== key) return
-          target.contextId = contextId
           await evaluateInWorld(target.session, contextId, captureScript(bindingName, marker, capability))
+          if (current !== target || target.documentKey !== key) return
+          target.contextId = contextId
         } catch (error) {
           if (current !== target || target.documentKey !== key) return
           target.contextId = null

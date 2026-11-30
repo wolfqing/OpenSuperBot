@@ -286,7 +286,9 @@ export type AppDeps = {
     execFile?: ExecFileLike
     detectLocalCli?: () => LocalWhisperRuntime
   }
-  /** 可选原生桌面无障碍驱动注入（测试与定制平台用；默认 createDesktopAxDriver()） */
+  /** 是否启用真实宿主原生桌面无障碍探测驱动（生产环境 main.ts 开启；单测默认不拉起 osascript / powershell 子进程） */
+  desktopAx?: boolean
+  /** 可选原生桌面无障碍驱动注入（测试与定制平台用） */
   desktopAxDriver?: DesktopAxDriver
   env?: Record<string, string | undefined>
 }
@@ -1435,7 +1437,11 @@ export function createApp(deps: AppDeps): GatewayApp {
       }
       : { enabled: true, available: true }
   }
-  const desktopAxDriver: DesktopAxDriver = deps.desktopAxDriver ?? createDesktopAxDriver()
+  const desktopAxDriver: DesktopAxDriver =
+    deps.desktopAxDriver
+    ?? (deps.desktopAx
+      ? createDesktopAxDriver()
+      : createDesktopAxDriver({ execWithStdin: async () => ({ exitCode: 1, stdout: '', stderr: '' }) }))
   const desktopFocus = createDesktopFocusManager({
     now: () => now().getTime(),
     onStatusChange: (ev) => {

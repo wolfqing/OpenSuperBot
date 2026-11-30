@@ -91,7 +91,8 @@ describe('workflow recorder in Chromium', { timeout: 45_000 }, () => {
       await page.getByLabel('Search').press('Enter')
       await page.waitForURL((url) => url.pathname === '/results')
       await page.goto(`${baseUrl}/stop-test`, { waitUntil: 'domcontentloaded' })
-      await page.waitForTimeout(100)
+      // Wait for async Page.frameNavigated -> createIsolatedWorld -> captureScript injection under CI CPU load
+      await page.waitForTimeout(350)
       await page.locator('#message').fill('Pending contenteditable input')
       await recorder.detach?.()
       const replacementPage = await browser.newPage()
