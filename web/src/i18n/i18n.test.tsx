@@ -11,6 +11,7 @@ import {
   deleteMcpServer,
   deleteWikiPage,
   fetchBackgroundTasks,
+  fetchDesktopAxApps,
   fetchDiagnostics,
   fetchDispatchPlans,
   fetchHardwareAutopilot,
@@ -41,6 +42,7 @@ import {
   syncWikiFromChats,
   testMcpServer,
   transcribeMeeting,
+  updateComputerDesktopAx,
   updateMcpServer,
 } from '../api'
 import type {
@@ -52,6 +54,10 @@ import type {
   BackgroundTaskView,
   BotRefPayload,
   ComputerInfo,
+  DesktopAxBlockCategory,
+  DesktopAxRunningApp,
+  DesktopAxView,
+  DesktopAxWhyCode,
   DiagnosticsBundle,
   DispatchPlanActionResponse,
   DispatchPlanPayload,
@@ -86,6 +92,7 @@ import type {
   WikiRevision,
   WikiSyncResponse,
 } from '../types'
+import { desktopAxBlockCategoryText, desktopAxWhyText, errorText } from './describe'
 import { en, type MessageKey } from './en'
 import { I18nProvider, makeT, pickLang, translate, useT } from './index'
 import { zhCN } from './zh-CN'
@@ -2072,5 +2079,146 @@ describe('Team Charter & Dispatch Plans API client', () => {
     expect(err409).toMatchObject({ status: 409, code: 'meeting_transcribe_busy' })
 
     await expect(fetchMeetingCapabilities()).rejects.toBeInstanceOf(SignedOut)
+  })
+
+  it('includes Phase 17 native desktop accessibility keys in both languages, formats errorText, and calls desktop-ax endpoints', async () => {
+    const desktopAxKeys: MessageKey[] = [
+      'panel.desktopAx.title',
+      'panel.desktopAx.toggleAria',
+      'panel.desktopAx.switchText',
+      'panel.desktopAx.safetyHint',
+      'panel.desktopAx.updating',
+      'panel.desktopAx.why.mac_accessibility_permission_required',
+      'panel.desktopAx.why.platform_unsupported',
+      'panel.desktopAx.why.container_mode',
+      'panel.desktopAx.readOnlyBadge',
+      'panel.desktopAx.readOnlyNote',
+      'panel.desktopAx.focusActive',
+      'panel.desktopAx.focusYielded',
+      'panel.desktopAx.allowedAppsLabel',
+      'panel.desktopAx.allowedAppsEmpty',
+      'panel.desktopAx.removeAppAria',
+      'panel.desktopAx.addPlaceholder',
+      'panel.desktopAx.addAria',
+      'panel.desktopAx.addButton',
+      'panel.desktopAx.pickRunning',
+      'panel.desktopAx.hideRunning',
+      'panel.desktopAx.refreshRunning',
+      'panel.desktopAx.loadingRunning',
+      'panel.desktopAx.runningEmpty',
+      'panel.desktopAx.blockedBadge',
+      'panel.desktopAx.blockCategory.personal_browser',
+      'panel.desktopAx.blockCategory.password_manager',
+      'panel.desktopAx.blockCategory.terminal_or_system',
+      'panel.desktopAx.blockCategory.self_app',
+      'panel.desktopAx.frontmostTag',
+      'error.desktop_ax_app_blocked',
+      'error.desktop_ax_local_only',
+      'error.mac_accessibility_permission_required',
+      'error.platform_unsupported',
+      'error.invalid_desktop_ax',
+    ]
+    for (const key of desktopAxKeys) {
+      expect(en[key]).toBeTruthy()
+      expect(zhCN[key]).toBeTruthy()
+      expect({ key, names: placeholders(zhCN[key]) }).toEqual({ key, names: placeholders(en[key]) })
+    }
+
+    const tEn = makeT('en')
+    const tZh = makeT('zh-CN')
+    expect(errorText(tEn, {
+      message: 'blocked',
+      code: 'desktop_ax_app_blocked',
+      params: { app: 'Google Chrome', category: 'personal_browser' },
+    })).toBe('Google Chrome cannot be allowed (Personal browser is always blocked for safety).')
+    expect(errorText(tZh, {
+      message: 'blocked',
+      code: 'desktop_ax_app_blocked',
+      params: { app: '1Password', category: 'password_manager' },
+    })).toBe('无法允许「1Password」（出于安全保护，密码管理器始终被硬拦截）。')
+    expect(errorText(tEn, { message: 'x', code: 'desktop_ax_local_only' })).toContain('local computer mode')
+    expect(errorText(tZh, { message: 'x', code: 'mac_accessibility_permission_required' })).toContain('辅助功能')
+    expect(errorText(tEn, { message: 'x', code: 'platform_unsupported' })).toContain('not supported')
+    expect(errorText(tZh, { message: 'x', code: 'invalid_desktop_ax' })).toContain('无效')
+
+    const whyCodes: DesktopAxWhyCode[] = [
+      'platform_unsupported',
+      'mac_accessibility_permission_required',
+      'windows_read_only',
+      'container_mode',
+    ]
+    for (const code of whyCodes) {
+      expect(desktopAxWhyText(tEn, code)).toBeTruthy()
+      expect(desktopAxWhyText(tZh, code)).toBeTruthy()
+    }
+    const categories: DesktopAxBlockCategory[] = [
+      'personal_browser',
+      'password_manager',
+      'terminal_or_system',
+      'self_app',
+    ]
+    for (const cat of categories) {
+      expect(desktopAxBlockCategoryText(tEn, cat)).toBeTruthy()
+      expect(desktopAxBlockCategoryText(tZh, cat)).toBeTruthy()
+    }
+
+    const axView: DesktopAxView = {
+      enabled: true,
+      available: true,
+      writeSupported: true,
+      platform: 'darwin',
+      whyCode: null,
+      allowedApps: ['Notes'],
+      focusState: 'idle',
+      activeApp: null,
+      lastYieldedAt: null,
+    }
+    const runningApps: DesktopAxRunningApp[] = [
+      { name: 'Notes', bundleId: 'com.apple.Notes', blocked: false, blockCategory: null, frontmost: true },
+      { name: 'Google Chrome', bundleId: 'com.google.Chrome', blocked: true, blockCategory: 'personal_browser', frontmost: false },
+    ]
+    const ev: GatewayEvent = {
+      type: 'desktop_ax_status',
+      botId: 'researcher',
+      focusState: 'yielded',
+      activeApp: null,
+      lastYieldedAt: 1700000000000,
+    }
+    expect(ev.type).toBe('desktop_ax_status')
+
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ ok: true, desktopAx: axView }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        error: 'app blocked',
+        code: 'desktop_ax_app_blocked',
+        params: { app: 'Google Chrome', category: 'personal_browser' },
+      }), { status: 400 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        error: 'permission required',
+        code: 'mac_accessibility_permission_required',
+      }), { status: 409 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ apps: runningApps }), { status: 200 }))
+      .mockResolvedValueOnce(new Response('unauthorized', { status: 401 }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    expect(await updateComputerDesktopAx('bot 1', { enabled: true, allowedApps: ['Notes'] })).toEqual({ ok: true, desktopAx: axView })
+    expect(fetchMock.mock.calls[0]![0]).toBe('/api/bots/bot%201/computer/desktop-ax')
+    expect((fetchMock.mock.calls[0]![1] as RequestInit).method).toBe('PATCH')
+    expect(JSON.parse(String((fetchMock.mock.calls[0]![1] as RequestInit).body))).toEqual({ enabled: true, allowedApps: ['Notes'] })
+
+    const err400 = await updateComputerDesktopAx('bot 1', { allowedApps: ['Google Chrome'] }).catch((e: unknown) => e)
+    expect(err400).toBeInstanceOf(ApiError)
+    expect(err400).toMatchObject({ status: 400, code: 'desktop_ax_app_blocked', params: { app: 'Google Chrome', category: 'personal_browser' } })
+
+    const err409 = await updateComputerDesktopAx('bot 1', { enabled: true }).catch((e: unknown) => e)
+    expect(err409).toBeInstanceOf(ApiError)
+    expect(err409).toMatchObject({ status: 409, code: 'mac_accessibility_permission_required' })
+
+    const ac = new AbortController()
+    expect(await fetchDesktopAxApps('bot 1', ac.signal)).toEqual({ apps: runningApps })
+    expect(fetchMock.mock.calls[3]![0]).toBe('/api/bots/bot%201/computer/desktop-ax/apps')
+    expect((fetchMock.mock.calls[3]![1] as RequestInit).signal).toBe(ac.signal)
+
+    await expect(fetchDesktopAxApps('bot 1')).rejects.toBeInstanceOf(SignedOut)
   })
 })

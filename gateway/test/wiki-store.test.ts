@@ -740,7 +740,7 @@ describe('wiki store CRUD, FTS5 matching, taint rules, revisions, revert, archiv
   it('supports kind="session" creation, <data>/wiki/session/*.md mirror, and FTS search without schema migration', () => {
     const db = openDb(':memory:')
     const dataDir = makeTempDir()
-    expect(SCHEMA_VERSION).toBe(28)
+    expect(SCHEMA_VERSION).toBe(29)
 
     const { page, created } = upsertWikiPage(
       db,

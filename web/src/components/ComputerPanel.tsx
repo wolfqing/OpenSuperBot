@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { useT, type MessageKey, type T } from '../i18n'
-import { blockReasonText, describeSchedule, errorText, sandboxMissingText } from '../i18n/describe'
+import { blockReasonText, describeSchedule, desktopAxBlockCategoryText, desktopAxWhyText, errorText, sandboxMissingText } from '../i18n/describe'
 import { ApiError } from '../api'
-import type { ActionEntry, BackgroundTaskView, ComputerInfo, ComputerRoutine, RoutineAction, SpaceRole, WorkflowDraft, WorkflowTrace } from '../types'
+import type { ActionEntry, BackgroundTaskView, ComputerInfo, ComputerRoutine, DesktopAxRunningApp, DesktopAxView, RoutineAction, SpaceRole, WorkflowDraft, WorkflowTrace } from '../types'
 import { untilLabel } from './ApprovalChip'
 import { BG_STATUS_KEY, MAX_BG_STEER_CHARS, formatBgTaskError, normalizeSteerNote } from './BackgroundTaskChip'
 import { CdpScreen } from './CdpScreen'
@@ -39,6 +39,10 @@ type PanelActions = {
   onWindowDone?: () => void | Promise<void>
   /** 本机模式：开关命令行（开之前网关要实测沙箱，得几秒）。失败就 reject */
   onShell?: (enabled: boolean) => void | Promise<void>
+  /** 本机模式：更新原生桌面无障碍控制开关或白名单。失败就 reject，面板把原因摆出来 */
+  onDesktopAx?: (patch: { enabled?: boolean; allowedApps?: string[] }) => void | Promise<void>
+  /** 本机模式：拉取当前运行中的原生桌面应用清单（含硬拦截分类） */
+  onListDesktopAxApps?: (signal?: AbortSignal) => Promise<DesktopAxRunningApp[]>
   onWorkflowStartRecording?: (title: string, intent: string) => void | Promise<void>
   onWorkflowStopRecording?: () => void | Promise<void>
   onWorkflowCancelRecording?: () => void | Promise<void>
@@ -356,7 +360,295 @@ export function ComputerPanel({ info, botName, onClose, ...actions }: {
   )
 }
 
-function PanelBody({ info, botName, onRoutine, onRevokeRule, onForgetRule, onWindowDone, onShell, onWorkflowStartRecording, onWorkflowStopRecording, onWorkflowCancelRecording, onWorkflowUpdateDraft, onWorkflowSaveDraft, onWorkflowDiscardDraft, onWorkflowDelete, onWorkflowRun, onWorkflowStopRun, onToggleConnector, onToggleMcpServer, onToggleVaultItem, onSetSpaceRole, onSteerBackgroundTask, onCancelBackgroundTask }: {
+type PanelBusy = 'shell' | 'window' | 'desktop-ax' | `connector:${string}` | `mcp:${string}` | `vault:${string}` | `space:${string}`
+
+const normalizeDesktopAppName = (name: string) => name.trim().replace(/\.(app|exe)$/i, '').toLowerCase()
+
+function LockGlyph() {
+  return (
+    <svg width={11} height={11} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <rect x="4" y="11" width="16" height="10" rx="2" />
+      <path d="M8 11V7a4 4 0 0 1 8 0v4" />
+    </svg>
+  )
+}
+
+function DesktopAxSection({
+  ax,
+  busy,
+  act,
+  onDesktopAx,
+  onListDesktopAxApps,
+}: {
+  ax: DesktopAxView
+  busy: PanelBusy | null
+  act: (what: PanelBusy, run: () => void | Promise<void>) => Promise<boolean>
+  onDesktopAx?: (patch: { enabled?: boolean; allowedApps?: string[] }) => void | Promise<void>
+  onListDesktopAxApps?: (signal?: AbortSignal) => Promise<DesktopAxRunningApp[]>
+}) {
+  const t = useT()
+  const [draftApp, setDraftApp] = useState('')
+  const [pickerOpen, setPickerOpen] = useState(false)
+  const [loadingApps, setLoadingApps] = useState(false)
+  const [runningApps, setRunningApps] = useState<DesktopAxRunningApp[]>([])
+  const [pickerError, setPickerError] = useState<string | null>(null)
+
+  const mountedRef = useRef(true)
+  const reqSeqRef = useRef(0)
+  const abortRef = useRef<AbortController | null>(null)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      abortRef.current?.abort()
+    }
+  }, [])
+
+  const loadRunningApps = async () => {
+    if (!onListDesktopAxApps) return
+    abortRef.current?.abort()
+    const controller = new AbortController()
+    abortRef.current = controller
+    const seq = ++reqSeqRef.current
+    setLoadingApps(true)
+    setPickerError(null)
+    try {
+      const apps = await onListDesktopAxApps(controller.signal)
+      if (!mountedRef.current || seq !== reqSeqRef.current || controller.signal.aborted) return
+      setRunningApps(apps)
+    } catch (err) {
+      if (!mountedRef.current || seq !== reqSeqRef.current || controller.signal.aborted) return
+      setPickerError(err instanceof ApiError ? errorText(t, err) : err instanceof Error ? err.message : String(err))
+    } finally {
+      if (mountedRef.current && seq === reqSeqRef.current) {
+        setLoadingApps(false)
+      }
+    }
+  }
+
+  const togglePicker = () => {
+    if (pickerOpen) {
+      abortRef.current?.abort()
+      setPickerOpen(false)
+      setLoadingApps(false)
+      setPickerError(null)
+      return
+    }
+    setPickerOpen(true)
+    void loadRunningApps()
+  }
+
+  const handleAddApp = async (e: FormEvent) => {
+    e.preventDefault()
+    const trimmed = draftApp.trim()
+    if (!trimmed || !onDesktopAx || busy !== null) return
+    const target = normalizeDesktopAppName(trimmed)
+    if (ax.allowedApps.some((item) => normalizeDesktopAppName(item) === target)) {
+      setDraftApp('')
+      return
+    }
+    const ok = await act('desktop-ax', () => onDesktopAx({ allowedApps: [...ax.allowedApps, trimmed] }))
+    if (ok && mountedRef.current) setDraftApp('')
+  }
+
+  const handleToggleRunningApp = (app: DesktopAxRunningApp, checked: boolean) => {
+    if (app.blocked || !onDesktopAx || busy !== null) return
+    const target = normalizeDesktopAppName(app.name)
+    const next = checked
+      ? (ax.allowedApps.some((item) => normalizeDesktopAppName(item) === target)
+          ? ax.allowedApps
+          : [...ax.allowedApps, app.name])
+      : ax.allowedApps.filter((item) => normalizeDesktopAppName(item) !== target)
+    void act('desktop-ax', () => onDesktopAx({ allowedApps: next }))
+  }
+
+  const showAllowlist = ax.available && (ax.enabled || ax.allowedApps.length > 0)
+
+  return (
+    <div className="panel-section panel-desktop-ax">
+      <div className="panel-desktop-ax-head">
+        <div className="panel-section-title">{t('panel.desktopAx.title')}</div>
+        {ax.available && !ax.writeSupported ? (
+          <span className="panel-desktop-ax-badge readonly">{t('panel.desktopAx.readOnlyBadge')}</span>
+        ) : null}
+      </div>
+
+      <label className="panel-switch">
+        <input
+          type="checkbox"
+          checked={ax.enabled}
+          disabled={!ax.available || !onDesktopAx || busy !== null}
+          onChange={(e) => {
+            const next = e.target.checked
+            void act('desktop-ax', () => onDesktopAx?.({ enabled: next }))
+          }}
+          aria-label={t('panel.desktopAx.toggleAria')}
+        />
+        <span>
+          {t('panel.desktopAx.switchText')}
+          {busy === 'desktop-ax' ? t('panel.desktopAx.updating') : ''}
+        </span>
+      </label>
+      <div className="panel-desktop-ax-hint">{t('panel.desktopAx.safetyHint')}</div>
+
+      {!ax.available ? (
+        <div className="panel-desktop-ax-note warn">
+          {desktopAxWhyText(t, ax.whyCode, t('panel.desktopAx.why.platform_unsupported'))}
+        </div>
+      ) : null}
+
+      {ax.available && !ax.writeSupported ? (
+        <div className="panel-desktop-ax-note readonly">
+          {t('panel.desktopAx.readOnlyNote')}
+        </div>
+      ) : null}
+
+      {ax.enabled && ax.focusState === 'active' && ax.activeApp ? (
+        <div className="panel-desktop-ax-status active" role="status">
+          <span className="panel-desktop-ax-dot" aria-hidden="true" />
+          <span>{t('panel.desktopAx.focusActive', { app: ax.activeApp })}</span>
+        </div>
+      ) : null}
+
+      {ax.enabled && ax.focusState === 'yielded' ? (
+        <div className="panel-desktop-ax-status yielded" role="status">
+          <span className="panel-desktop-ax-dot" aria-hidden="true" />
+          <span>{t('panel.desktopAx.focusYielded')}</span>
+        </div>
+      ) : null}
+
+      {showAllowlist ? (
+        <div className="panel-desktop-ax-allowlist">
+          <div className="panel-desktop-ax-subhead">{t('panel.desktopAx.allowedAppsLabel')}</div>
+
+          {ax.allowedApps.length > 0 ? (
+            <div className="panel-desktop-ax-chips">
+              {ax.allowedApps.map((app) => (
+                <span className="panel-desktop-ax-chip" key={app}>
+                  <span className="panel-desktop-ax-chip-name">{app}</span>
+                  {onDesktopAx ? (
+                    <button
+                      type="button"
+                      className="panel-desktop-ax-chip-remove"
+                      disabled={busy !== null}
+                      aria-label={t('panel.desktopAx.removeAppAria', { app })}
+                      title={t('panel.desktopAx.removeAppAria', { app })}
+                      onClick={() => {
+                        const next = ax.allowedApps.filter((item) => item !== app)
+                        void act('desktop-ax', () => onDesktopAx({ allowedApps: next }))
+                      }}
+                    >
+                      <XIcon size={11} />
+                    </button>
+                  ) : null}
+                </span>
+              ))}
+            </div>
+          ) : (
+            <div className="panel-desktop-ax-empty">{t('panel.desktopAx.allowedAppsEmpty')}</div>
+          )}
+
+          <form className="panel-desktop-ax-add" onSubmit={(e) => void handleAddApp(e)}>
+            <input
+              type="text"
+              className="panel-desktop-ax-input"
+              value={draftApp}
+              placeholder={t('panel.desktopAx.addPlaceholder')}
+              aria-label={t('panel.desktopAx.addAria')}
+              disabled={!onDesktopAx || busy !== null}
+              onChange={(e) => setDraftApp(e.target.value)}
+            />
+            <button
+              type="submit"
+              className="panel-copy"
+              disabled={!onDesktopAx || busy !== null || !draftApp.trim()}
+            >
+              {t('panel.desktopAx.addButton')}
+            </button>
+          </form>
+
+          {onListDesktopAxApps ? (
+            <>
+              <div className="panel-desktop-ax-picker-controls">
+                <button
+                  type="button"
+                  className="panel-copy"
+                  onClick={togglePicker}
+                  aria-expanded={pickerOpen}
+                >
+                  {pickerOpen ? t('panel.desktopAx.hideRunning') : t('panel.desktopAx.pickRunning')}
+                </button>
+                {pickerOpen ? (
+                  <button
+                    type="button"
+                    className="panel-copy"
+                    disabled={loadingApps}
+                    onClick={() => void loadRunningApps()}
+                  >
+                    {t('panel.desktopAx.refreshRunning')}
+                  </button>
+                ) : null}
+              </div>
+
+              {pickerOpen ? (
+                <div className="panel-desktop-ax-picker">
+                  {loadingApps ? (
+                    <div className="panel-desktop-ax-picker-status">{t('panel.desktopAx.loadingRunning')}</div>
+                  ) : pickerError ? (
+                    <div className="panel-desktop-ax-picker-error" role="alert">{pickerError}</div>
+                  ) : runningApps.length === 0 ? (
+                    <div className="panel-desktop-ax-picker-status">{t('panel.desktopAx.runningEmpty')}</div>
+                  ) : (
+                    runningApps.map((app) => {
+                      const norm = normalizeDesktopAppName(app.name)
+                      const allowed = !app.blocked && ax.allowedApps.some((item) => normalizeDesktopAppName(item) === norm)
+                      const categoryText = desktopAxBlockCategoryText(t, app.blockCategory)
+                      return (
+                        <label
+                          className={`panel-desktop-ax-app${app.blocked ? ' blocked' : ''}`}
+                          key={`${app.name}:${app.bundleId ?? ''}`}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={allowed}
+                            disabled={app.blocked || !onDesktopAx || busy !== null}
+                            aria-label={app.name}
+                            onChange={(e) => handleToggleRunningApp(app, e.target.checked)}
+                          />
+                          <span className="panel-desktop-ax-app-body">
+                            <span className="panel-desktop-ax-app-name">{app.name}</span>
+                            <span className="panel-desktop-ax-app-tags">
+                              {app.frontmost ? (
+                                <span className="panel-desktop-ax-badge frontmost">{t('panel.desktopAx.frontmostTag')}</span>
+                              ) : null}
+                              {app.blocked ? (
+                                <span className="panel-desktop-ax-badge blocked">
+                                  <LockGlyph />
+                                  <span>
+                                    {categoryText
+                                      ? `${t('panel.desktopAx.blockedBadge')} · ${categoryText}`
+                                      : t('panel.desktopAx.blockedBadge')}
+                                  </span>
+                                </span>
+                              ) : null}
+                            </span>
+                          </span>
+                        </label>
+                      )
+                    })
+                  )}
+                </div>
+              ) : null}
+            </>
+          ) : null}
+        </div>
+      ) : null}
+    </div>
+  )
+}
+
+function PanelBody({ info, botName, onRoutine, onRevokeRule, onForgetRule, onWindowDone, onShell, onDesktopAx, onListDesktopAxApps, onWorkflowStartRecording, onWorkflowStopRecording, onWorkflowCancelRecording, onWorkflowUpdateDraft, onWorkflowSaveDraft, onWorkflowDiscardDraft, onWorkflowDelete, onWorkflowRun, onWorkflowStopRun, onToggleConnector, onToggleMcpServer, onToggleVaultItem, onSetSpaceRole, onSteerBackgroundTask, onCancelBackgroundTask }: {
   info: ComputerInfo
   botName: string
 } & PanelActions) {
@@ -368,16 +660,18 @@ function PanelBody({ info, botName, onRoutine, onRevokeRule, onForgetRule, onWin
   const mcpServers = info.mcpServers ?? []
   const vaultItems = info.vaultItems ?? []
   const spaces = info.spaces ?? []
-  // 开关命令行、收回窗口、切连接器、MCP、凭证库或空间授权都要等网关响应：期间锁住控件，失败把原因写在旁边，不用 alert
-  const [busy, setBusy] = useState<'shell' | 'window' | `connector:${string}` | `mcp:${string}` | `vault:${string}` | `space:${string}` | null>(null)
+  // 开关命令行、桌面无障碍、收回窗口、切连接器、MCP、凭证库或空间授权都要等网关响应：期间锁住控件，失败把原因写在旁边，不用 alert
+  const [busy, setBusy] = useState<PanelBusy | null>(null)
   const [problem, setProblem] = useState<string | null>(null)
-  const act = async (what: 'shell' | 'window' | `connector:${string}` | `mcp:${string}` | `vault:${string}` | `space:${string}`, run: () => void | Promise<void>) => {
+  const act = async (what: PanelBusy, run: () => void | Promise<void>): Promise<boolean> => {
     setBusy(what)
     setProblem(null)
     try {
       await run()
+      return true
     } catch (err) {
       setProblem(err instanceof ApiError ? errorText(t, err) : err instanceof Error ? err.message : String(err))
+      return false
     } finally {
       setBusy(null)
     }
@@ -431,6 +725,16 @@ function PanelBody({ info, botName, onRoutine, onRevokeRule, onForgetRule, onWin
             </span>
           </label>
         </div>
+      ) : null}
+      {info.kind === 'local' && info.desktopAx ? (
+        <DesktopAxSection
+          key={`desktop-ax:${info.botId}`}
+          ax={info.desktopAx}
+          busy={busy}
+          act={act}
+          {...(onDesktopAx ? { onDesktopAx } : {})}
+          {...(onListDesktopAxApps ? { onListDesktopAxApps } : {})}
+        />
       ) : null}
       <WorkflowSection
         key={info.botId}

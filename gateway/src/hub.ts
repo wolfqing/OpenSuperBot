@@ -27,6 +27,13 @@ export type GatewayEvent =
   | { type: 'dispatch_plan_changed'; threadId: string; plan: DispatchPlanView }
   | { type: 'team_charter_changed'; threadId: string }
   | { type: 'profile_changed'; updatedAt: number | null }
+  | {
+      type: 'desktop_ax_status'
+      botId: string
+      focusState: 'idle' | 'active' | 'yielded'
+      activeApp: string | null
+      lastYieldedAt: number | null
+    }
 
 type WsLike = { send(data: string): void }
 

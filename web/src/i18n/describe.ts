@@ -2,7 +2,7 @@
  * 把网关回来的代码说成操作者的语言。认不出的代码（更新的网关、没编码的报错）就用网关的英文原话，
  * 宁可是英文，也不显示一个键名。
  */
-import type { BlockReason, NoticePayload, SandboxMissing } from '../types'
+import type { BlockReason, DesktopAxBlockCategory, DesktopAxWhyCode, NoticePayload, SandboxMissing } from '../types'
 import type { MessageKey, T } from './index'
 import { en } from './en'
 
@@ -24,6 +24,19 @@ export function sandboxMissingText(t: T, code: SandboxMissing | undefined, fallb
   return known(key) ? t(key) : fallback
 }
 
+export function desktopAxWhyText(t: T, code: DesktopAxWhyCode | null | undefined, fallback = ''): string {
+  if (!code) return fallback
+  if (code === 'windows_read_only') return t('panel.desktopAx.readOnlyNote')
+  const key = `panel.desktopAx.why.${code}`
+  return known(key) ? t(key) : fallback
+}
+
+export function desktopAxBlockCategoryText(t: T, category: DesktopAxBlockCategory | string | null | undefined): string {
+  if (!category) return ''
+  const key = `panel.desktopAx.blockCategory.${category}`
+  return known(key) ? t(key) : String(category)
+}
+
 /** 网关的报错：{ message, code?, params? } → 一句话 */
 export function errorText(t: T, err: { message: string; code?: string | undefined; params?: Record<string, string | number> | undefined }): string {
   if (!err.code) return err.message
@@ -32,6 +45,11 @@ export function errorText(t: T, err: { message: string; code?: string | undefine
   const params = { ...err.params }
   // 没沙箱的原因本身也是代码
   if (err.code === 'no_sandbox') params.why = sandboxMissingText(t, params.why as SandboxMissing | undefined, '')
+  if (err.code === 'desktop_ax_app_blocked') {
+    const rawCat = typeof params.category === 'string' ? params.category : ''
+    params.category = desktopAxBlockCategoryText(t, rawCat) || t('panel.desktopAx.blockedBadge')
+    if (params.app === undefined || params.app === '') params.app = err.message
+  }
   return t(key, params).trim()
 }
 

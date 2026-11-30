@@ -315,7 +315,7 @@ describe('schema migrations', () => {
   })
 
   it('migrates v27 databases to v28 with flashback_state table', () => {
-    expect(SCHEMA_VERSION).toBe(28)
+    expect(SCHEMA_VERSION).toBeGreaterThanOrEqual(28)
     const path = tempDb()
     const initial = openDb(path)
     initial.exec('DROP TABLE IF EXISTS flashback_state;')
@@ -324,8 +324,8 @@ describe('schema migrations', () => {
 
     const migrated: [number, number][] = []
     const upgraded = openDb(path, { onMigrate: (from, to) => migrated.push([from, to]) })
-    expect(migrated).toEqual([[27, 28]])
-    expect(schemaVersion(upgraded)).toBe(28)
+    expect(migrated).toEqual([[27, SCHEMA_VERSION]])
+    expect(schemaVersion(upgraded)).toBe(SCHEMA_VERSION)
 
     upgraded
       .prepare(
@@ -372,5 +372,42 @@ describe('the per-teammate shell switch (schema v4)', () => {
     expect(setBotShell(db, 'bob', false)).toBe(true)
     expect(botShellEnabled(db, 'bob')).toBe(false)
     expect(setBotShell(db, 'nobody', true)).toBe(false)
+  })
+})
+
+describe('the per-teammate native desktop accessibility config (schema v29)', () => {
+  it('migrates v28 databases to v29 and persists enabled + allowedApps safely', async () => {
+    const { openDb, getBotDesktopAx, setBotDesktopAx, upsertBot, SCHEMA_VERSION, schemaVersion } = await import('../src/db.js')
+    expect(SCHEMA_VERSION).toBe(29)
+
+    const path = join(mkdtempSync(join(tmpdir(), 'osb-v29-')), 'opensuperbot.db')
+    const initial = openDb(path)
+    // Simulate a genuine v28 DB without the two v29 columns
+    initial.exec('ALTER TABLE bots DROP COLUMN desktop_ax_enabled; ALTER TABLE bots DROP COLUMN desktop_ax_apps_json;')
+    initial.pragma('user_version = 28')
+    initial.close()
+
+    const migrated: [number, number][] = []
+    const db = openDb(path, { onMigrate: (from, to) => migrated.push([from, to]) })
+    expect(migrated).toEqual([[28, 29]])
+    expect(schemaVersion(db)).toBe(29)
+
+    upsertBot(db, { id: 'alice', name: 'Alice', role: '', emoji: '', soul_path: '' })
+    expect(getBotDesktopAx(db, 'alice')).toEqual({ enabled: false, allowedApps: [] })
+
+    expect(setBotDesktopAx(db, 'alice', { enabled: true, allowedApps: ['Notes', 'Finder'] })).toBe(true)
+    expect(getBotDesktopAx(db, 'alice')).toEqual({ enabled: true, allowedApps: ['Notes', 'Finder'] })
+
+    expect(setBotDesktopAx(db, 'alice', { enabled: false })).toBe(true)
+    expect(getBotDesktopAx(db, 'alice')).toEqual({ enabled: false, allowedApps: ['Notes', 'Finder'] })
+
+    expect(setBotDesktopAx(db, 'missing', { enabled: true })).toBe(false)
+    expect(getBotDesktopAx(db, 'missing')).toEqual({ enabled: false, allowedApps: [] })
+
+    // Malformed JSON degrades safely to empty array
+    db.prepare('UPDATE bots SET desktop_ax_apps_json = ? WHERE id = ?').run('{not-json', 'alice')
+    expect(getBotDesktopAx(db, 'alice')).toEqual({ enabled: false, allowedApps: [] })
+
+    db.close()
   })
 })

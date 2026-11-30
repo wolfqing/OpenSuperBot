@@ -12,6 +12,38 @@ export type BlockReason =
 /** 这台机器为什么没有沙箱 */
 export type SandboxMissing = 'install_bwrap' | 'userns_blocked' | 'no_sandbox_exec' | 'unsupported_os'
 
+export type DesktopAxWhyCode =
+  | 'platform_unsupported'
+  | 'mac_accessibility_permission_required'
+  | 'windows_read_only'
+  | 'container_mode'
+
+export type DesktopAxBlockCategory =
+  | 'personal_browser'
+  | 'password_manager'
+  | 'terminal_or_system'
+  | 'self_app'
+
+export type DesktopAxView = {
+  enabled: boolean
+  available: boolean
+  writeSupported: boolean
+  platform: string
+  whyCode: DesktopAxWhyCode | null
+  allowedApps: string[]
+  focusState: 'idle' | 'active' | 'yielded'
+  activeApp: string | null
+  lastYieldedAt: number | null
+}
+
+export type DesktopAxRunningApp = {
+  name: string
+  bundleId: string | null
+  blocked: boolean
+  blockCategory: DesktopAxBlockCategory | null
+  frontmost: boolean
+}
+
 /** 网关替同事说的固定话（kind 还是 text，content 是英文；有这个 payload 就按语言重说） */
 export type NoticePayload =
   | { notice: 'stopped' }
@@ -391,6 +423,8 @@ export type ComputerInfo = {
   window?: boolean
   /** 命令行：开没开、这台机器有没有沙箱可用（没有就说明为什么） */
   shell?: { enabled: boolean; available: boolean; why?: string; whyCode?: SandboxMissing }
+  /** 原生桌面无障碍控制（仅本机模式） */
+  desktopAx?: DesktopAxView
   error?: string
   /** 认得出的故障（Docker 没开、镜像没建……）带代码，界面按语言说；认不出的只有 error 原文 */
   errorCode?: string
@@ -523,6 +557,7 @@ export type GatewayEvent =
   | { type: 'dispatch_plan_changed'; threadId: string; plan: DispatchPlanView }
   | { type: 'team_charter_changed'; threadId: string }
   | { type: 'profile_changed'; updatedAt: number | null }
+  | { type: 'desktop_ax_status'; botId: string; focusState: 'idle' | 'active' | 'yielded'; activeApp: string | null; lastYieldedAt: number | null }
 
 export type ServerEvent = GatewayEvent
 

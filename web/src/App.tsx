@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
-  ApiError, SignedOut, answerQuestion, cancelBackgroundTask, cancelDispatchPlan, cancelWorkflowRecording, checkSession, connectEvents, createBot, deleteWorkflow, discardWorkflowDraft, fetchBackgroundTasks, fetchBots, fetchComputer, fetchConnections, fetchConnectors, fetchConversations, fetchWorkflowTraces,
+  ApiError, SignedOut, answerQuestion, cancelBackgroundTask, cancelDispatchPlan, cancelWorkflowRecording, checkSession, connectEvents, createBot, deleteWorkflow, discardWorkflowDraft, fetchBackgroundTasks, fetchBots, fetchComputer, fetchConnections, fetchConnectors, fetchConversations, fetchDesktopAxApps, fetchWorkflowTraces,
   fetchFeed, fetchGoals, fetchMcpServers, fetchMessages, fetchProviders, fetchSetup, fetchSpaces, fetchUiPrefs, fetchVault, forgetMemoryRule, removeUpload, resolveApproval, resolveRuleProposal, revokeRule, saveSettings, sendMessage, setBotConnectors, setBotMcpServers, setBotSpaceRole, setBotVaultItems,
-  runWorkflow, saveWorkflowDraft, setComputerShell, setComputerWindow, startDispatchPlan, startWorkflowRecording, steerBackgroundTask, stopThread, stopWorkflowRecording, stopWorkflowRun, updateRoutine, updateWorkflowDraft, uploadFile,
+  runWorkflow, saveWorkflowDraft, setComputerShell, setComputerWindow, startDispatchPlan, startWorkflowRecording, steerBackgroundTask, stopThread, stopWorkflowRecording, stopWorkflowRun, updateComputerDesktopAx, updateRoutine, updateWorkflowDraft, uploadFile,
 } from './api'
 import { BotModelChip, BotModelPicker, botModel, botSeesImages } from './components/BotModelPicker'
 import { ConfirmDialog, useEscape } from './components/ConfirmDialog'
@@ -731,6 +731,27 @@ function Workspace({
         setProfileTick((n) => n + 1)
         return
       }
+      if (e.type === 'desktop_ax_status') {
+        if (panelFor.current === e.botId) {
+          setPanel((curr) => (
+            curr && curr.botId === e.botId && curr.info?.desktopAx
+              ? {
+                  ...curr,
+                  info: {
+                    ...curr.info,
+                    desktopAx: {
+                      ...curr.info.desktopAx,
+                      focusState: e.focusState,
+                      activeApp: e.activeApp,
+                      lastYieldedAt: e.lastYieldedAt,
+                    },
+                  },
+                }
+              : curr
+          ))
+        }
+        return
+      }
       if (e.type === 'dispatch_plan_changed') {
         applyDispatchPlanUpdate(e.threadId, e.plan)
         if (panelFor.current && (e.plan.status === 'completed' || e.plan.status === 'failed' || e.plan.status === 'cancelled')) {
@@ -1010,6 +1031,18 @@ function Workspace({
   }
   const onWindowDone = () => panelAction((botId) => setComputerWindow(botId, false))
   const onShell = (enabled: boolean) => panelAction((botId) => setComputerShell(botId, enabled))
+  const onDesktopAx = (patch: { enabled?: boolean; allowedApps?: string[] }) =>
+    panelAction(async (botId) => { await updateComputerDesktopAx(botId, patch) })
+  const onListDesktopAxApps = async (signal?: AbortSignal) => {
+    if (!panel) return []
+    try {
+      const res = await fetchDesktopAxApps(panel.botId, signal)
+      return res.apps
+    } catch (err) {
+      if (err instanceof SignedOut) { setSignedOut(true); return [] }
+      throw err
+    }
+  }
   const onWorkflowStartRecording = (title: string, intent: string) =>
     panelAction((botId) => startWorkflowRecording(botId, title, intent))
   const onWorkflowStopRecording = () => panelAction(async (botId) => { await stopWorkflowRecording(botId) })
@@ -1370,6 +1403,8 @@ function Workspace({
           onForgetRule={onForgetRule}
           onWindowDone={onWindowDone}
           onShell={onShell}
+          onDesktopAx={onDesktopAx}
+          onListDesktopAxApps={onListDesktopAxApps}
           onWorkflowStartRecording={onWorkflowStartRecording}
           onWorkflowStopRecording={onWorkflowStopRecording}
           onWorkflowCancelRecording={onWorkflowCancelRecording}

@@ -17,6 +17,25 @@ import { BROWSER_LEASE_TOOL_NAMES } from './browser-lease.js'
 import { checkBrowserUrl } from './browser-page.js'
 import type { BotComputer, Shot } from './computer.js'
 import { CONNECTOR_READ_TOOL_NAMES, isConnectorTool } from './connectors/tools.js'
+import {
+  DESKTOP_AX_READ_TOOL_NAMES,
+  DESKTOP_AX_TOOL_NAMES,
+  DESKTOP_AX_WRITE_TOOL_NAMES,
+  buildDesktopAxTools,
+  checkBlockedDesktopApp,
+  evaluateDesktopAxGuardrail,
+  executeDesktopAxWrite,
+  isAppInAllowlist,
+  isDesktopAxGuardrailTool,
+  normalizeDesktopAppName,
+  parseDesktopPressInput,
+  type DesktopAxDriver,
+  type DesktopAxElementNode,
+  type DesktopAxFocusManager,
+  type DesktopAxGuardrailHit,
+  type FrozenDesktopAxGuardrailExecution,
+} from './desktop-ax.js'
+import { redactSecrets } from './diagnostics.js'
 import type { DispatchPlanView } from './dispatch-plans.js'
 import { MAX_FEED_ITEMS_PER_TURN, PUBLISH_FEED_TOOL_NAME } from './feed/tools.js'
 import {
@@ -156,6 +175,23 @@ export type AgentDeps = {
     hit: GuardrailHit
     frozen: FrozenComputerGuardrailExecution
     editable: ApprovalEditable
+  }) => Promise<{ approvalId: number }>
+  /** 本机显式 Opt-in 原生桌面无障碍控制运行时 */
+  desktopAx?: {
+    enabled: boolean
+    available: boolean
+    writeSupported: boolean
+    allowedApps: string[]
+    getState?: () =>
+      | Promise<{ enabled: boolean; available: boolean; writeSupported: boolean; allowedApps: string[] }>
+      | { enabled: boolean; available: boolean; writeSupported: boolean; allowedApps: string[] }
+    driver: DesktopAxDriver
+    focusManager: DesktopAxFocusManager
+  }
+  /** 原生桌面高危操作冻结审批护栏回调（不可编辑、不可记住） */
+  onDesktopAxGuardrailApproval?: (input: {
+    hit: DesktopAxGuardrailHit
+    frozen: FrozenDesktopAxGuardrailExecution
   }) => Promise<{ approvalId: number }>
   stopAfterGuardrailApproval?: () => boolean
   /** false = 关闭高危动作确定性护栏（仅底层沙箱单元测试用；默认开启） */
@@ -366,6 +402,8 @@ type TurnContext = AgentDeps & {
   loadedDeferredMcp: Set<string>
   /** 本回合最近一次已知的活动浏览器页面 URL（供确定性护栏来源绑定回退使用） */
   lastKnownBrowserUrl?: string
+  /** 本回合经 desktop_inspect_app 观察过的元素路径索引（防 path-only 绕过高危护栏或触碰密码框） */
+  inspectedDesktopNodes: Map<string, Map<string, DesktopAxElementNode>>
   markBotOutput?: () => void
   markBypassedPacing?: () => void
 }
@@ -503,9 +541,18 @@ export async function runTurn(
       hasEditableSpaces: Boolean(deps.spaces?.some((s) => s.role === 'editor') && deps.onSpaceUpsertItem),
       hasWebResearch: Boolean(deps.onWebSearch || deps.onWebFetch),
     })
+    const desktopAxEnabledForTurn = Boolean(deps.desktopAx?.enabled && deps.desktopAx.available)
+    const desktopAxWriteForTurn =
+      desktopAxEnabledForTurn &&
+      deps.desktopAx?.writeSupported === true &&
+      effectiveMode === 'act'
+    const desktopAxTools =
+      desktopAxEnabledForTurn && !deps.browserOnly
+        ? buildDesktopAxTools({ writeSupported: desktopAxWriteForTurn })
+        : []
     const tools = deps.browserOnly
       ? builtTools.filter((tool) => BROWSER_HANDOFF_TOOL_NAMES.has(tool.function.name))
-      : builtTools
+      : [...builtTools, ...desktopAxTools]
     const systemMessage: ChatMsg = {
       role: 'system',
       content: buildSystemPrompt(bot, soul, {
@@ -521,6 +568,15 @@ export async function runTurn(
         canDispatchPlan: allowDispatchPlan,
         isPipelineStep,
         computer: deps.computer,
+        ...(desktopAxEnabledForTurn && deps.desktopAx
+          ? {
+              desktopAx: {
+                enabled: true,
+                writeSupported: desktopAxWriteForTurn,
+                allowedApps: deps.desktopAx.allowedApps,
+              },
+            }
+          : {}),
         memory: deps.memory,
         personalProfile: deps.personalProfile,
         group: deps.group,
@@ -644,6 +700,7 @@ export async function runTurn(
       effectiveMode,
       proposedRuleThisTurn: false,
       observedFiles: new Map(),
+      inspectedDesktopNodes: new Map(),
       activeTools,
       activeMcpReadToolNames,
       loadedDeferredMcp,
@@ -1181,14 +1238,24 @@ async function execToolCall(
     return { text: redactOutput(`Invalid JSON arguments for ${call.name}: ${call.argsError}. Fix the JSON object and try again.`) }
   }
   // 没在清单里给它的工具，模型硬要调也不行：清单是给模型看的，这里才是门
-  if (deps.effectiveMode === 'watch' && !WATCH_TOOL_NAMES.has(call.name) && !deps.activeMcpReadToolNames.has(call.name)) {
+  if (
+    deps.effectiveMode === 'watch'
+    && !WATCH_TOOL_NAMES.has(call.name)
+    && !deps.activeMcpReadToolNames.has(call.name)
+    && !DESKTOP_AX_READ_TOOL_NAMES.has(call.name)
+  ) {
     log(false)
     return {
       text: `${call.name} is not available in a watch routine: this run only looks. `
         + 'If something should be done, hold it for approval and your operator decides.',
     }
   }
-  if (deps.effectiveMode === 'prepare' && !PREPARE_TOOL_NAMES.has(call.name) && !deps.activeMcpReadToolNames.has(call.name)) {
+  if (
+    deps.effectiveMode === 'prepare'
+    && !PREPARE_TOOL_NAMES.has(call.name)
+    && !deps.activeMcpReadToolNames.has(call.name)
+    && !DESKTOP_AX_READ_TOOL_NAMES.has(call.name)
+  ) {
     log(false)
     return {
       text: `${call.name} is not available in a prepare routine: this run allows reading, wiki_upsert, wiki_patch, write_file, `
@@ -1588,6 +1655,251 @@ async function execToolCall(
       return failed(err)
     }
   }
+  if (DESKTOP_AX_TOOL_NAMES.has(call.name)) {
+    const redactDesktop = (text: string): string => {
+      let out = redactSecrets(text, { redactHomePath: false })
+      out = redactOutput(out)
+      if (deps.redactVaultText) {
+        const vaultIds = [...new Set([
+          ...deps.usedVaultItemIds,
+          ...(deps.vaultItems?.map((v) => v.id) ?? []),
+        ])]
+        if (vaultIds.length > 0) out = deps.redactVaultText(vaultIds, out)
+      }
+      return out
+    }
+    const indexDesktopNodes = (appKey: string, nodes: DesktopAxElementNode[]) => {
+      const byPath = new Map<string, DesktopAxElementNode>()
+      const walk = (list: DesktopAxElementNode[]) => {
+        for (const node of list) {
+          if (node.path.length > 0) byPath.set(node.path.join('.'), node)
+          if (node.children?.length) walk(node.children)
+        }
+      }
+      walk(nodes)
+      deps.inspectedDesktopNodes.set(appKey, byPath)
+    }
+    if (!deps.desktopAx) {
+      log(false)
+      return { text: 'Native desktop accessibility is not enabled for this teammate.' }
+    }
+    const step = activity.start(call.name, redactOutput(summarize(call.name, safeArgs)))
+    try {
+      const live = deps.desktopAx.getState ? await deps.desktopAx.getState() : deps.desktopAx
+      if (!live.enabled || !live.available) {
+        activity.finish(step, false, Date.now() - started)
+        log(false, 'desktop accessibility disabled')
+        return { text: 'Native desktop accessibility is disabled or unavailable for this teammate.' }
+      }
+      if (DESKTOP_AX_WRITE_TOOL_NAMES.has(call.name) && !live.writeSupported) {
+        activity.finish(step, false, Date.now() - started)
+        log(false, 'desktop write unsupported')
+        return { text: 'Native desktop write actions are not supported on this platform (read-only mode).' }
+      }
+
+      if (call.name === 'desktop_list_apps') {
+        const running = await deps.desktopAx.driver.listApps()
+        const visible = running
+          .filter((a) => !a.blocked)
+          .map((a) => ({
+            name: a.name,
+            bundleId: a.bundleId,
+            frontmost: a.frontmost,
+            allowed: isAppInAllowlist(a.name, live.allowedApps, a.bundleId),
+          }))
+        activity.finish(step, true, Date.now() - started)
+        log(true)
+        return {
+          text: truncate(redactDesktop(JSON.stringify({ allowedApps: live.allowedApps, runningApps: visible }))),
+        }
+      }
+
+      const appName = typeof args.app === 'string' ? args.app.trim() : ''
+      if (!appName) {
+        activity.finish(step, false, Date.now() - started)
+        log(false)
+        return { text: `${call.name} requires a non-empty "app" name.` }
+      }
+
+      const block = checkBlockedDesktopApp(appName)
+      if (block.blocked) {
+        activity.finish(step, false, Date.now() - started)
+        log(false, `blocked app (${block.category})`)
+        return {
+          text: `Blocked: "${redactDesktop(appName)}" is a hard-blocked desktop application (${block.category}) and cannot be accessed.`,
+        }
+      }
+      if (!isAppInAllowlist(appName, live.allowedApps)) {
+        activity.finish(step, false, Date.now() - started)
+        log(false, 'app not allowlisted')
+        return {
+          text: `Blocked: "${redactDesktop(appName)}" is not in your allowed desktop apps list. Ask your operator to add it in your computer panel.`,
+        }
+      }
+
+      if (call.name === 'desktop_inspect_app') {
+        onOutsideDataRead?.()
+        const maxDepth =
+          typeof args.maxDepth === 'number' && Number.isFinite(args.maxDepth)
+            ? Math.max(1, Math.min(6, Math.floor(args.maxDepth)))
+            : undefined
+        const res = await deps.desktopAx.driver.inspectApp(appName, maxDepth ? { maxDepth } : undefined)
+        if (!res.ok) {
+          activity.finish(step, false, Date.now() - started)
+          log(false)
+          return { text: redactDesktop(res.error || `Could not inspect ${appName}.`) }
+        }
+        if (res.nodes) {
+          indexDesktopNodes(normalizeDesktopAppName(appName), res.nodes)
+        }
+        activity.finish(step, true, Date.now() - started)
+        log(true)
+        return { text: truncate(redactDesktop(JSON.stringify(res))) }
+      }
+
+      if (call.name === 'desktop_focus_app') {
+        const focusCheck = await deps.desktopAx.focusManager.verifyOrYieldForFocus(
+          deps.bot.id,
+          appName,
+          deps.desktopAx.driver,
+        )
+        if (!focusCheck.ok) {
+          activity.finish(step, false, Date.now() - started)
+          log(false, `yielded: ${focusCheck.reason}`)
+          return {
+            text: focusCheck.reason === 'another_bot_active'
+              ? 'Yielded (another_bot_active): another teammate currently holds desktop focus. Stop desktop actions and try again later.'
+              : 'Yielded (operator_focus_yield): your operator is active in another window. Stop desktop actions immediately, do not steal focus, and inform your operator.',
+          }
+        }
+        const res = await deps.desktopAx.driver.focusApp(appName)
+        if (!res.ok) {
+          deps.desktopAx.focusManager.release(deps.bot.id)
+          activity.finish(step, false, Date.now() - started)
+          log(false)
+          return { text: redactDesktop(res.error || `Could not focus ${appName}.`) }
+        }
+        activity.finish(step, true, Date.now() - started)
+        log(true)
+        return { text: redactDesktop(res.summary || `Focused ${appName}.`) }
+      }
+
+      if (isDesktopAxGuardrailTool(call.name)) {
+        let resolvedLabel: string | undefined
+        if (call.name === 'desktop_click' || call.name === 'desktop_type') {
+          const normPath = Array.isArray(args.path)
+            ? args.path.filter((n): n is number => typeof n === 'number' && Number.isInteger(n) && n >= 0)
+            : []
+          if (normPath.length > 0) {
+            const cachedNode = deps.inspectedDesktopNodes
+              .get(normalizeDesktopAppName(appName))
+              ?.get(normPath.join('.'))
+            if (cachedNode?.isPassword) {
+              activity.finish(step, false, Date.now() - started)
+              log(false, 'blocked: password field')
+              return { text: 'Refused: password fields cannot be clicked or typed into.' }
+            }
+            if (cachedNode) {
+              const joined = [cachedNode.title, cachedNode.description].filter(Boolean).join(' ').trim()
+              if (joined) resolvedLabel = joined
+            }
+          }
+        }
+
+        if (call.name === 'desktop_press') {
+          const parsedKey = parseDesktopPressInput(args.key, args.modifiers)
+          if (!parsedKey.ok) {
+            activity.finish(step, false, Date.now() - started)
+            log(false, 'invalid key')
+            return { text: parsedKey.error }
+          }
+        }
+
+        const guardrailRes = evaluateDesktopAxGuardrail(
+          call.name,
+          appName,
+          args,
+          resolvedLabel ? { resolvedLabel } : undefined,
+        )
+        if (guardrailRes.blocked) {
+          if (!deps.onDesktopAxGuardrailApproval) {
+            activity.finish(step, false, Date.now() - started)
+            log(false, 'blocked by safety guardrail')
+            return {
+              text: 'Blocked by safety guardrail: operator approval is not available in this context.',
+            }
+          }
+          const frozen: FrozenDesktopAxGuardrailExecution = {
+            kind: 'desktop_ax_guardrail',
+            tool: call.name,
+            appName,
+            args: { ...args },
+            riskCode: guardrailRes.riskCode,
+          }
+          const held = await deps.onDesktopAxGuardrailApproval({ hit: guardrailRes, frozen })
+          deps.markBypassedPacing?.()
+          const reason: BlockReason = { code: 'always_asks' }
+          events.onMessage(
+            insertMessage(deps.db, {
+              threadId: deps.threadId,
+              sender: deps.bot.id,
+              kind: 'approval_request',
+              payload: {
+                approvalId: held.approvalId,
+                action: redactDesktop(guardrailRes.action),
+                detail: redactDesktop(guardrailRes.detail),
+                kind: guardrailRes.approvalKind,
+                target: redactDesktop(guardrailRes.target),
+                status: 'pending',
+                canRemember: false,
+                rememberBlocked: blockText(reason),
+                rememberReason: reason,
+              },
+            }),
+          )
+          const heldSummary = redactOutput(`held for approval: ${summarize(call.name, safeArgs)}`).slice(0, 140)
+          step.summary = heldSummary
+          activity.finish(step, true, Date.now() - started)
+          log(true, heldSummary)
+          return {
+            text: "Held by safety guardrail for your operator's approval. Stop here — do not retry or work around this desktop action until your operator decides.",
+          }
+        }
+
+        const focusCheck = await deps.desktopAx.focusManager.verifyOrYieldForWrite(
+          deps.bot.id,
+          appName,
+          deps.desktopAx.driver,
+        )
+        if (!focusCheck.ok) {
+          activity.finish(step, false, Date.now() - started)
+          log(false, `yielded: ${focusCheck.reason}`)
+          return {
+            text: focusCheck.reason === 'another_bot_active'
+              ? 'Yielded (another_bot_active): another teammate currently holds desktop focus. Stop desktop actions and try again later.'
+              : 'Yielded (operator_focus_yield): your operator switched to another window. Stop desktop actions immediately, do not retry or steal focus, and inform your operator.',
+          }
+        }
+
+        const res = await executeDesktopAxWrite(deps.desktopAx.driver, call.name, appName, args)
+        if (!res.ok) {
+          activity.finish(step, false, Date.now() - started)
+          log(false)
+          return { text: redactDesktop(res.error || `Desktop action ${call.name} failed.`) }
+        }
+        activity.finish(step, true, Date.now() - started)
+        log(true)
+        return { text: redactDesktop(res.summary || `Completed ${call.name} in ${appName}.`) }
+      }
+
+      activity.finish(step, false, Date.now() - started)
+      log(false)
+      return { text: `Unknown desktop accessibility tool: ${call.name}` }
+    } catch (err) {
+      activity.finish(step, false, Date.now() - started)
+      return failed(err)
+    }
+  }
   if (!COMPUTER_TOOL_NAMES.has(call.name)) return { text: `Unknown tool: ${call.name}` }
   if (!deps.getComputer) return { text: 'You have no computer attached right now — this tool is unavailable.' }
   if (BROWSER_LEASE_TOOL_NAMES.has(call.name)) {
@@ -1919,6 +2231,22 @@ function summarize(tool: string, args: Record<string, unknown>): string {
       const slug = pick('slug')
       const title = pick('title')
       return (kind && slug ? `${kind}/${slug}` : [kind, title].filter(Boolean).join(': ')).slice(0, 120) || 'page'
+    }
+    case 'desktop_list_apps':
+      return 'running desktop apps'
+    case 'desktop_inspect_app':
+    case 'desktop_focus_app':
+      return pick('app') || 'app'
+    case 'desktop_click':
+    case 'desktop_type': {
+      const app = pick('app')
+      const title = pick('title')
+      return `${app}${title ? ` · ${title}` : ''}`.slice(0, 120) || 'desktop element'
+    }
+    case 'desktop_press': {
+      const app = pick('app')
+      const key = pick('key')
+      return `${app}${key ? ` · ${key}` : ''}`.slice(0, 120) || 'desktop key'
     }
     default:
       return isMcpToolName(tool) ? summarizeMcpArgs(args) : ''

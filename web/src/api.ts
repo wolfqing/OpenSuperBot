@@ -1,7 +1,7 @@
 import { fileToBase64 } from './attachments'
 import type {
   AboutInfo, AppKey, ApprovalEditInput, AttachmentPayload, BackgroundTaskActionResponse, BackgroundTaskView, Bot, BotLlm, BrowserStatus, CheckResult, ComputerInfo, ConnectionsState, ConnectorsSnapshot,
-  Conversation, CreateGoalInput, CreateMcpServerInput, CreateSpaceInput, CreateVaultItemInput, DiagnosticsBundle, DispatchPlanActionResponse, DispatchPlanView, FeedItemStatus, FeedSnapshot, FeedTopic, FieldError, GatewayEvent, GoalMilestone,
+  Conversation, CreateGoalInput, CreateMcpServerInput, CreateSpaceInput, CreateVaultItemInput, DesktopAxRunningApp, DesktopAxView, DiagnosticsBundle, DispatchPlanActionResponse, DispatchPlanView, FeedItemStatus, FeedSnapshot, FeedTopic, FieldError, GatewayEvent, GoalMilestone,
   GoalsSnapshot, GoalUpdateItem, GoalView, HardwareAutopilotReport, IdeaItem, IdeaStatus, ImportMcpServersInput, ImportMcpServersResult, LlmPriority, LlmQueueEndpointView, LlmQueueSnapshot, McpServersSnapshot,
   McpServerView, MeetingCapabilities, MeetingCommitInput, MeetingCommitResult, MeetingSttConfigView, MeetingSummaryDraft, MeetingTranscribeRequest, MeetingTranscribeResult, Message, MilestoneStatus, PersonalProfileSnapshot, PersonalProfileSuggestion, ProviderPreset, QuietDigestBotSummary, QuietDigestFlushResponse, QuietDigestSummary, ResolveRuleProposalResponse, RoutineAction, RuleDuration, RuleProposalStatus, RuleProposalView,
   ServerEvent, SettingsView, SetupInfo, SpaceGrant, SpaceItem, SpaceItemData, SpaceRole, SpacesSnapshot, SpaceView, TeamCharterView, TodoItem, TodoStatus, UpdateGoalPatch, UpdateMcpServerPatch, UpdateSpacePatch, UpdateVaultItemPatch,
@@ -17,6 +17,10 @@ export type {
   BackgroundTaskView,
   CreateMcpServerInput,
   CreateVaultItemInput,
+  DesktopAxBlockCategory,
+  DesktopAxRunningApp,
+  DesktopAxView,
+  DesktopAxWhyCode,
   DiagnosticsBundle,
   DispatchPlanActionResponse,
   DispatchPlanPayload,
@@ -971,6 +975,26 @@ export async function forgetMemoryRule(botId: string, rule: string): Promise<voi
 /** 本机电脑：开关这位同事的命令行（开了也在沙箱里，只能写它自己的文件夹） */
 export async function setComputerShell(botId: string, enabled: boolean): Promise<void> {
   await send('PATCH', `/api/bots/${encodeURIComponent(botId)}/computer`, { shell: enabled }, { strict: true })
+}
+
+/** 本机电脑：更新原生桌面无障碍控制开关与白名单 */
+export async function updateComputerDesktopAx(
+  botId: string,
+  patch: { enabled?: boolean; allowedApps?: string[] },
+): Promise<{ ok: true; desktopAx: DesktopAxView }> {
+  const res = await send('PATCH', `/api/bots/${encodeURIComponent(botId)}/computer/desktop-ax`, patch, { strict: true })
+  return res.json() as Promise<{ ok: true; desktopAx: DesktopAxView }>
+}
+
+/** 本机电脑：读取当前运行中的桌面应用清单（含硬拦截分类标记） */
+export function fetchDesktopAxApps(
+  botId: string,
+  signal?: AbortSignal,
+): Promise<{ apps: DesktopAxRunningApp[] }> {
+  return getApiJson<{ apps: DesktopAxRunningApp[] }>(
+    `/api/bots/${encodeURIComponent(botId)}/computer/desktop-ax/apps`,
+    signal ? { signal } : undefined,
+  )
 }
 
 /** 本机电脑：登录完了把浏览器窗口收回后台（shown=false），或主动开出来（shown=true） */

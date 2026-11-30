@@ -1244,7 +1244,7 @@ describe('HTTP API routes & createApp integration', () => {
     const db = openDb(':memory:')
     const dataDir = makeTempDir()
     seedBot(db, 'chief', 'Chief')
-    expect(SCHEMA_VERSION).toBe(28)
+    expect(SCHEMA_VERSION).toBe(29)
 
     let summarizeSignal: AbortSignal | undefined
     let releaseSlowSummarize!: () => void

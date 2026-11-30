@@ -1,8 +1,9 @@
-import { act, render, screen } from '@testing-library/react'
+import { act, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
+import { ApiError } from '../api'
 import { I18nProvider } from '../i18n'
-import type { ComputerInfo } from '../types'
+import type { ComputerInfo, DesktopAxRunningApp, DesktopAxView } from '../types'
 import { ComputerPanel } from './ComputerPanel'
 import { WorkflowSection } from './WorkflowSection'
 
@@ -751,5 +752,228 @@ describe('background tasks section', () => {
     expect(screen.getByText('暂无后台任务')).toBeInTheDocument()
     expect(screen.getByText(/· 后台任务$/)).toBeInTheDocument()
     expect(screen.getByText(/· 流水线$/)).toBeInTheDocument()
+  })
+})
+
+describe('native desktop accessibility controls', () => {
+  const local: ComputerInfo = { ...running, kind: 'local', vncUrl: null, screen: null }
+  const baseAx: DesktopAxView = {
+    enabled: false,
+    available: true,
+    writeSupported: true,
+    platform: 'darwin',
+    whyCode: null,
+    allowedApps: [],
+    focusState: 'idle',
+    activeApp: null,
+    lastYieldedAt: null,
+  }
+
+  it('toggles desktop accessibility on and off and hides it in Docker mode', async () => {
+    const onDesktopAx = vi.fn().mockResolvedValue(undefined)
+    const { rerender } = render(
+      <ComputerPanel info={{ ...local, desktopAx: baseAx }} botName="Scout" onClose={() => {}} onDesktopAx={onDesktopAx} />,
+    )
+
+    expect(screen.getByText('Native desktop accessibility')).toBeInTheDocument()
+    expect(screen.getByText(/Never touches personal browsers, password managers, terminals, or OpenSuperBot itself/)).toBeInTheDocument()
+    const toggle = screen.getByRole('checkbox', { name: 'Allow native desktop accessibility' })
+    expect(toggle).not.toBeChecked()
+    expect(screen.queryByPlaceholderText('App name (e.g. Notes, Finder)…')).toBeNull()
+
+    await userEvent.click(toggle)
+    expect(onDesktopAx).toHaveBeenCalledWith({ enabled: true })
+
+    rerender(
+      <ComputerPanel
+        info={{ ...running, kind: 'docker', desktopAx: { ...baseAx, available: false, whyCode: 'container_mode' } }}
+        botName="Scout"
+        onClose={() => {}}
+        onDesktopAx={onDesktopAx}
+      />,
+    )
+    expect(screen.queryByText('Native desktop accessibility')).toBeNull()
+  })
+
+  it('shows macOS accessibility permission instructions and Linux unsupported hint when unavailable', () => {
+    const { rerender } = render(
+      <ComputerPanel
+        info={{ ...local, desktopAx: { ...baseAx, available: false, writeSupported: false, whyCode: 'mac_accessibility_permission_required' } }}
+        botName="Scout"
+        onClose={() => {}}
+        onDesktopAx={() => {}}
+      />,
+    )
+    expect(screen.getByRole('checkbox', { name: 'Allow native desktop accessibility' })).toBeDisabled()
+    expect(screen.getByText(/System Settings → Privacy & Security → Accessibility/)).toBeInTheDocument()
+
+    rerender(
+      <ComputerPanel
+        info={{ ...local, desktopAx: { ...baseAx, available: false, writeSupported: false, platform: 'linux', whyCode: 'platform_unsupported' } }}
+        botName="Scout"
+        onClose={() => {}}
+        onDesktopAx={() => {}}
+      />,
+    )
+    expect(screen.getByRole('checkbox', { name: 'Allow native desktop accessibility' })).toBeDisabled()
+    expect(screen.getByText(/not supported on this platform \(Linux\)/)).toBeInTheDocument()
+  })
+
+  it('shows a read-only badge and note on Windows', () => {
+    render(
+      <ComputerPanel
+        info={{
+          ...local,
+          desktopAx: { ...baseAx, platform: 'win32', writeSupported: false, whyCode: 'windows_read_only' },
+        }}
+        botName="Scout"
+        onClose={() => {}}
+        onDesktopAx={() => {}}
+      />,
+    )
+    expect(screen.getByText('Read-only')).toBeInTheDocument()
+    expect(screen.getByText(/Windows supports inspecting windows and yielding focus, without native clicks or typing/)).toBeInTheDocument()
+    expect(screen.getByRole('checkbox', { name: 'Allow native desktop accessibility' })).not.toBeDisabled()
+  })
+
+  it('adds and removes allowed app chips and surfaces blocked app errors cleanly', async () => {
+    const onDesktopAx = vi.fn()
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new ApiError('blocked', 400, 'desktop_ax_app_blocked', { app: 'Google Chrome', category: 'personal_browser' }))
+      .mockResolvedValueOnce(undefined)
+
+    const { rerender } = render(
+      <ComputerPanel
+        info={{ ...local, desktopAx: { ...baseAx, enabled: true, allowedApps: ['Notes'] } }}
+        botName="Scout"
+        onClose={() => {}}
+        onDesktopAx={onDesktopAx}
+      />,
+    )
+
+    expect(screen.getByText('Notes')).toBeInTheDocument()
+    const input = screen.getByRole('textbox', { name: 'Allowed app name' })
+    await userEvent.type(input, 'Finder')
+    await userEvent.click(screen.getByRole('button', { name: 'Add' }))
+    expect(onDesktopAx).toHaveBeenNthCalledWith(1, { allowedApps: ['Notes', 'Finder'] })
+    expect(input).toHaveValue('')
+
+    await userEvent.type(input, 'Google Chrome')
+    await userEvent.click(screen.getByRole('button', { name: 'Add' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('Google Chrome cannot be allowed (Personal browser is always blocked for safety).')
+    expect(input).toHaveValue('Google Chrome')
+
+    rerender(
+      <ComputerPanel
+        info={{ ...local, desktopAx: { ...baseAx, enabled: true, allowedApps: ['Notes', 'Finder'] } }}
+        botName="Scout"
+        onClose={() => {}}
+        onDesktopAx={onDesktopAx}
+      />,
+    )
+    await userEvent.click(screen.getByRole('button', { name: 'Remove Notes' }))
+    expect(onDesktopAx).toHaveBeenNthCalledWith(3, { allowedApps: ['Finder'] })
+  })
+
+  it('picks from running apps with blocked apps disabled and category labels shown, and aborts on unmount', async () => {
+    const apps: DesktopAxRunningApp[] = [
+      { name: 'Notes', bundleId: 'com.apple.Notes', blocked: false, blockCategory: null, frontmost: true },
+      { name: 'Finder', bundleId: 'com.apple.finder', blocked: false, blockCategory: null, frontmost: false },
+      { name: 'Google Chrome', bundleId: 'com.google.Chrome', blocked: true, blockCategory: 'personal_browser', frontmost: false },
+      { name: '1Password', bundleId: 'com.1password.1password', blocked: true, blockCategory: 'password_manager', frontmost: false },
+      { name: 'Terminal', bundleId: 'com.apple.Terminal', blocked: true, blockCategory: 'terminal_or_system', frontmost: false },
+      { name: 'OpenSuperBot', bundleId: 'io.github.wolfqing.opensuperbot', blocked: true, blockCategory: 'self_app', frontmost: false },
+    ]
+    let resolveFetch!: (list: DesktopAxRunningApp[]) => void
+    const onListDesktopAxApps = vi.fn(() => new Promise<DesktopAxRunningApp[]>((r) => { resolveFetch = r }))
+    const onDesktopAx = vi.fn().mockResolvedValue(undefined)
+
+    const { unmount } = render(
+      <ComputerPanel
+        info={{ ...local, desktopAx: { ...baseAx, enabled: true, allowedApps: ['Notes'] } }}
+        botName="Scout"
+        onClose={() => {}}
+        onDesktopAx={onDesktopAx}
+        onListDesktopAxApps={onListDesktopAxApps}
+      />,
+    )
+
+    await userEvent.click(screen.getByRole('button', { name: 'Pick from running apps' }))
+    expect(screen.getByText('Loading running apps…')).toBeInTheDocument()
+
+    await act(async () => { resolveFetch(apps) })
+    await waitFor(() => expect(screen.getByRole('checkbox', { name: 'Finder' })).toBeInTheDocument())
+
+    expect(screen.getByRole('checkbox', { name: 'Notes' })).toBeChecked()
+    expect(screen.getByText('Frontmost')).toBeInTheDocument()
+
+    expect(screen.getByRole('checkbox', { name: 'Google Chrome' })).toBeDisabled()
+    expect(screen.getByRole('checkbox', { name: '1Password' })).toBeDisabled()
+    expect(screen.getByRole('checkbox', { name: 'Terminal' })).toBeDisabled()
+    expect(screen.getByRole('checkbox', { name: 'OpenSuperBot' })).toBeDisabled()
+    expect(screen.getByText('Blocked · Personal browser')).toBeInTheDocument()
+    expect(screen.getByText('Blocked · Password manager')).toBeInTheDocument()
+    expect(screen.getByText('Blocked · Terminal or system')).toBeInTheDocument()
+    expect(screen.getByText('Blocked · OpenSuperBot')).toBeInTheDocument()
+
+    await userEvent.click(screen.getByRole('checkbox', { name: 'Finder' }))
+    expect(onDesktopAx).toHaveBeenCalledWith({ allowedApps: ['Notes', 'Finder'] })
+
+    await userEvent.click(screen.getByRole('checkbox', { name: 'Notes' }))
+    expect(onDesktopAx).toHaveBeenCalledWith({ allowedApps: [] })
+
+    // Verify unmount aborts an in-flight running-app refresh cleanly
+    let capturedSignal: AbortSignal | undefined
+    const pendingList = vi.fn((signal?: AbortSignal) => {
+      capturedSignal = signal
+      return new Promise<DesktopAxRunningApp[]>(() => {})
+    })
+    unmount()
+    const rendered2 = render(
+      <ComputerPanel
+        info={{ ...local, desktopAx: { ...baseAx, enabled: true, allowedApps: [] } }}
+        botName="Scout"
+        onClose={() => {}}
+        onDesktopAx={onDesktopAx}
+        onListDesktopAxApps={pendingList}
+      />,
+    )
+    await userEvent.click(screen.getByRole('button', { name: 'Pick from running apps' }))
+    expect(capturedSignal?.aborted).toBe(false)
+    rendered2.unmount()
+    expect(capturedSignal?.aborted).toBe(true)
+  })
+
+  it('shows active and yielded focus status pills in English and Simplified Chinese', () => {
+    const { rerender, unmount } = render(
+      <ComputerPanel
+        info={{ ...local, desktopAx: { ...baseAx, enabled: true, focusState: 'active', activeApp: 'Notes' } }}
+        botName="Scout"
+        onClose={() => {}}
+      />,
+    )
+    expect(screen.getByRole('status')).toHaveTextContent('Controlling Notes')
+
+    rerender(
+      <ComputerPanel
+        info={{ ...local, desktopAx: { ...baseAx, enabled: true, focusState: 'yielded', activeApp: null, lastYieldedAt: 1700000000000 } }}
+        botName="Scout"
+        onClose={() => {}}
+      />,
+    )
+    expect(screen.getByRole('status')).toHaveTextContent('Yielded focus (you switched windows)')
+
+    unmount()
+    render(
+      <I18nProvider lang="zh-CN">
+        <ComputerPanel
+          info={{ ...local, desktopAx: { ...baseAx, enabled: true, focusState: 'yielded', activeApp: null, lastYieldedAt: 1700000000000 } }}
+          botName="Scout"
+          onClose={() => {}}
+        />
+      </I18nProvider>,
+    )
+    expect(screen.getByText('原生桌面无障碍控制')).toBeInTheDocument()
+    expect(screen.getByRole('status')).toHaveTextContent('已礼让焦点（你切换了窗口）')
   })
 })
