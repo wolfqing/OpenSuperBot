@@ -7,6 +7,19 @@ names.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Cross-platform Windows CI & workflow recorder hardening.**
+  - Guarded `writePersonalProfile` (`gateway/src/personal-profile.ts`) and `saveSttApiKey` (`gateway/src/meetings.ts`)
+    against non-directory `dataDir` targets on Windows, where `lstat` on a child of a regular file returns `ENOENT`
+    instead of `ENOTDIR` and `mkdir(..., { recursive: true })` raises `EEXIST`.
+  - Used target-platform `path.posix` / `path.win32` helpers in `findSafeBinary` (`gateway/src/meetings.ts`) so local
+    Whisper CLI path resolution honors `deps.platform` regardless of host OS.
+  - Scoped live `osascript` / `powershell.exe` desktop accessibility probing to production `desktopAx: true`
+    (`gateway/src/main.ts`, `gateway/src/server.ts`), keeping `createApp()` unit tests zero-subprocess by default.
+  - Marked isolated-world workflow recorder contexts ready only after `captureScript` finishes evaluating
+    (`gateway/src/workflow-recorder.ts`) to prevent post-navigation capture races under heavy CI load.
+
 ## [0.9.0] - 2026-11-30
 
 Major capability and safety release (schema v26–v29): **Personal Profile & Room Reply Guard**, **Hardware Detection / Model Autopilot**, **Lightweight Meeting Recording & Transcription to Wiki `session` + Today To-dos**, **Explicit Opt-in Native Desktop Accessibility with Focus Yield**, **Team Wiki Section Patching & Auto-Sync**, **Conversational Dreaming & 3D Delivery Pacing**, **Associative Flashback Recall**, **Deterministic High-Risk Action Guardrails**, **Redacted Diagnostics Bundle**, **Six Built-in Starter Playbooks**, **Rich Bento/HTML Spaces & Verified NBA Scoreboard**, and **Workflow Page-Drift Handoff**.
