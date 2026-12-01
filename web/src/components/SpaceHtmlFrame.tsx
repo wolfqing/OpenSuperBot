@@ -73,6 +73,7 @@ html, body {
   font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'PingFang SC', 'Helvetica Neue', sans-serif;
   font-size: 13px;
   line-height: 1.55;
+  overflow-x: hidden;
   -webkit-font-smoothing: antialiased;
 }
 img { max-width: 100%; height: auto; }
@@ -99,18 +100,34 @@ function hostBridgeScript(token: string, data: ReturnType<typeof canvasData>): s
   var lastHeight = 0;
   function measure() {
     var body = document.body;
+    var docEl = document.documentElement;
     if (!body) return;
-    var h = Math.max(body.scrollHeight, body.offsetHeight);
+    var contentBottom = 0;
+    for (var i = 0; i < body.children.length; i++) {
+      var rect = body.children[i].getBoundingClientRect();
+      if (rect.bottom > contentBottom) contentBottom = rect.bottom;
+    }
+    var h = Math.ceil(Math.max(body.scrollHeight, body.offsetHeight, docEl ? docEl.scrollHeight : 0, contentBottom)) + 8;
     if (h > 0 && Math.abs(h - lastHeight) >= 2) {
       lastHeight = h;
       try { window.parent.postMessage({ type: 'osb-space-resize', token: TOKEN, height: h }, '*'); } catch (_) {}
     }
   }
-  if (typeof ResizeObserver !== 'undefined') {
-    var ro = new ResizeObserver(measure);
-    if (document.body) ro.observe(document.body);
-    else document.addEventListener('DOMContentLoaded', function () { if (document.body) ro.observe(document.body); measure(); });
+  function attachObservers() {
+    if (!document.body) return;
+    if (typeof ResizeObserver !== 'undefined') {
+      var ro = new ResizeObserver(measure);
+      ro.observe(document.body);
+      if (document.body.firstElementChild) ro.observe(document.body.firstElementChild);
+    }
+    if (typeof MutationObserver !== 'undefined') {
+      var mo = new MutationObserver(function () { requestAnimationFrame(measure); });
+      mo.observe(document.body, { childList: true, subtree: true });
+    }
+    measure();
   }
+  if (document.body) attachObservers();
+  else document.addEventListener('DOMContentLoaded', attachObservers);
   window.addEventListener('load', measure);
   window.addEventListener('transitionend', measure);
   window.addEventListener('message', function (event) {
@@ -119,9 +136,11 @@ function hostBridgeScript(token: string, data: ReturnType<typeof canvasData>): s
     window.SPACE_DATA = message.data;
     window.dispatchEvent(new CustomEvent('space-data', { detail: window.SPACE_DATA }));
     requestAnimationFrame(measure);
+    setTimeout(measure, 120);
   });
   setTimeout(measure, 80);
   setTimeout(measure, 320);
+  setTimeout(measure, 700);
   document.addEventListener('click', function (ev) {
     var a = ev.target && ev.target.closest ? ev.target.closest('a[href]') : null;
     if (!a) return;

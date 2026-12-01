@@ -1,64 +1,195 @@
 const CANVAS_STYLE = `
   :root { --canvas-raised: var(--bg-card); }
-  main { display: grid; gap: 20px; padding: 2px 2px 12px; }
+  main { display: grid; gap: 18px; padding: 2px 2px 14px; }
   .overview {
-    display: flex; justify-content: space-between; align-items: end; gap: 24px;
-    padding: clamp(18px, 4vw, 34px); border: 1px solid var(--space-accent-border);
-    border-radius: 16px; background: var(--space-accent-soft);
+    position: relative; overflow: hidden;
+    display: flex; justify-content: space-between; align-items: end; gap: 20px;
+    padding: clamp(18px, 3.2vw, 28px);
+    border: 1px solid var(--space-accent-border);
+    border-radius: 16px;
+    background:
+      radial-gradient(460px 180px at 94% 0%, var(--space-accent-glow), transparent 72%),
+      linear-gradient(135deg, var(--space-accent-soft), var(--bg-card) 66%);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  }
+  .overview::before {
+    content: ''; position: absolute; top: 0; left: 0; right: 0; height: 2px;
+    background: linear-gradient(90deg, var(--space-accent), transparent 70%);
+    pointer-events: none;
   }
   h1, h2, p { margin: 0; }
-  h1 { font-size: clamp(23px, 4vw, 36px); line-height: 1.13; letter-spacing: -.045em; }
-  .overview p { margin-top: 8px; color: var(--text-dim); }
-  .updated { color: var(--text-dim); white-space: nowrap; font-size: 12px; font-variant-numeric: tabular-nums; }
-  .filters { display: flex; flex-wrap: wrap; gap: 6px; }
+  h1 { font-size: clamp(21px, 3.4vw, 30px); font-weight: 720; line-height: 1.18; letter-spacing: -.035em; }
+  .overview p { margin-top: 6px; color: var(--text-dim); font-size: 13px; max-width: 560px; }
+  .updated {
+    color: var(--text-dim); white-space: nowrap; font-size: 11.5px; font-variant-numeric: tabular-nums;
+    padding: 4px 10px; border-radius: 999px; border: 1px solid var(--border); background: var(--bg-raised);
+  }
+  .updated:empty { display: none; }
+  .filters { display: flex; flex-wrap: wrap; gap: 7px; }
   button {
-    padding: 6px 11px; border: 1px solid var(--border); border-radius: 7px;
-    background: var(--canvas-raised); color: var(--text-dim); font: inherit; cursor: pointer;
+    padding: 6px 13px; border: 1px solid var(--border); border-radius: 999px;
+    background: var(--bg-raised); color: var(--text-dim); font: inherit; font-size: 12px; font-weight: 500;
+    cursor: pointer; transition: border-color 140ms ease, background 140ms ease, color 140ms ease;
   }
-  button[aria-pressed="true"] { color: var(--text); font-weight: 650; background: var(--space-accent-soft); border-color: var(--space-accent-border); }
+  button:hover { border-color: var(--border-strong); color: var(--text); }
+  button[aria-pressed="true"] {
+    color: var(--text); font-weight: 650;
+    background: var(--space-accent-soft); border-color: var(--space-accent-border);
+  }
   button:focus-visible, a:focus-visible { outline: 2px solid var(--space-accent); outline-offset: 3px; }
-  .records { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
-  .scoreboard .records { grid-template-columns: 1fr; }
+  .records {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 310px), 1fr));
+    gap: 14px;
+    align-items: stretch;
+  }
   .record {
-    min-width: 0; display: grid; align-content: start; gap: 12px; padding: clamp(14px, 3vw, 22px);
-    border: 1px solid var(--border); border-radius: 12px; background: var(--canvas-raised); overflow-wrap: anywhere;
+    position: relative; min-width: 0; display: flex; flex-direction: column; gap: 12px;
+    padding: 16px 18px; border: 1px solid var(--border); border-radius: 15px;
+    background:
+      radial-gradient(280px 110px at 0% 0%, color-mix(in srgb, var(--space-accent-soft) 50%, transparent), transparent 72%),
+      var(--canvas-raised);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 2px 10px rgba(4, 6, 13, 0.16);
+    overflow: hidden; overflow-wrap: anywhere;
+    transition: transform 160ms cubic-bezier(0.16, 1, 0.3, 1), border-color 160ms ease, box-shadow 160ms ease;
   }
-  .record-top, .title-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+  .record:hover {
+    transform: translateY(-2px);
+    border-color: var(--space-accent-border);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 10px 26px rgba(4, 6, 13, 0.24);
+  }
+  .radar .record::before, .record.is-live::before {
+    content: ''; position: absolute; top: 0; left: 0; right: 0; height: 2.5px;
+    background: linear-gradient(90deg, var(--space-accent), transparent 78%);
+    pointer-events: none;
+  }
+  .record.is-live { border-color: color-mix(in srgb, var(--amber) 40%, var(--border)); }
+  .record.is-live::before { background: linear-gradient(90deg, var(--amber), transparent 85%); }
+  .record-top, .title-row { display: flex; align-items: center; flex-wrap: wrap; gap: 9px; }
   .record-top { justify-content: space-between; }
-  .record h2 { font-size: 17px; line-height: 1.25; }
-  .record p, .meta { color: var(--text-dim); }
-  .label { padding: 2px 7px; border-radius: 5px; background: var(--space-accent-soft); color: var(--text); font-size: 11px; }
-  .metric { display: flex; align-items: baseline; gap: 7px; font-variant-numeric: tabular-nums; }
-  .metric strong { font-size: 20px; }
-  .record a { width: fit-content; text-underline-offset: 3px; }
-  .logo {
-    width: 38px; height: 38px; flex: none; display: inline-grid; place-items: center;
-    border: 1px solid var(--border); background: var(--bg-raised); border-radius: 9px;
-    color: var(--text-dim); font-size: 12px; font-weight: 650;
+  .title-row { gap: 12px; }
+  .record h2 { font-size: 16.5px; font-weight: 700; letter-spacing: -.018em; line-height: 1.28; }
+  .record p { color: var(--text-dim); font-size: 12.5px; line-height: 1.58; }
+  .meta { color: var(--text-dim); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+  .eyebrow {
+    font-size: 10.5px; font-weight: 650; text-transform: uppercase; letter-spacing: .06em;
+    color: var(--space-accent);
   }
-  .logo img { width: 100%; height: 100%; padding: 4px; object-fit: contain; }
+  .label {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 2.5px 9px; border-radius: 999px;
+    border: 1px solid var(--space-accent-border);
+    background: var(--space-accent-soft); color: var(--space-accent);
+    font-size: 11px; font-weight: 650;
+  }
+  .label.tone-final {
+    border-color: color-mix(in srgb, var(--green) 32%, transparent);
+    background: color-mix(in srgb, var(--green) 14%, transparent);
+    color: var(--green);
+  }
+  .label.tone-live {
+    border-color: color-mix(in srgb, var(--amber) 36%, transparent);
+    background: color-mix(in srgb, var(--amber) 16%, transparent);
+    color: var(--amber);
+  }
+  .label.tone-scheduled {
+    border-color: var(--border-strong);
+    background: var(--bg-raised);
+    color: var(--text-dim);
+  }
+  .live-dot {
+    width: 6px; height: 6px; border-radius: 50%; background: var(--amber);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--amber) 24%, transparent);
+  }
+  .metric {
+    display: flex; align-items: baseline; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+    padding: 9px 12px; border-radius: 10px;
+    border: 1px solid var(--space-accent-border); border-left: 3px solid var(--space-accent);
+    background: var(--space-accent-soft); font-variant-numeric: tabular-nums;
+  }
+  .metric strong { font-size: 19px; font-weight: 740; letter-spacing: -.02em; color: var(--space-accent); }
+  .record-foot {
+    margin-top: auto; padding-top: 10px; border-top: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+  }
+  .record-tags { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+  .tag-chip {
+    font-size: 11px; padding: 2px 7px; border-radius: 6px;
+    background: var(--bg-raised); border: 1px solid var(--border); color: var(--text-dim);
+  }
+  .source-link {
+    display: inline-flex; align-items: center; gap: 4px; width: fit-content;
+    padding: 3px 9px; border-radius: 999px;
+    background: var(--space-accent-soft); border: 1px solid var(--space-accent-border);
+    color: var(--space-accent); font-size: 11.5px; font-weight: 600; text-decoration: none;
+  }
+  .source-link:hover { filter: brightness(1.08); text-decoration: none; }
+  .logo {
+    width: 42px; height: 42px; flex: none; display: inline-grid; place-items: center;
+    border: 1px solid var(--space-accent-border); background: var(--space-accent-soft); border-radius: 11px;
+    color: var(--space-accent); font-size: 12.5px; font-weight: 700; overflow: hidden;
+  }
+  .logo.has-img {
+    background: rgba(255, 255, 255, 0.95); border-color: rgba(255, 255, 255, 0.16);
+    box-shadow: 0 2px 8px rgba(4, 6, 13, 0.22);
+  }
+  .logo img { width: 100%; height: 100%; padding: 5px; object-fit: contain; display: block; }
   .match {
     display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
-    align-items: center; gap: clamp(10px, 4vw, 32px); text-align: center;
+    align-items: center; gap: 10px; padding: 14px 12px; border-radius: 12px;
+    border: 1px solid var(--border); background: var(--bg-raised); text-align: center;
+  }
+  .record.is-live .match {
+    border-color: color-mix(in srgb, var(--amber) 30%, var(--border));
+    background:
+      radial-gradient(220px 80px at 50% 0%, color-mix(in srgb, var(--amber) 12%, transparent), transparent 75%),
+      var(--bg-raised);
   }
   .team { display: grid; justify-items: center; gap: 6px; min-width: 0; }
-  .team .logo { width: 56px; height: 56px; }
-  .score { font-size: clamp(22px, 6vw, 42px); font-weight: 720; letter-spacing: -.04em; font-variant-numeric: tabular-nums; white-space: nowrap; }
-  .empty { padding: 18px; border: 1px dashed var(--border-strong); border-radius: 10px; color: var(--text-dim); grid-column: 1 / -1; }
-  .standings { display: grid; gap: 10px; }
+  .team.is-loser { opacity: 0.72; }
+  .team strong { font-size: 13px; font-weight: 620; line-height: 1.28; }
+  .team.is-winner strong { font-weight: 720; }
+  .team .logo { width: 54px; height: 54px; border-radius: 14px; }
+  .team .logo img { padding: 6px; }
+  .score {
+    display: inline-flex; align-items: baseline; justify-content: center;
+    font-size: clamp(22px, 3.8vw, 30px); font-weight: 760; letter-spacing: -.04em;
+    font-variant-numeric: tabular-nums; white-space: nowrap; line-height: 1;
+  }
+  .score .score-lose { color: var(--text-faint); font-weight: 600; }
+  .score .score-sep { color: var(--text-faint); font-size: 0.76em; font-weight: 500; margin: 0 2px; }
+  .score.is-vs {
+    font-size: 11.5px; font-weight: 700; letter-spacing: .12em;
+    padding: 6px 12px; border-radius: 999px;
+    border: 1px solid var(--space-accent-border); background: var(--space-accent-soft); color: var(--space-accent);
+  }
+  .empty { padding: 20px; border: 1px dashed var(--border-strong); border-radius: 12px; color: var(--text-dim); grid-column: 1 / -1; text-align: center; }
+  .standings { display: grid; gap: 12px; }
   .standings[hidden] { display: none; }
-  .standings h2 { font-size: 19px; }
-  .standing-source { display: flex; flex-wrap: wrap; gap: 8px; font-size: 12px; }
-  .table-wrap { max-width: 100%; overflow: auto; border: 1px solid var(--border); border-radius: 12px; background: var(--canvas-raised); }
+  .standings-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+  .standings h2 { font-size: 17px; font-weight: 700; letter-spacing: -.02em; }
+  .standing-source { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; font-size: 12px; }
+  .table-wrap {
+    max-width: 100%; overflow: auto; border: 1px solid var(--border);
+    border-radius: 14px; background: var(--canvas-raised);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  }
   table { width: 100%; min-width: 480px; border-collapse: collapse; font-variant-numeric: tabular-nums; }
-  th, td { padding: 9px 12px; text-align: right; border-bottom: 1px solid var(--border); }
-  th { color: var(--text-dim); font-size: 12px; background: var(--bg-raised); }
+  th, td { padding: 10px 13px; text-align: right; border-bottom: 1px solid var(--border); }
+  th { color: var(--text-faint); font-size: 11px; font-weight: 650; text-transform: uppercase; letter-spacing: .04em; background: var(--bg-raised); }
   th:nth-child(2), td:nth-child(2) { text-align: left; }
   tbody tr:last-child td { border-bottom: 0; }
-  .standing-team { display: flex; align-items: center; gap: 8px; }
-  .standing-team .logo { width: 28px; height: 28px; border-radius: 6px; }
+  tbody tr:hover { background: var(--bg-subtle); }
+  .rank-pill {
+    display: inline-grid; place-items: center; min-width: 24px; height: 22px; padding: 0 6px;
+    border-radius: 6px; font-size: 11.5px; font-weight: 650; background: var(--bg-raised); color: var(--text-dim);
+  }
+  .rank-pill.rank-top { background: var(--space-accent-soft); color: var(--space-accent); border: 1px solid var(--space-accent-border); }
+  .standing-team { display: flex; align-items: center; gap: 9px; }
+  .standing-team .logo { width: 30px; height: 30px; border-radius: 8px; }
+  .standing-team .logo img { padding: 3px; }
   @media (max-width: 620px) {
-    .overview { align-items: start; flex-direction: column; gap: 9px; }
+    .overview { align-items: start; flex-direction: column; gap: 10px; }
     .records { grid-template-columns: 1fr; }
   }
   @media (max-width: 360px) {
@@ -112,11 +243,12 @@ const CANVAS_SCRIPT = String.raw`
     box.setAttribute('aria-hidden', 'true');
     const src = safeUrl(value, true);
     if (src) {
+      box.classList.add('has-img');
       const img = element('img');
       img.src = src;
       img.alt = '';
       img.referrerPolicy = 'no-referrer';
-      img.addEventListener('error', () => { box.textContent = fallback; }, { once: true });
+      img.addEventListener('error', () => { box.classList.remove('has-img'); box.textContent = fallback; }, { once: true });
       box.replaceChildren(img);
     }
     return box;
@@ -151,51 +283,76 @@ const CANVAS_SCRIPT = String.raw`
   function linkFor(item) {
     const url = safeUrl(item.data.url, false);
     if (!url) return null;
-    const link = element('a', '', item.data.urlLabel || labels.source);
+    const link = element('a', 'source-link', (item.data.urlLabel || labels.source) + ' ↗');
     link.href = url;
     return link;
   }
   function competitorCard(item) {
     const card = element('article', 'record');
     const top = element('div', 'record-top');
-    top.append(element('span', 'meta', groupOf(item)));
+    top.append(element('span', 'eyebrow', groupOf(item)));
     if (item.data.badge) top.append(element('span', 'label', item.data.badge));
     const title = element('div', 'title-row');
     title.append(logo(item.title, item.data.image), element('h2', '', item.title));
     card.append(top, title);
-    if (item.data.summary) card.append(element('p', '', item.data.summary));
     if (item.data.metric != null && item.data.metric !== '') {
       const metric = element('div', 'metric');
-      metric.append(element('strong', '', item.data.metric), element('span', 'meta', item.data.metricLabel));
+      metric.append(element('strong', '', item.data.metric));
+      if (item.data.metricLabel) metric.append(element('span', 'meta', item.data.metricLabel));
       card.append(metric);
     }
+    if (item.data.summary) card.append(element('p', '', item.data.summary));
     return card;
   }
-  function team(name, image, record) {
-    const side = element('div', 'team');
+  function numScore(value) {
+    if (typeof value === 'number' && Number.isFinite(value)) return value;
+    if (typeof value === 'string' && value.trim() !== '') {
+      const n = Number(value);
+      if (Number.isFinite(n)) return n;
+    }
+    return null;
+  }
+  function team(name, image, record, outcome) {
+    const side = element('div', 'team' + (outcome ? ' ' + outcome : ''));
     side.append(logo(name, image), element('strong', '', name));
     if (record) side.append(element('span', 'meta', record));
     return side;
   }
   function gameCard(item) {
-    const card = element('article', 'record');
+    const state = item.status === 'final' || item.status === 'live' ? item.status : 'scheduled';
+    const card = element('article', 'record' + (state === 'live' ? ' is-live' : ''));
     const data = item.data;
     const top = element('div', 'record-top');
     const start = startOf(item);
-    top.append(element('span', 'label', data.badge || labels[item.status] || item.status || labels.scheduled));
+    const pill = element('span', 'label tone-' + state);
+    if (state === 'live') pill.append(element('span', 'live-dot'));
+    pill.append(element('span', '', data.badge || labels[state] || item.status || labels.scheduled));
+    top.append(pill);
     if (start) {
       const time = element('time', 'meta', timeLabel.format(start));
       time.dateTime = start.toISOString();
       top.append(time);
     }
     const match = element('div', 'match');
-    const scores = [data.awayScore, data.homeScore];
-    const result = scores.every((value) => typeof value === 'number' || (typeof value === 'string' && value.trim()))
-      ? scores.join(' : ') : 'VS';
+    const away = numScore(data.awayScore);
+    const home = numScore(data.homeScore);
+    const hasScore = away !== null && home !== null;
+    const awayWins = hasScore && away > home;
+    const homeWins = hasScore && home > away;
+    const scoreNode = element('strong', 'score' + (hasScore ? '' : ' is-vs'));
+    if (hasScore) {
+      scoreNode.append(
+        element('span', awayWins ? 'score-win' : homeWins ? 'score-lose' : '', away),
+        element('span', 'score-sep', ' : '),
+        element('span', homeWins ? 'score-win' : awayWins ? 'score-lose' : '', home),
+      );
+    } else {
+      scoreNode.textContent = 'VS';
+    }
     match.append(
-      team(data.awayTeam || item.title, data.awayLogo, data.awayRecord),
-      element('strong', 'score', result),
-      team(data.homeTeam || '—', data.homeLogo, data.homeRecord),
+      team(data.awayTeam || item.title, data.awayLogo, data.awayRecord, awayWins ? 'is-winner' : homeWins ? 'is-loser' : ''),
+      scoreNode,
+      team(data.homeTeam || '—', data.homeLogo, data.homeRecord, homeWins ? 'is-winner' : awayWins ? 'is-loser' : ''),
     );
     card.append(top, match);
     if (data.summary) card.append(element('p', '', data.summary));
@@ -237,7 +394,10 @@ const CANVAS_SCRIPT = String.raw`
       title.append(logo(item.title, item.data.logo), element('strong', '', item.title));
       const teamCell = element('td');
       teamCell.append(title);
-      row.append(element('td', '', item.data.rank ?? '—'), teamCell);
+      const rankVal = Number(item.data.rank);
+      const rankCell = element('td');
+      rankCell.append(element('span', 'rank-pill' + (rankVal > 0 && rankVal <= 3 ? ' rank-top' : ''), item.data.rank ?? '—'));
+      row.append(rankCell, teamCell);
       for (const key of ['wins', 'losses', 'winPct', 'gamesBehind', 'streak']) row.append(element('td', '', item.data[key] ?? '—'));
       body.append(row);
     }
@@ -288,9 +448,19 @@ const CANVAS_SCRIPT = String.raw`
     records.replaceChildren();
     for (const item of items.filter(item => !selected || groupOf(item) === selected)) {
       const card = scoreboard ? gameCard(item) : competitorCard(item);
-      if (item.tainted) card.append(element('span', 'meta', labels.tainted));
+      const rawTags = typeof item.data.tags === 'string'
+        ? item.data.tags.split(/[,，]/).map((s) => s.trim()).filter(Boolean).slice(0, 5)
+        : [];
       const link = linkFor(item);
-      if (link) card.append(link);
+      if (rawTags.length || item.tainted || link) {
+        const foot = element('div', 'record-foot');
+        const tagsWrap = element('div', 'record-tags');
+        for (const tag of rawTags) tagsWrap.append(element('span', 'tag-chip', tag));
+        if (item.tainted) tagsWrap.append(element('span', 'meta', labels.tainted));
+        foot.append(tagsWrap);
+        if (link) foot.append(link);
+        card.append(foot);
+      }
       records.append(card);
     }
     if (!records.childElementCount) records.append(element('p', 'empty', labels.empty));

@@ -7,8 +7,29 @@ names.
 
 ## [Unreleased]
 
+### Changed
+
+- **Space cards, HTML canvas templates, and in-chat `SpaceChip` visual redesign.**
+  - Redesigned native Space cards (`web/src/components/SpaceBlocks.tsx`, `web/src/index.css`) with a recessed outer card
+    tray, elevated Midnight Indigo / Paper Zinc card surfaces, hover- and focus-revealed Edit/Delete icon controls that
+    glide flush-right metadata cleanly aside, broadcast-style sports matchup stages (live beacon, frosted logo crest
+    plates, directional score lead highlight, no redundant `"Away @ Home"` header), editorial competitor radar identity
+    headers, humanized spec tiles, and accent-hairline text-card fallbacks.
+  - Upgraded the `RADAR_CANVAS` and `SCOREBOARD_CANVAS` sandboxed HTML templates (`gateway/src/spaces/canvas-templates.ts`)
+    to match the elevated multi-column card system, pill filter bars, semantic status pills, winning-score contrast, and
+    top-seed standings badges.
+  - Redesigned the in-chat `SpaceChip` (`web/src/components/SpaceChip.tsx`, `web/src/i18n/en.ts`, `web/src/i18n/zh-CN.ts`)
+    to match the conversation card system and added a direct `#space=<id>` open button validated against `space-[0-9a-f]{8}`.
+
 ### Fixed
 
+- **Space base64 cover image round-trip and HTML canvas auto-resize.**
+  - Fixed `sanitizeItemData` (`gateway/src/spaces/schema.ts`) silently wiping Space card `data` to `{}` on DB read whenever
+    an item stored a `data:image/*` cover longer than 2,000 chars (up to 12,000 chars), because `safeParseData` hydrated
+    rows without passing `targetBlock`. Added a round-trip regression test (`gateway/test/spaces-store-api.test.ts`).
+  - Improved `SpaceHtmlFrame` (`web/src/components/SpaceHtmlFrame.tsx`) height measurement (`documentElement.scrollHeight`,
+    child bottom bounds, `MutationObserver`, and post-data re-measure) so live HTML canvases expand cleanly without
+    spurious internal vertical scrollbars.
 - **Cross-platform Windows CI & workflow recorder hardening.**
   - Guarded `writePersonalProfile` (`gateway/src/personal-profile.ts`) and `saveSttApiKey` (`gateway/src/meetings.ts`)
     against non-directory `dataDir` targets on Windows, where `lstat` on a child of a regular file returns `ENOENT`

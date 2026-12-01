@@ -1285,6 +1285,7 @@ export const en = {
   'spaceChip.kind.schema': 'Space layout updated',
   'spaceChip.kind.item': 'Space record updated',
   'spaceChip.tainted': 'Outside-data turn',
+  'spaceChip.open': 'Open space',
   'spaces.title': 'Spaces',
   'spaces.new': 'New space',
   'spaces.empty': 'No spaces yet. Create a live declarative board (table, kanban, checklist, metrics, chart) with zero arbitrary JS.',

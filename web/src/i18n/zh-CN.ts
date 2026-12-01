@@ -1282,6 +1282,7 @@ export const zhCN: Record<MessageKey, string> = {
   'spaceChip.kind.schema': '空间布局已更新',
   'spaceChip.kind.item': '空间记录已更新',
   'spaceChip.tainted': '非手动触发 / 含外部数据',
+  'spaceChip.open': '打开空间',
   'spaces.title': '空间',
   'spaces.new': '新建空间',
   'spaces.empty': '还没有空间。可从模板创建一个声明式活看板（表格、看板、清单、指标、图表），零任意脚本。',
