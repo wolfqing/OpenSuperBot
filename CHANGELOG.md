@@ -7,6 +7,10 @@ names.
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-11-30
+
+Visual polish and stability patch release: redesigned Space cards, sandboxed HTML canvas templates, and in-chat `SpaceChip` with direct `#space=` navigation, plus fixes for base64 Space card cover round-trips, HTML canvas iframe auto-sizing, Windows CI paths, and workflow recorder capture races.
+
 ### Changed
 
 - **Space cards, HTML canvas templates, and in-chat `SpaceChip` visual redesign.**
