@@ -54,6 +54,16 @@ describe('buildSystemPrompt', () => {
   it('omits the standing-rules block when memory is empty', () => {
     expect(buildSystemPrompt(bot, 'soul', { memory: '   ' })).not.toContain('Standing rules')
   })
+
+  it('lists saved workflows and explains the safe routine trigger boundary', () => {
+    const prompt = buildSystemPrompt(bot, 'soul', {
+      workflows: [{ id: 'workflow-123', title: 'Submit a form' }],
+      routines: [{ id: 5, name: 'Morning form', human: 'every day at 09:00', enabled: true, workflowId: 'workflow-123' }],
+    })
+    expect(prompt).toContain('workflow-123 — Submit a form')
+    expect(prompt).toContain('runs saved workflow workflow-123')
+    expect(prompt).toContain('never uses standing approval rules')
+  })
 })
 
 describe('persona files', () => {

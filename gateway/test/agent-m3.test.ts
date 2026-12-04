@@ -135,6 +135,26 @@ describe('create_routine', () => {
     expect(messages.some((m) => m.kind === 'routine_created')).toBe(false)
     expect(toolResult(llm, 1)).toMatch(/not a valid cron/i)
   })
+
+  it('accepts a saved workflow id without instructions', async () => {
+    const { db, threadId, messages, events } = setup()
+    const llm = scriptedLLM([
+      toolTurn('create_routine', { name: 'Morning form', cron: '0 9 * * *', workflow_id: 'workflow-123' }),
+      textTurn,
+    ])
+    await runTurn({
+      db, llm, bot, soul: '', threadId, origin: 'operator',
+      onCreateRoutine: async (input) => ({
+        id: 4, name: input.name, cron: input.cron, human: 'every day at 09:00', webhook: false, mode: input.mode,
+        ...(input.workflowId ? { workflowId: input.workflowId } : {}),
+      }),
+    }, 'run the saved workflow every day', events)
+
+    expect(messages.find((message) => message.kind === 'routine_created')!.payload).toMatchObject({
+      routineId: 4, workflowId: 'workflow-123', name: 'Morning form',
+    })
+    expect(toolResult(llm, 1)).toContain('workflow-123')
+  })
 })
 
 describe('invisible seeds', () => {

@@ -305,7 +305,7 @@ const WORKFLOW_TOOLS: ToolDef[] = [
     function: {
       name: 'create_routine',
       description:
-        'Set up recurring work for yourself. Use cron when your operator says "every day", "each Monday", "from now on at 9". Use webhook when the work should start whenever another system calls in ("when a GitHub issue opens", "whenever the form is submitted"); your operator copies the webhook address from your computer panel. You may also propose one yourself when a task clearly repeats.',
+        'Set up recurring work for yourself. Use cron or webhook as the trigger. Give exactly one of instructions (for agent work), workflow_id, or workflow_title (to replay a saved browser workflow). Only use a workflow when your operator asks for it; workflow routines must use act mode and cannot take placeholder values. Use workflow_title only for an older workflow your operator named exactly; duplicate titles require workflow_id.',
       parameters: {
         type: 'object',
         properties: {
@@ -329,9 +329,17 @@ const WORKFLOW_TOOLS: ToolDef[] = [
             type: 'string',
             description: 'Optional active goal id (e.g. "goal-a1b2c3d4") this routine belongs to.',
           },
+          workflow_id: {
+            type: 'string',
+            description: 'ID of a saved browser workflow to replay when this routine fires. Use this instead of instructions; only act routines can replay workflows.',
+          },
+          workflow_title: {
+            type: 'string',
+            description: 'Exact title of an older saved workflow that is not in the prompt catalog. The gateway resolves it only when that title matches one workflow owned by this teammate.',
+          },
           instructions: { type: 'string', description: 'What to do each time it fires, written to yourself.' },
         },
-        required: ['name', 'instructions'],
+        required: ['name'],
       },
     },
   },

@@ -129,7 +129,10 @@ Present: ${group.members.join(', ')}, plus your operator.
   return charter ? `${base}\n\n## Team charter (team.md)\n\n${charter}` : base
 }
 
-export type PromptRoutine = { id: number; name: string; human: string; enabled: boolean; watch?: boolean; mode?: RoutineMode }
+export type PromptRoutine = {
+  id: number; name: string; human: string; enabled: boolean; watch?: boolean; mode?: RoutineMode; workflowId?: string
+}
+export type PromptWorkflow = { id: string; title: string }
 export type PromptConnector = { id: string; app: string; label: string; status: string }
 export type PromptMcpServer = {
   id: string
@@ -266,13 +269,22 @@ function routinesSection(routines: PromptRoutine[]): string {
       : r.mode === 'watch' || r.watch
         ? ' (watch: read-only, speaks up only when needed)'
         : ''
-    return `- #${r.id} ${r.name} — ${r.human}${modeTag}${r.enabled ? '' : ' (paused)'}`
+    return `- #${r.id} ${r.name} — ${r.human}${r.workflowId ? `; runs saved workflow ${r.workflowId}` : ''}${modeTag}${r.enabled ? '' : ' (paused)'}`
   })
   return `## Your routines
 
 ${lines.join('\n')}
 
 To stop one for good, call stop_routine with its id. Your operator can also pause, resume or run them from your computer panel.`
+}
+
+function workflowsSection(workflows: PromptWorkflow[]): string {
+  if (!workflows.length) return ''
+  const ordered = [...workflows].sort((a, b) => a.id.localeCompare(b.id))
+  const lines = ordered.map((workflow) => `- ${workflow.id} — ${workflow.title}`)
+  return `## Saved browser workflows\n\n${lines.join('\n')}\n\n`
+    + 'This catalog lists the newest 20 workflows. If your operator asks for an older workflow by its exact title, use workflow_title; if they do not name it exactly, ask them for the title. Duplicate titles require the ID. A workflow describes how to do browser steps. Only when your operator asks to schedule one, create an act routine with workflow_id or workflow_title instead of instructions. '
+    + 'Routines cannot provide runtime placeholder values, so choose only a workflow that does not require them. Scheduled replay keeps step approvals and never uses standing approval rules.'
 }
 
 export function goalsSection(goals: PromptGoal[]): string {
@@ -406,6 +418,7 @@ export function buildSystemPrompt(
     /** AGENTS.md：同事的操作手册，硬边界写在这里 */
     manual?: string
     routines?: PromptRoutine[]
+    workflows?: PromptWorkflow[]
     goals?: PromptGoal[]
     spaces?: PromptSpace[]
     connectors?: PromptConnector[]
@@ -449,6 +462,7 @@ export function buildSystemPrompt(
     connectorsSection(opts.connectors ?? []),
     mcpServersSection(opts.mcpServers ?? []),
     vaultSection(opts.vaultItems ?? []),
+    workflowsSection(opts.workflows ?? []),
     routinesSection(opts.routines ?? []),
     goalsSection(opts.goals ?? []),
     spacesSection(opts.spaces ?? []),

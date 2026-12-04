@@ -45,6 +45,7 @@ export type WorkflowTraceId = string & { readonly __brand: 'WorkflowTraceId' }
 export type SavedWorkflowTrace = { id: WorkflowTraceId; trace: WorkflowTrace }
 
 type WorkflowRow = { id: string; trace_json: string }
+export type WorkflowSummary = { id: string; title: string }
 
 const SAFE_ID = /^[a-zA-Z0-9._-]+$/
 const TRACE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
@@ -349,6 +350,30 @@ export function listWorkflowTraces(db: Db, botId: string): SavedWorkflowTrace[] 
     }
   }
   return out
+}
+
+/** Read only the small prompt-safe catalog; don't parse large trace JSON on every agent turn. */
+export function listWorkflowSummaries(db: Db, botId: string): WorkflowSummary[] {
+  validateBotId(botId)
+  const rows = db.prepare(
+    'SELECT id, title FROM workflows WHERE bot_id = ? ORDER BY created_at DESC, id DESC LIMIT 20',
+  ).all(botId) as { id: string; title: string }[]
+  return rows
+    .filter((row) => isWorkflowTraceId(row.id) && typeof row.title === 'string' && row.title.trim())
+    .map((row) => ({ id: row.id, title: row.title.slice(0, MAX_TITLE_LENGTH).replace(/[\u0000-\u001f\u007f]/g, ' ').trim() }))
+}
+
+/** Resolve an older prompt-hidden workflow by its exact title without parsing saved trace JSON. */
+export function findWorkflowSummariesByTitle(db: Db, botId: string, title: string): WorkflowSummary[] {
+  validateBotId(botId)
+  const normalized = title.trim()
+  if (!normalized || normalized.length > MAX_TITLE_LENGTH) return []
+  const rows = db.prepare(
+    'SELECT id, title FROM workflows WHERE bot_id = ? AND title = ? ORDER BY created_at DESC, id DESC LIMIT 2',
+  ).all(botId, normalized) as WorkflowSummary[]
+  return rows
+    .filter((row) => isWorkflowTraceId(row.id) && typeof row.title === 'string' && row.title.trim())
+    .map((row) => ({ id: row.id, title: row.title.slice(0, MAX_TITLE_LENGTH).replace(/[\u0000-\u001f\u007f]/g, ' ').trim() }))
 }
 
 export function readWorkflowTrace(db: Db, botId: string, id: string): WorkflowTrace | null {
