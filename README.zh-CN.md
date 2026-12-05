@@ -294,7 +294,7 @@ Build 驱动你本机的 `grok` 命令行——会话按项目分组，Markdown�
 
 ## 路线图
 
-- [ ] **teach-mode**——录一遍浏览器操作，存成一个同事能反复执行的 workflow，手动跑或由 routine 定时跑。类型化浏览器录制器、确定性回放与电脑面板可视化管理（见 [docs/workflows.md](docs/workflows.md)）已合入；页面漂移交棒 Agent 与例行任务接入跟进在 [#1](../../issues/1)
+- [x] **teach-mode**——录一遍浏览器操作，存成一个同事能反复执行的 workflow，可手动回放或由 `act` 例行任务（定时 cron、Webhook 或手动运行）触发；支持电脑面板可视化管理、凭证库动态绑定与页面漂移安全交棒 Agent（见 [docs/workflows.md](docs/workflows.md)；[#1](../../issues/1)）
 - [x] **不用 Docker 的电脑**（macOS 和 Linux）——每位同事独立的浏览器 profile 和文件夹，命令行默认关、打开后跑在
       系统沙箱里（v0.4.0）；Windows 上有浏览器和文件夹
 - [x] **带首次启动向导的桌面 App**（macOS 和 Linux）——试用不需要 Docker、Node 和终端，支持菜单栏/托盘常驻、开机自启与

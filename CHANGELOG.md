@@ -7,6 +7,18 @@ names.
 
 ## [Unreleased]
 
+### Added
+
+- **Routine-triggered saved workflows (schema v30, #42).** `act` routines can now link to a saved browser workflow owned
+  by the same teammate (`workflow_id` or unique exact `workflow_title` on `create_routine`, for workflows without
+  runtime placeholder `bindings`) and replay it on cron schedules, webhook deliveries, or manual runs while preserving
+  recorded step approvals, `outside-data` webhook payload fencing, standing-rule blocks, action-log trigger attribution,
+  computer-panel **Stop** controls, and `409` delete protection while referenced.
+
+### Changed
+
+- Routine minor and patch dependency updates across `desktop`, `gateway`, and `web` (#41).
+
 ### Security
 
 - **Transitive `tar` and `cross-spawn` overrides.** Pinned transitive `electron-builder` dependencies to `tar@^8.0.2`

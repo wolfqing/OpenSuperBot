@@ -1,8 +1,8 @@
 # Recorded workflow traces
 
 Recorded workflows can be recorded, reviewed, edited, saved, deleted, and replayed deterministically from each
-teammate's computer panel or through the gateway HTTP API. When a recorded target or expected URL drifts, replay hands
-the pinned page to a browser-only agent continuation; routine schedule triggers are not wired yet.
+teammate's computer panel, through the gateway HTTP API, or from an `act` routine (cron, webhook, or manual run). When
+a recorded target or expected URL drifts, replay hands the pinned page to a browser-only agent continuation.
 
 Recordings attach to the page already owned by the teammate's shared `BrowserSession`. They do not launch a second
 browser or replace its logged-in context. In local-computer mode, `showWindow()` and `hideWindow()` relaunch
@@ -58,9 +58,12 @@ GET /api/bots/{botId}/workflows/{workflowId}
 DELETE /api/bots/{botId}/workflows/{workflowId}
 ```
 
+Deleting a workflow that is still referenced by a routine returns `409` until that routine is deleted first.
+
 ## Replay a saved workflow
 
-Replay is operator-only and runs through the teammate's existing browser session. A workflow step with a placeholder
+Replay runs through the teammate's existing browser session, either directly (from the computer panel or HTTP API) or
+when an `act` routine linked to the workflow fires. A workflow step with a placeholder
 uses its key in `bindings`; a redacted field uses the one-based step name `step:N`. A step using
 `{ "kind": "vault", "itemId": "vault-xxxxxxxx", "field": "password" }` needs no runtime entry in `bindings` — the
 gateway resolves the credential (or live TOTP 2FA code) just-in-time on that step after verifying the teammate's Vault
@@ -116,6 +119,20 @@ the agent.
 The computer status response includes `workflowRecording` during capture, `workflowDraft` while review is pending, and
 `workflowRun` (without runtime `bindings`) while replay or drift handoff is active. An active workflow run or recording
 prevents idle computer cleanup until it finishes or is stopped.
+
+### Trigger from a routine
+
+In an operator-started turn, `create_routine` can link an `act` routine (cron, webhook, or both) to a saved workflow
+owned by the same teammate by passing `workflow_id` — or `workflow_title` when an older workflow outside the 20-item
+prompt catalog has a unique exact title — instead of `instructions`. Because routines run unattended without per-run
+operator input, a routine-linked workflow cannot require runtime placeholder or redacted `bindings` (literal values and
+`{ "kind": "vault" }` steps are supported).
+
+When a workflow routine fires (on schedule, via `POST /hooks/routines/{id}`, or manually via `POST /api/routines/{id}/run`),
+it runs through the same replay runner and page-drift handoff: recorded step approvals still hold for your decision,
+standing approval rules never auto-approve routine or webhook runs, webhook payloads remain fenced as *outside data* in
+the thread, action-log entries record the `routine` or `webhook` trigger, and the computer panel's workflow **Stop**
+control still cancels the active run.
 
 ## Trace format v1
 

@@ -357,9 +357,9 @@ official xAI product. [Download the latest release](https://github.com/wolfqing/
 
 ## Roadmap
 
-- [ ] **teach-mode** — record a browser demonstration once and keep it as a workflow the teammate can run again,
-      by hand or from a routine. Typed browser recording, deterministic replay, and computer-panel UI controls
-      ([docs/workflows.md](docs/workflows.md)) are in; agent drift fallback and routine integration are tracked in [#1](../../issues/1)
+- [x] **teach-mode** — record a browser demonstration once and keep it as a workflow the teammate can run again,
+      by hand or from an `act` routine (cron, webhook, or manual run), with computer-panel management, Credential Vault
+      bindings, and browser-only agent handoff on page drift ([docs/workflows.md](docs/workflows.md); [#1](../../issues/1))
 - [x] **Computers without Docker** on macOS and Linux — a browser profile and a folder per teammate, commands
       off by default and sandboxed when on (v0.4.0); on Windows, the browser and the folder
 - [x] **Desktop app with a first-run wizard** on macOS and Linux — no Docker, Node or terminal needed, menu bar /
