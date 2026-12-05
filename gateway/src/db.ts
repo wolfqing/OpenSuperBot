@@ -853,6 +853,13 @@ const MIGRATIONS: Migration[] = [
       db.exec(`ALTER TABLE bots ADD COLUMN desktop_ax_apps_json TEXT NOT NULL DEFAULT '[]';`)
     }
   },
+  // v30: scheduled routines may trigger a saved workflow instead of an agent instruction.
+  (db) => {
+    const have = new Set((db.pragma('table_info(routines)') as { name: string }[]).map((c) => c.name))
+    if (have.size > 0 && !have.has('workflow_id')) {
+      db.exec('ALTER TABLE routines ADD COLUMN workflow_id TEXT;')
+    }
+  },
 ]
 
 export const SCHEMA_VERSION = MIGRATIONS.length

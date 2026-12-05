@@ -375,10 +375,10 @@ describe('the per-teammate shell switch (schema v4)', () => {
   })
 })
 
-describe('the per-teammate native desktop accessibility config (schema v29)', () => {
+describe('schema v29 and v30 migrations', () => {
   it('migrates v28 databases to v29 and persists enabled + allowedApps safely', async () => {
     const { openDb, getBotDesktopAx, setBotDesktopAx, upsertBot, SCHEMA_VERSION, schemaVersion } = await import('../src/db.js')
-    expect(SCHEMA_VERSION).toBe(29)
+    expect(SCHEMA_VERSION).toBe(30)
 
     const path = join(mkdtempSync(join(tmpdir(), 'osb-v29-')), 'opensuperbot.db')
     const initial = openDb(path)
@@ -389,8 +389,8 @@ describe('the per-teammate native desktop accessibility config (schema v29)', ()
 
     const migrated: [number, number][] = []
     const db = openDb(path, { onMigrate: (from, to) => migrated.push([from, to]) })
-    expect(migrated).toEqual([[28, 29]])
-    expect(schemaVersion(db)).toBe(29)
+    expect(migrated).toEqual([[28, 30]])
+    expect(schemaVersion(db)).toBe(SCHEMA_VERSION)
 
     upsertBot(db, { id: 'alice', name: 'Alice', role: '', emoji: '', soul_path: '' })
     expect(getBotDesktopAx(db, 'alice')).toEqual({ enabled: false, allowedApps: [] })
@@ -408,6 +408,32 @@ describe('the per-teammate native desktop accessibility config (schema v29)', ()
     db.prepare('UPDATE bots SET desktop_ax_apps_json = ? WHERE id = ?').run('{not-json', 'alice')
     expect(getBotDesktopAx(db, 'alice')).toEqual({ enabled: false, allowedApps: [] })
 
+    db.close()
+  })
+})
+
+describe('routine workflow reference (schema v30)', () => {
+  it('adds workflow_id to an existing routine without changing its schedule or webhook key', async () => {
+    const { createRoutine } = await import('../src/routines.js')
+    const path = join(mkdtempSync(join(tmpdir(), 'osb-v30-')), 'opensuperbot.db')
+    const initial = openDb(path)
+    upsertBot(initial, { id: 'alice', name: 'Alice', role: '', emoji: '', soul_path: '' })
+    const routine = createRoutine(initial, {
+      botId: 'alice', name: 'Issue intake', cron: '', instructions: 'summarize new issues', webhook: true,
+    })
+    initial.exec('ALTER TABLE routines DROP COLUMN workflow_id;')
+    initial.pragma('user_version = 29')
+    initial.close()
+
+    const migrated: [number, number][] = []
+    const db = openDb(path, { onMigrate: (from, to) => migrated.push([from, to]) })
+    expect(migrated).toEqual([[29, 30]])
+    expect(schemaVersion(db)).toBe(30)
+    expect(db.prepare('SELECT name, cron, instructions, enabled, webhook_key, workflow_id FROM routines WHERE id = ?').get(routine.id))
+      .toMatchObject({
+        name: 'Issue intake', cron: '', instructions: 'summarize new issues', enabled: 1,
+        webhook_key: routine.webhook_key, workflow_id: null,
+      })
     db.close()
   })
 })

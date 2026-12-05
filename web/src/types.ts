@@ -305,6 +305,7 @@ export type RoutinePayload = {
   human: string
   webhook?: boolean
   mode?: RoutineMode
+  workflowId?: string
 }
 export type QuestionPayload = {
   question: string
@@ -336,6 +337,7 @@ export type ComputerRoutine = {
   human: string
   last_run_at: number | null
   enabled: number
+  workflow_id?: string | null
   /** 带密钥的 webhook 路径（以 / 开头）；没有 webhook 就是 null */
   webhook_path?: string | null
   /** 同一个密钥，单独给 GitHub 当 Secret 用来签名 */

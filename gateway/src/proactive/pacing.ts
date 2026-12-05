@@ -14,6 +14,7 @@ export const DEFAULT_DAILY_NON_URGENT_CAP = 5
 export const MAX_COALESCED_EVENTS = 10
 export const MAX_QUEUED_WEBHOOK_EVENTS = 50
 export const MAX_COALESCED_CHARS = 256 * 1024
+export const DEFAULT_WEBHOOK_BUSY_RETRY_MS = 1_000
 
 export type ProactivePacingOptions = {
   quietChatMs?: number
@@ -118,6 +119,7 @@ export type WebhookCoalescer = {
 
 type CoalesceBucket = {
   events: string[]
+  retryBatch: string[] | null
   timer: ReturnType<typeof setTimeout> | null
   readyWhenIdle: boolean
   inFlightFlush: Promise<void> | null
@@ -133,11 +135,12 @@ function formatCoalescedBatch(batch: string[]): string {
 
 export function createWebhookCoalescer(deps: {
   coalesceMs: number
+  busyRetryMs?: number
   isRoutineRunning: (routineId: number) => boolean
   onFlush: (
     routineId: number,
     combinedPayload: string,
-  ) => Promise<'ran' | 'skipped' | 'gone' | void> | 'ran' | 'skipped' | 'gone' | void
+  ) => Promise<'ran' | 'skipped' | 'busy' | 'gone' | void> | 'ran' | 'skipped' | 'busy' | 'gone' | void
 }): WebhookCoalescer {
   const buckets = new Map<number, CoalesceBucket>()
   let stopped = false
@@ -145,7 +148,7 @@ export function createWebhookCoalescer(deps: {
   function getBucket(routineId: number): CoalesceBucket {
     let bucket = buckets.get(routineId)
     if (!bucket) {
-      bucket = { events: [], timer: null, readyWhenIdle: false, inFlightFlush: null }
+      bucket = { events: [], retryBatch: null, timer: null, readyWhenIdle: false, inFlightFlush: null }
       buckets.set(routineId, bucket)
     }
     return bucket
@@ -188,7 +191,7 @@ export function createWebhookCoalescer(deps: {
     if (stopped) return
     const bucket = buckets.get(routineId)
     if (!bucket) return
-    if (bucket.events.length === 0) {
+    if (bucket.events.length === 0 && !bucket.retryBatch) {
       clearBucketTimer(bucket)
       if (!bucket.inFlightFlush) buckets.delete(routineId)
       return
@@ -200,14 +203,15 @@ export function createWebhookCoalescer(deps: {
     }
 
     clearBucketTimer(bucket)
-    const batch = popNextBatch(bucket)
+    const batch = bucket.retryBatch ?? popNextBatch(bucket)
+    bucket.retryBatch = null
     if (batch.length === 0) return
 
     bucket.readyWhenIdle = bucket.events.length > 0
     const combined = formatCoalescedBatch(batch)
 
     // Invoke deps.onFlush synchronously before awaiting so routinesInFlight is claimed without microtask race (I3.2)
-    let rawOutcome: Promise<'ran' | 'skipped' | 'gone' | void>
+    let rawOutcome: Promise<'ran' | 'skipped' | 'busy' | 'gone' | void>
     try {
       rawOutcome = Promise.resolve(deps.onFlush(routineId, combined))
     } catch {
@@ -217,20 +221,29 @@ export function createWebhookCoalescer(deps: {
     const flushTask = rawOutcome
       .then((outcome) => {
         if (stopped) return
+        if (outcome === 'busy') {
+          bucket.retryBatch = batch
+          bucket.readyWhenIdle = false
+          clearBucketTimer(bucket)
+          bucket.timer = setTimeout(() => {
+            bucket.timer = null
+            bucket.readyWhenIdle = true
+            tryFlush(routineId)
+          }, Math.max(0, deps.busyRetryMs ?? DEFAULT_WEBHOOK_BUSY_RETRY_MS))
+          bucket.timer.unref?.()
+          return
+        }
         if (outcome === 'skipped' && deps.isRoutineRunning(routineId)) {
           // Concurrent manual/cron run beat us to routinesInFlight: re-queue batch for idle retry without dropping!
-          const spaceLeft = Math.max(0, MAX_QUEUED_WEBHOOK_EVENTS - bucket.events.length)
-          if (spaceLeft > 0) {
-            bucket.events.unshift(...batch.slice(0, spaceLeft))
-          }
-          bucket.readyWhenIdle = bucket.events.length > 0
+          bucket.retryBatch = batch
+          bucket.readyWhenIdle = true
         }
       })
       .catch(() => {})
       .finally(() => {
         bucket.inFlightFlush = null
         if (stopped) return
-        if (bucket.events.length === 0 && !bucket.timer) {
+        if (bucket.events.length === 0 && !bucket.retryBatch && !bucket.timer) {
           buckets.delete(routineId)
           return
         }
@@ -271,7 +284,7 @@ export function createWebhookCoalescer(deps: {
       if (stopped) return
       const bucket = buckets.get(routineId)
       if (!bucket) return
-      if (bucket.readyWhenIdle && bucket.events.length > 0 && !bucket.inFlightFlush) {
+      if (bucket.readyWhenIdle && (bucket.retryBatch || bucket.events.length > 0) && !bucket.inFlightFlush) {
         tryFlush(routineId)
       }
     },
@@ -281,6 +294,7 @@ export function createWebhookCoalescer(deps: {
       if (!bucket) return
       clearBucketTimer(bucket)
       bucket.events.length = 0
+      bucket.retryBatch = null
       bucket.readyWhenIdle = false
       if (!bucket.inFlightFlush) buckets.delete(routineId)
     },
@@ -290,6 +304,7 @@ export function createWebhookCoalescer(deps: {
       for (const bucket of buckets.values()) {
         clearBucketTimer(bucket)
         bucket.events.length = 0
+        bucket.retryBatch = null
         bucket.readyWhenIdle = false
       }
       buckets.clear()

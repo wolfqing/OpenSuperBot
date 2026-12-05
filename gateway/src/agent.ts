@@ -85,6 +85,7 @@ import {
   type PromptRoutine,
   type PromptSpace,
   type PromptVaultItem,
+  type PromptWorkflow,
   type TimedMessage,
 } from './prompts.js'
 import { createRepeatGuard } from './loop-guard.js'
@@ -165,6 +166,7 @@ export type AgentDeps = {
   /** AGENTS.md：操作手册（硬边界在这里） */
   manual?: string
   routines?: PromptRoutine[]
+  workflows?: PromptWorkflow[]
   /**
    * 命中操作者的规则、且这一回合认规则时带回 rule：这次直接放行，bot 当场接着干。
    * rulesAllowed=false 时网关不放行；有规则本来能放行的话回 ruleHeld，chip 上告诉人为什么还是问了。
@@ -212,7 +214,9 @@ export type AgentDeps = {
     mode: RoutineMode
     surface?: RoutineSurface
     goalId?: string
-  }) => Promise<{ id: number; name: string; cron: string; human: string; webhook: boolean; mode: RoutineMode }>
+    workflowTitle?: string
+    workflowId?: string
+  }) => Promise<{ id: number; name: string; cron: string; human: string; webhook: boolean; mode: RoutineMode; workflowId?: string; workflowTitle?: string }>
   onStopRoutine?: (id: number) => Promise<{ ok: boolean; name?: string; reason?: string }>
   hop?: number
   group?: { title: string; members: string[]; teamCharter?: string; canPass?: boolean }
@@ -592,6 +596,7 @@ export async function runTurn(
         canRelay,
         manual: deps.manual,
         routines: deps.routines,
+        workflows: deps.workflows,
         goals: deps.goals,
         spaces: deps.spaces,
         connectors: deps.connectors,
@@ -2600,10 +2605,18 @@ async function execWorkflowTool(
       const surface = args.surface !== undefined ? normalizeSurface(args.surface, mode) : undefined
       const goalId = typeof args.goal_id === 'string' && args.goal_id.trim() ? args.goal_id.trim() : undefined
       const instructions = String(args.instructions ?? '').trim()
-      if (!routineName || !instructions) return 'create_routine needs "name" and "instructions".'
+      const workflowId = typeof args.workflow_id === 'string' && args.workflow_id.trim() ? args.workflow_id.trim() : undefined
+      const workflowTitle = typeof args.workflow_title === 'string' && args.workflow_title.trim() ? args.workflow_title.trim() : undefined
+      const workSelectors = [Boolean(instructions), Boolean(workflowId), Boolean(workflowTitle)].filter(Boolean).length
+      if (!routineName || workSelectors !== 1) {
+        return 'create_routine needs a "name" and exactly one of "instructions", "workflow_id", or "workflow_title".'
+      }
       if (!cron && !webhook) return 'create_routine needs a "cron" schedule, "webhook": true, or both.'
+      if ((workflowId || workflowTitle) && mode !== 'act') return 'Saved workflows can only be used with an act routine.'
       const routine = await deps.onCreateRoutine({
         name: routineName, cron, instructions, webhook, mode, ...(surface ? { surface } : {}), ...(goalId ? { goalId } : {}),
+        ...(workflowId ? { workflowId } : {}),
+        ...(workflowTitle ? { workflowTitle } : {}),
       })
       // webhook 的密钥只在操作者的电脑面板里出现，不进线程、也就不进模型的上下文
       events.onMessage(insertMessage(deps.db, {
@@ -2611,8 +2624,13 @@ async function execWorkflowTool(
         payload: {
           routineId: routine.id, name: routine.name, cron: routine.cron, human: routine.human, webhook: routine.webhook,
           mode: routine.mode,
+          ...(routine.workflowId ? { workflowId: routine.workflowId } : {}),
         },
       }))
+      if (routine.workflowId) {
+        return `Routine "${routine.name}" will run saved workflow ${routine.workflowId} (${routine.human}).`
+          + (routine.webhook ? ' Your operator copies its webhook address from your computer panel.' : '')
+      }
       return `Routine "${routine.name}" ${routine.cron ? 'scheduled' : 'set up'} (${routine.human}).`
         + (routine.webhook ? ' Your operator copies its webhook address from your computer panel.' : '')
     }
