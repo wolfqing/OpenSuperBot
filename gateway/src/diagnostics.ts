@@ -70,6 +70,9 @@ const CONTENT_BEARING_TOOLS = new Set([
   'wiki_upsert',
   'wiki_patch',
   'space_upsert_item',
+  'desktop_click',
+  'desktop_type',
+  'desktop_inspect_app',
 ])
 
 const SENSITIVE_KEY_BODY = '(?:[\\w.-]*?(?:api[_-]?key|access[_-]?key|secret[_-]?key|private[_-]?key|webhook[_-]?key|signing[_-]?key|encryption[_-]?key|master[_-]?key|[_-]token|Token|secret|password|passwd|passphrase)|token)'

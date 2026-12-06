@@ -32,6 +32,37 @@ describe('Thread', () => {
     expect(screen.getByText('Done.')).toBeInTheDocument()
   })
 
+  it('opens a valid Space link in the current window and leaves other fragments as text', () => {
+    const message: Message = {
+      id: 4, thread_id: 'dm:researcher', sender: 'researcher', kind: 'text', payload: null, created_at: 4,
+      content: '[NBA Space](#space=space-0123abcd) [Other fragment](#thread=dm:other)',
+    }
+    render(<Thread conversation={dm} roster={roster} messages={[message]} thinking={false} onSend={() => {}} onDecide={() => {}} />)
+    const anchor = screen.getByRole('link', { name: 'NBA Space' })
+    expect(anchor).toHaveAttribute('href', '#space=space-0123abcd')
+    expect(anchor).not.toHaveAttribute('target')
+    expect(screen.queryByRole('link', { name: 'Other fragment' })).toBeNull()
+  })
+
+  it('renders space_updated chips with a safe #space open link only for valid space IDs', () => {
+    const spaceMsgs: Message[] = [
+      {
+        id: 5, thread_id: 'dm:researcher', sender: 'researcher', kind: 'space_updated', content: '', created_at: 5,
+        payload: { spaceId: 'space-0123abcd', spaceTitle: 'NBA Scoreboard', kind: 'space', summary: 'Created 4 games.', diff: '', by: 'bot' },
+      },
+      {
+        id: 6, thread_id: 'dm:researcher', sender: 'researcher', kind: 'space_updated', content: '', created_at: 6,
+        payload: { spaceId: 'javascript:alert(1)', spaceTitle: 'Bad Space', kind: 'space', summary: 'Unsafe ID', diff: '', by: 'bot' },
+      },
+    ]
+    render(<Thread conversation={dm} roster={roster} messages={spaceMsgs} thinking={false} onSend={() => {}} onDecide={() => {}} />)
+    const openLinks = screen.getAllByRole('link', { name: 'Open space' })
+    expect(openLinks).toHaveLength(1)
+    expect(openLinks[0]).toHaveAttribute('href', '#space=space-0123abcd')
+    expect(screen.getByText('NBA Scoreboard')).toBeInTheDocument()
+    expect(screen.getByText('Bad Space')).toBeInTheDocument()
+  })
+
   it('shows a file the operator sent under its name, and says so once it was removed', () => {
     const withFiles: Message[] = [...messages, {
       id: 4, thread_id: 'dm:researcher', sender: 'user', kind: 'attachment', content: '', created_at: 4,

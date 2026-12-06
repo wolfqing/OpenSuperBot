@@ -33,6 +33,10 @@ export type BotRow = {
   soul_path: string
   /** 本机电脑上允许跑命令（1）；容器电脑不看这个字段 */
   shell_enabled?: number
+  /** 本机模式下是否启用原生桌面无障碍控制（1）；默认关闭 */
+  desktop_ax_enabled?: number
+  /** 允许操作的应用名称白名单 JSON 数组字符串（默认 '[]'） */
+  desktop_ax_apps_json?: string
   /** 这位同事用哪个模型连接；NULL = 默认连接 */
   llm_connection?: string | null
   /** 在那个连接上换用的模型；NULL = 连接自己的默认模型 */
@@ -838,7 +842,25 @@ const MIGRATIONS: Migration[] = [
       );
     `)
   },
-  // v29：本机通讯渠道（iMessage / WhatsApp / Telegram）账号配置、按同事读写授权与消息去重表
+  // v29：本机模式显式 Opt-in 原生桌面无障碍控制开关与应用白名单
+  (db) => {
+    const have = new Set((db.pragma('table_info(bots)') as { name: string }[]).map((c) => c.name))
+    if (have.size === 0) return
+    if (!have.has('desktop_ax_enabled')) {
+      db.exec(`ALTER TABLE bots ADD COLUMN desktop_ax_enabled INTEGER NOT NULL DEFAULT 0;`)
+    }
+    if (!have.has('desktop_ax_apps_json')) {
+      db.exec(`ALTER TABLE bots ADD COLUMN desktop_ax_apps_json TEXT NOT NULL DEFAULT '[]';`)
+    }
+  },
+  // v30: scheduled routines may trigger a saved workflow instead of an agent instruction.
+  (db) => {
+    const have = new Set((db.pragma('table_info(routines)') as { name: string }[]).map((c) => c.name))
+    if (have.size > 0 && !have.has('workflow_id')) {
+      db.exec('ALTER TABLE routines ADD COLUMN workflow_id TEXT;')
+    }
+  },
+  // v31：本机通讯渠道（iMessage / WhatsApp / Telegram）账号配置、按同事读写授权与消息去重表
   (db) => {
     db.exec(`
       CREATE TABLE IF NOT EXISTS channel_accounts (
@@ -857,7 +879,7 @@ const MIGRATIONS: Migration[] = [
       CREATE TABLE IF NOT EXISTS bot_channels (
         bot_id TEXT NOT NULL,
         channel_id TEXT NOT NULL,
-        can_read INTEGER NOT NULL DEFAULT 1,
+        can_read INTEGER NOT NULL DEFAULT 0,
         can_send INTEGER NOT NULL DEFAULT 0,
         created_at INTEGER NOT NULL,
         PRIMARY KEY (bot_id, channel_id),
@@ -976,6 +998,49 @@ export function setBotShell(db: Db, botId: string, enabled: boolean): boolean {
 export function botShellEnabled(db: Db, botId: string): boolean {
   const row = db.prepare('SELECT shell_enabled FROM bots WHERE id = ?').get(botId) as { shell_enabled: number } | undefined
   return row?.shell_enabled === 1
+}
+
+/** 本机模式显式 Opt-in 原生桌面无障碍控制状态与应用白名单（安全解析 JSON 数组）。 */
+export function getBotDesktopAx(db: Db, botId: string): { enabled: boolean; allowedApps: string[] } {
+  const row = db
+    .prepare('SELECT desktop_ax_enabled, desktop_ax_apps_json FROM bots WHERE id = ?')
+    .get(botId) as { desktop_ax_enabled?: number; desktop_ax_apps_json?: string } | undefined
+  if (!row) return { enabled: false, allowedApps: [] }
+  let allowedApps: string[] = []
+  if (typeof row.desktop_ax_apps_json === 'string' && row.desktop_ax_apps_json.trim()) {
+    try {
+      const parsed = JSON.parse(row.desktop_ax_apps_json) as unknown
+      if (Array.isArray(parsed)) {
+        allowedApps = parsed.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+      }
+    } catch {
+      allowedApps = []
+    }
+  }
+  return { enabled: row.desktop_ax_enabled === 1, allowedApps }
+}
+
+/** 更新某同事的原生桌面无障碍控制开关与/或白名单；不存在的同事返回 false。 */
+export function setBotDesktopAx(
+  db: Db,
+  botId: string,
+  patch: { enabled?: boolean; allowedApps?: string[] },
+): boolean {
+  const sets: string[] = []
+  const params: unknown[] = []
+  if (patch.enabled !== undefined) {
+    sets.push('desktop_ax_enabled = ?')
+    params.push(patch.enabled ? 1 : 0)
+  }
+  if (patch.allowedApps !== undefined) {
+    sets.push('desktop_ax_apps_json = ?')
+    params.push(JSON.stringify(patch.allowedApps))
+  }
+  if (sets.length === 0) {
+    return Boolean(db.prepare('SELECT 1 FROM bots WHERE id = ?').get(botId))
+  }
+  params.push(botId)
+  return db.prepare(`UPDATE bots SET ${sets.join(', ')} WHERE id = ?`).run(...params).changes > 0
 }
 
 export function ensureDmThread(db: Db, botId: string): string {

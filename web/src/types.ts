@@ -12,6 +12,38 @@ export type BlockReason =
 /** 这台机器为什么没有沙箱 */
 export type SandboxMissing = 'install_bwrap' | 'userns_blocked' | 'no_sandbox_exec' | 'unsupported_os'
 
+export type DesktopAxWhyCode =
+  | 'platform_unsupported'
+  | 'mac_accessibility_permission_required'
+  | 'windows_read_only'
+  | 'container_mode'
+
+export type DesktopAxBlockCategory =
+  | 'personal_browser'
+  | 'password_manager'
+  | 'terminal_or_system'
+  | 'self_app'
+
+export type DesktopAxView = {
+  enabled: boolean
+  available: boolean
+  writeSupported: boolean
+  platform: string
+  whyCode: DesktopAxWhyCode | null
+  allowedApps: string[]
+  focusState: 'idle' | 'active' | 'yielded'
+  activeApp: string | null
+  lastYieldedAt: number | null
+}
+
+export type DesktopAxRunningApp = {
+  name: string
+  bundleId: string | null
+  blocked: boolean
+  blockCategory: DesktopAxBlockCategory | null
+  frontmost: boolean
+}
+
 /** 网关替同事说的固定话（kind 还是 text，content 是英文；有这个 payload 就按语言重说） */
 export type NoticePayload =
   | { notice: 'stopped' }
@@ -288,6 +320,7 @@ export type RoutinePayload = {
   human: string
   webhook?: boolean
   mode?: RoutineMode
+  workflowId?: string
 }
 export type QuestionPayload = {
   question: string
@@ -319,6 +352,7 @@ export type ComputerRoutine = {
   human: string
   last_run_at: number | null
   enabled: number
+  workflow_id?: string | null
   /** 带密钥的 webhook 路径（以 / 开头）；没有 webhook 就是 null */
   webhook_path?: string | null
   /** 同一个密钥，单独给 GitHub 当 Secret 用来签名 */
@@ -406,6 +440,8 @@ export type ComputerInfo = {
   window?: boolean
   /** 命令行：开没开、这台机器有没有沙箱可用（没有就说明为什么） */
   shell?: { enabled: boolean; available: boolean; why?: string; whyCode?: SandboxMissing }
+  /** 原生桌面无障碍控制（仅本机模式） */
+  desktopAx?: DesktopAxView
   error?: string
   /** 认得出的故障（Docker 没开、镜像没建……）带代码，界面按语言说；认不出的只有 error 原文 */
   errorCode?: string
@@ -541,6 +577,8 @@ export type GatewayEvent =
   | { type: 'background_task_changed'; botId: string; task: BackgroundTaskView }
   | { type: 'dispatch_plan_changed'; threadId: string; plan: DispatchPlanView }
   | { type: 'team_charter_changed'; threadId: string }
+  | { type: 'profile_changed'; updatedAt: number | null }
+  | { type: 'desktop_ax_status'; botId: string; focusState: 'idle' | 'active' | 'yielded'; activeApp: string | null; lastYieldedAt: number | null }
 
 export type ServerEvent = GatewayEvent
 
@@ -1318,7 +1356,7 @@ export type UpdateSpacePatch = {
   grants?: SpaceGrant[]
 }
 
-export type WikiKind = 'contact' | 'client' | 'project' | 'topic'
+export type WikiKind = 'contact' | 'client' | 'project' | 'topic' | 'session'
 
 export type WikiPageSummary = {
   id: string
@@ -1590,4 +1628,210 @@ export type TeamCharterView = {
   threadId: string
   content: string
   updatedAt: number | null
+}
+
+export type PersonalProfileSnapshot = {
+  content: string
+  updatedAt: number | null
+  maxChars: number
+}
+
+export type PersonalProfileSuggestion = {
+  draft: string
+  changes: string[]
+  hasChanges: boolean
+  sampledMessages: number
+}
+
+export type HardwareMemoryKind = 'unified' | 'discrete_gpu' | 'cpu_only'
+
+export type HardwareGpuVendor = 'apple' | 'nvidia' | 'amd' | 'unknown'
+
+export type HardwareTier =
+  | 'cloud_recommended'
+  | 'entry'
+  | 'balanced'
+  | 'high'
+  | 'workstation'
+
+export type HardwareSummary = {
+  platform: string
+  arch: string
+  cpuModel: string
+  cpuCores: number
+  totalRamGiB: number
+  memoryKind: HardwareMemoryKind
+  effectiveVramGiB: number | null
+  gpus: Array<{
+    name: string
+    vendor: HardwareGpuVendor
+    vramGiB: number | null
+    unified: boolean
+  }>
+}
+
+export type OllamaInstalledModel = {
+  name: string
+  sizeBytes: number | null
+  parameterSize: string | null
+  quantization: string | null
+  family: string | null
+}
+
+export type OllamaProbeStatus = 'running' | 'unreachable' | 'remote_skipped'
+
+export type OllamaProbeResult = {
+  status: OllamaProbeStatus
+  origin: string | null
+  version: string | null
+  versionWarning: 'upgrade_for_vision_tools' | null
+  installedModels: OllamaInstalledModel[]
+}
+
+export type RecommendedModelRole = 'primary' | 'vision' | 'fast' | 'quality'
+
+export type RecommendedModelReasonCode =
+  | 'balanced_vision_tools'
+  | 'lightweight_fallback'
+  | 'entry_text_tools'
+  | 'fast_text_tools'
+  | 'strong_text_tools'
+  | 'fast_moe_tools'
+  | 'flagship_local_tools'
+
+export type RecommendedLocalModel = {
+  id: string
+  role: RecommendedModelRole
+  vision: boolean
+  approxSizeGiB: number
+  installed: boolean
+  installedName: string | null
+  pullCommand: string
+  reasonCode: RecommendedModelReasonCode
+}
+
+export type HardwareRecommendation = {
+  tier: HardwareTier
+  preferCloud: boolean
+  recommendedConcurrency: number
+  primaryModelId: string
+  models: RecommendedLocalModel[]
+}
+
+export type HardwareAutopilotReport = {
+  detectedAt: string
+  hardware: HardwareSummary
+  ollama: OllamaProbeResult
+  recommendation: HardwareRecommendation
+  localLlm: {
+    currentConcurrency: number
+    locked: boolean
+  }
+}
+
+export type MeetingSttConnectionOption = {
+  id: string
+  name: string
+  provider: string
+  baseURL: string
+  isDefault: boolean
+  hasKey: boolean
+}
+
+export type MeetingSttConfigView = {
+  baseURL: string
+  model: string
+  key: { set: boolean; masked: string; source: 'env' | 'file' | 'none' }
+  locked: Array<'baseURL' | 'model' | 'apiKey'>
+  configured: boolean
+}
+
+export type LocalWhisperCapability = {
+  available: boolean
+  engine: 'whisper-cli' | 'whisper' | null
+  model: string | null
+  hasFfmpeg: boolean
+  needsModelPath: boolean
+}
+
+export type MeetingCapabilities = {
+  demoMode: boolean
+  maxAudioBytes: number
+  maxTextChars: number
+  stt: MeetingSttConfigView
+  reusableConnections: MeetingSttConnectionOption[]
+  localCli: LocalWhisperCapability
+}
+
+export type MeetingTranscribeRequest =
+  | { mode: 'text'; text: string; format?: 'txt' | 'srt' | 'vtt' }
+  | {
+      mode: 'api'
+      audioBase64: string
+      filename?: string
+      mimeType?: string
+      language?: string
+      source?: 'stt' | 'connection'
+      connectionId?: string
+    }
+  | {
+      mode: 'local_cli'
+      audioBase64: string
+      filename?: string
+      mimeType?: string
+      language?: string
+    }
+
+export type MeetingTranscribeResult = {
+  transcript: string
+  engine: 'text' | 'api' | 'whisper-cli' | 'whisper'
+  format: string
+  charCount: number
+  truncated: boolean
+}
+
+export type MeetingDraftTodo = {
+  title: string
+  detail: string
+  ownerHint: string
+  dueHint: string
+  duplicateOfExisting: boolean
+}
+
+export type MeetingSummaryDraft = {
+  title: string
+  meetingDate: string
+  summary: string
+  participants: string[]
+  tags: string[]
+  keyPoints: string[]
+  decisions: string[]
+  openItems: string[]
+  todos: MeetingDraftTodo[]
+  transcriptTruncated: boolean
+}
+
+export type MeetingCommitTodoInput = {
+  title: string
+  detail?: string
+  ownerBotId?: string | null
+}
+
+export type MeetingCommitInput = {
+  title: string
+  meetingDate?: string
+  summary?: string
+  participants?: string[]
+  tags?: string[]
+  keyPoints?: string[]
+  decisions?: string[]
+  openItems?: string[]
+  transcript?: string
+  todos?: MeetingCommitTodoInput[]
+}
+
+export type MeetingCommitResult = {
+  page: WikiPageDetail
+  todosCreated: TodoItem[]
+  todosSkippedDuplicate: number
 }

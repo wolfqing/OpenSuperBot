@@ -15,6 +15,7 @@ const SPACE_DESIGN_BODY = `# Declarative Space Design Playbook
 Use this playbook before calling \`manage_space(action="create")\` or \`manage_space(action="set_schema")\` so every Space looks like an intentional, publication-grade workspace — never a raw dump of unstyled tables.
 
 ## 1. Choose the output before drawing the layout
+- For NBA schedules, scores or standings, use create_nba_space with the operator's dates, time zone and counts. It reads public data and saves matchup cards and Eastern/Western Conference standings. Return the Space link from the tool.
 - Competitor monitoring: start from the \`radar\` template. Use the same competitor items for the native cards and the filterable canvas.
 - Sports fixtures or scores: start from the \`scoreboard\` template. Use one item per game in \`games\`, with \`awayTeam\`, \`homeTeam\`, separate \`awayLogo\` / \`homeLogo\` image URLs, ISO \`startsAt\` with a timezone, and numeric \`awayScore\` / \`homeScore\` only when scores are known. Use \`scheduled\`, \`live\` or \`final\` status and a verified source URL. Store standings separately in \`standings\` with a real logo, conference, rank, wins and losses. Leave unconfirmed results empty.
 - Visual collections: use a populated \`cards\` block, with an image when it helps identify the item and a summary and source on every record where available.

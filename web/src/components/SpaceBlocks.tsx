@@ -3,7 +3,7 @@ import { useT } from '../i18n'
 import type { SpaceAccent, SpaceActionDef, SpaceBlock, SpaceItem, SpaceItemData } from '../types'
 import { BotAvatar } from './BotAvatar'
 import type { Roster } from './ConnectorsDialog'
-import { ExternalLinkIcon, PlusIcon, XIcon } from './Icons'
+import { ExternalLinkIcon, PencilIcon, PlusIcon, XIcon } from './Icons'
 import { Markdown } from './Markdown'
 import { SpaceHtmlFrame } from './SpaceHtmlFrame'
 
@@ -104,19 +104,32 @@ export type SpaceBlockCallbacks = {
   onUploadAsset?: (file: File) => Promise<string>
 }
 
+function humanizeSpecKey(raw: string): string {
+  const spaced = raw
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/[_-]+/g, ' ')
+    .trim()
+  if (!spaced) return raw
+  return spaced.replace(/\b[a-z]/g, (c) => c.toUpperCase())
+}
+
 function BlockShell({
   block,
   right,
   variant,
+  className,
   children,
 }: {
   block: SpaceBlock
   right?: ReactNode
   variant?: 'default' | 'callout'
+  className?: string
   children: ReactNode
 }) {
   return (
-    <section className={`space-block ${spanClass(block)}${variant === 'callout' ? ' space-block-callout' : ''}`}>
+    <section
+      className={`space-block ${spanClass(block)}${variant === 'callout' ? ' space-block-callout' : ''}${className ? ` ${className}` : ''}`}
+    >
       <div className="space-block-head">
         <div className="space-block-heading">
           <h4 className="space-block-title">{block.title}</h4>
@@ -1068,7 +1081,7 @@ function ChartBlockView({
 
 const RESERVED_CARD_KEYS = new Set(['image', 'eyebrow', 'subtitle', 'badge', 'summary', 'metric', 'metricLabel', 'tags', 'url', 'urlLabel'])
 const MATCH_FIELDS = ['awayTeam', 'homeTeam', 'awayLogo', 'homeLogo', 'awayScore', 'homeScore', 'startsAt'] as const
-const MATCH_CARD_KEYS = new Set([...MATCH_FIELDS, 'awayRecord', 'homeRecord'])
+const MATCH_CARD_KEYS = new Set([...MATCH_FIELDS, 'awayRecord', 'homeRecord', 'timeZone'])
 const MATCH_STATUSES = ['scheduled', 'live', 'final'] as const
 type MatchStatus = typeof MATCH_STATUSES[number]
 type MatchDraft = Record<typeof MATCH_FIELDS[number], string>
@@ -1086,45 +1099,63 @@ function localDateInput(value: unknown): string {
   return new Date(date.getTime() - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 16)
 }
 
+function formatMatchTime(date: Date, locale: string | undefined, value: unknown): string {
+  if (typeof value === 'string' && value) {
+    try {
+      return new Intl.DateTimeFormat(locale, {
+        timeZone: value, month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZoneName: 'short',
+      }).format(date)
+    } catch { /* An older record may contain an invalid time zone. */ }
+  }
+  return new Intl.DateTimeFormat(locale, { dateStyle: 'medium', timeStyle: 'short' }).format(date)
+}
+
 function CardLogo({ name, source }: { name: string; source: unknown }) {
   const [broken, setBroken] = useState('')
   const url = typeof source === 'string' && isSafeImageUrl(source) ? source.trim() : ''
+  const showImg = Boolean(url && url !== broken)
   return (
-    <span className="space-card-logo" aria-hidden="true">
-      {url && url !== broken ? (
-        <img src={url} alt="" loading="lazy" referrerPolicy="no-referrer" onError={() => setBroken(url)} />
+    <span className={`space-card-logo${showImg ? ' has-img' : ''}`} aria-hidden="true">
+      {showImg ? (
+        <img src={url} alt="" referrerPolicy="no-referrer" onError={() => setBroken(url)} />
       ) : name.slice(0, 2).toUpperCase()}
     </span>
   )
 }
 
 function MatchupCard({ item }: { item: SpaceItem }) {
-  const t = useT()
+  const away = numericValue(item, 'awayScore')
+  const home = numericValue(item, 'homeScore')
+  const hasScore = away !== null && home !== null
+  const awayWins = hasScore && away > home
+  const homeWins = hasScore && home > away
   const team = (side: 'away' | 'home') => {
     const name = String(item.data[`${side}Team`] || '—')
     const record = item.data[`${side}Record`]
+    const outcomeClass = side === 'away'
+      ? (awayWins ? ' is-winner' : homeWins ? ' is-loser' : '')
+      : (homeWins ? ' is-winner' : awayWins ? ' is-loser' : '')
     return (
-      <div className="space-match-team">
+      <div className={`space-match-team${outcomeClass}`}>
         <CardLogo name={name} source={item.data[`${side}Logo`]} />
-        <strong>{name}</strong>
-        {record ? <small>{record}</small> : null}
+        <strong className="space-match-team-name">{name}</strong>
+        {record ? <small>{String(record)}</small> : null}
       </div>
     )
   }
-  const away = numericValue(item, 'awayScore')
-  const home = numericValue(item, 'homeScore')
-  const start = dateValue(item.data.startsAt)
+  const leadClass = awayWins ? ' lead-away' : homeWins ? ' lead-home' : ''
   return (
-    <>
-      {start ? <time className="space-match-time" dateTime={start.toISOString()}>
-        {new Intl.DateTimeFormat(t.locale, { dateStyle: 'medium', timeStyle: 'short' }).format(start)}
-      </time> : null}
-      <div className="space-matchup">
-        {team('away')}
-        <strong className="space-match-score">{away !== null && home !== null ? `${away} : ${home}` : 'VS'}</strong>
-        {team('home')}
+    <div className={`space-matchup${item.status === 'live' ? ' is-live' : ''}${leadClass}`}>
+      {team('away')}
+      <div className="space-match-center">
+        {hasScore ? (
+          <strong className={`space-match-score${leadClass}`}>{`${away} : ${home}`}</strong>
+        ) : (
+          <strong className="space-match-score is-vs">VS</strong>
+        )}
       </div>
-    </>
+      {team('home')}
+    </div>
   )
 }
 
@@ -1214,6 +1245,7 @@ function CardsBlockView({
   return (
     <BlockShell
       block={block}
+      className="space-block-cards"
       right={
         <button
           type="button"
@@ -1370,12 +1402,43 @@ function CardsBlockView({
             const extraSpecs = Object.entries(item.data)
               .filter(([k, v]) => !RESERVED_CARD_KEYS.has(k) && (!matchup || !MATCH_CARD_KEYS.has(k)) && v !== null && v !== undefined && String(v).trim() !== '')
               .slice(0, 4)
+            const matchStart = matchup ? dateValue(item.data.startsAt) : null
+            const matchState: MatchStatus = MATCH_STATUSES.find((status) => status === item.status) ?? 'scheduled'
+            const hasCover = Boolean(img && !competitor && !matchup)
+            const cardActions = (
+              <div className="space-card-actions">
+                <button
+                  type="button"
+                  className="space-card-act-btn"
+                  aria-label={t('spaces.cards.editCard')}
+                  title={t('spaces.cards.editCard')}
+                  disabled={cb.busy}
+                  onClick={() => openEditor(item)}
+                >
+                  <PencilIcon size={12} />
+                </button>
+                <button
+                  type="button"
+                  className="space-card-act-btn is-danger"
+                  aria-label={t('spaces.itemDelete')}
+                  title={t('spaces.itemDelete')}
+                  disabled={cb.busy}
+                  onClick={() => void cb.onDeleteItem(item.id)}
+                >
+                  <XIcon size={12} />
+                </button>
+              </div>
+            )
 
             return (
-              <article className={`space-visual-card${competitor ? ' space-radar-card' : ''}`} key={item.id}>
-                {img && !competitor && !matchup ? (
+              <article
+                className={`space-visual-card${competitor ? ' space-radar-card' : ''}${matchup ? ` space-match-card status-${matchState}` : ''}${!hasCover && !competitor && !matchup ? ' is-text-card' : ''}`}
+                key={item.id}
+              >
+                {hasCover ? (
                   <div className={`space-card-cover aspect-${aspect}`}>
                     <img src={img} alt={item.title} loading="lazy" referrerPolicy="no-referrer" />
+                    <div className="space-card-cover-scrim" aria-hidden="true" />
                     {cardBadge ? (
                       <span className={`space-semantic-badge tone-${badgeTone(cardBadge)} space-card-cover-badge`}>
                         {cardBadge}
@@ -1384,41 +1447,63 @@ function CardsBlockView({
                   </div>
                 ) : null}
                 <div className="space-card-body">
-                  <div className="space-card-head">
-                    {competitor ? <CardLogo name={item.title} source={item.data.image} /> : null}
-                    <div className="space-card-titles">
-                      {cardEyebrow ? <span className="space-card-eyebrow">{cardEyebrow}</span> : null}
-                      <h5 className="space-card-title">{item.title}</h5>
-                    </div>
-                    <div className="space-card-head-right">
-                      {(!img || competitor || matchup) && cardBadge ? (
-                        <span className={`space-semantic-badge tone-${badgeTone(cardBadge)}`}>{cardBadge}</span>
-                      ) : matchup ? (
-                        <span className={`space-semantic-badge tone-${item.status === 'final' ? 'emerald' : item.status === 'live' ? 'amber' : 'slate'}`}>
-                          {t(`spaces.matchup.status.${MATCH_STATUSES.find((status) => status === item.status) ?? 'scheduled'}`)}
-                        </span>
-                      ) : null}
-                      <button type="button" className="vault-small-btn" disabled={cb.busy} onClick={() => openEditor(item)}>
-                        {t('spaces.cards.editCard')}
-                      </button>
-                      <button
-                        type="button"
-                        className="goal-icon-btn space-row-delete"
-                        aria-label={t('spaces.itemDelete')}
-                        disabled={cb.busy}
-                        onClick={() => void cb.onDeleteItem(item.id)}
-                      >
-                        <XIcon size={12} />
-                      </button>
-                    </div>
-                  </div>
+                  {matchup ? (
+                    <>
+                      <h5 className="sr-only">{item.title}</h5>
+                      <div className="space-card-topbar">
+                        <div className="space-card-topbar-left">
+                          {cardBadge ? (
+                            <span className={`space-semantic-badge tone-${badgeTone(cardBadge)}`}>{cardBadge}</span>
+                          ) : (
+                            <span className={`space-semantic-badge tone-${matchState === 'final' ? 'emerald' : matchState === 'live' ? 'amber' : 'slate'}`}>
+                              {matchState === 'live' ? <span className="space-live-dot" aria-hidden="true" /> : null}
+                              <span>{t(`spaces.matchup.status.${matchState}`)}</span>
+                            </span>
+                          )}
+                          {cardEyebrow ? <span className="space-card-eyebrow">{cardEyebrow}</span> : null}
+                        </div>
+                        <div className="space-card-topbar-right">
+                          {matchStart ? (
+                            <time className="space-match-time" dateTime={matchStart.toISOString()}>
+                              {formatMatchTime(matchStart, t.locale, item.data.timeZone)}
+                            </time>
+                          ) : null}
+                          {cardActions}
+                        </div>
+                      </div>
+                      <MatchupCard item={item} />
+                    </>
+                  ) : (
+                    <>
+                      <div className="space-card-topbar">
+                        <div className="space-card-topbar-left">
+                          {cardEyebrow ? <span className="space-card-eyebrow">{cardEyebrow}</span> : null}
+                        </div>
+                        <div className="space-card-topbar-right">
+                          {(!hasCover) && cardBadge ? (
+                            <span className={`space-semantic-badge tone-${badgeTone(cardBadge)}`}>{cardBadge}</span>
+                          ) : null}
+                          {cardActions}
+                        </div>
+                      </div>
 
-                  {matchup ? <MatchupCard item={item} /> : cardMetric ? (
-                    <div className="space-card-metric">
-                      <strong>{cardMetric}</strong>
-                      {cardMetricLabel ? <span>{cardMetricLabel}</span> : null}
-                    </div>
-                  ) : null}
+                      {competitor ? (
+                        <div className="space-radar-identity">
+                          <CardLogo name={item.title} source={item.data.image} />
+                          <h5 className="space-card-title">{item.title}</h5>
+                        </div>
+                      ) : (
+                        <h5 className="space-card-title">{item.title}</h5>
+                      )}
+
+                      {cardMetric ? (
+                        <div className="space-card-metric">
+                          <strong>{cardMetric}</strong>
+                          {cardMetricLabel ? <span>{cardMetricLabel}</span> : null}
+                        </div>
+                      ) : null}
+                    </>
+                  )}
 
                   {cardSummary ? <p className="space-card-summary">{cardSummary}</p> : null}
 
@@ -1426,21 +1511,20 @@ function CardsBlockView({
                     <dl className="space-card-specs">
                       {extraSpecs.map(([k, v]) => (
                         <div key={k} className="space-card-spec">
-                          <dt>{k}</dt>
-                          <dd>{String(v)}</dd>
+                          <dt>{humanizeSpecKey(k)}</dt>
+                          <dd title={String(v)}>{String(v)}</dd>
                         </div>
                       ))}
                     </dl>
                   ) : null}
 
-                  {item.tainted ? <span className="feed-tainted-badge">{t('feed.tainted')}</span> : null}
-
-                  {cardTags.length > 0 || cardUrl ? (
+                  {cardTags.length > 0 || cardUrl || item.tainted ? (
                     <div className="space-card-foot">
                       <div className="space-card-tags">
                         {cardTags.map((tag) => (
                           <span key={tag} className="space-mini-tag">{tag}</span>
                         ))}
+                        {item.tainted ? <span className="feed-tainted-badge">{t('feed.tainted')}</span> : null}
                       </div>
                       {cardUrl ? (
                         <a className="space-link" href={cardUrl} target="_blank" rel="noopener noreferrer">

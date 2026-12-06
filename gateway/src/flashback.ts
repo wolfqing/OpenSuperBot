@@ -43,7 +43,7 @@ export type FlashbackRecallResult = {
 }
 
 const TAINTED_USER_TEXT_RE =
-  /\[outside[- ]data\b|<<<webhook\b|\(Note: this feed card originated from outside data\b|\(Origin included outside data\b|\(Note: this space currently contains items written from outside-data runs\b/i
+  /\[outside[- ]data\b|<<<webhook\b|\(Note: this feed card originated from outside data\b|\(This idea originated from outside data\b|\(Origin included outside data\b|\(Note: this space currently contains items written from outside-data runs\b/i
 
 export function isTaintedUserText(content: string): boolean {
   return TAINTED_USER_TEXT_RE.test(content)
@@ -151,7 +151,7 @@ const PROTECTED_UTTERANCE_SUFFIX_RE =
 
 const TOKEN_SCAN_RE = /([\u3400-\u9FFF\uF900-\uFAFF]+)|([a-z0-9]+(?:[._-][a-z0-9]+)*)/gi
 const GROUP_CUE_WRAPPER_RE =
-  /^Your operator asked [^:]*:\s*"([\s\S]*)"\.\s*(?:They also asked|They have answered|Everyone else has reported|Answer for your own|Reply in this thread)/i
+  /^Your operator asked [^:]*:\s*"([\s\S]*)"\.\s*(?:They also asked|They have answered|Everyone else has reported|No other teammates|Everyone else passed|Answer for your own|Reply in this thread)/i
 const QUESTION_ANSWER_WRAPPER_RE =
   /^Your operator answered your question "[\s\S]*":\s*([\s\S]*?)\.\s*Carry on from there\.?$/i
 
@@ -616,7 +616,7 @@ function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v)
 }
 
-function isExternalActionRow(action: { tool: string; trigger: string }): boolean {
+export function isExternalActionRow(action: { tool: string; trigger: string }): boolean {
   if (action.trigger === 'webhook') return true
   const tool = action.tool
   return (
@@ -629,6 +629,7 @@ function isExternalActionRow(action: { tool: string; trigger: string }): boolean
     tool === 'space_read' ||
     tool === 'search_history' ||
     tool.startsWith('browser_') ||
+    tool.startsWith('desktop_') ||
     tool.startsWith('mcp__') ||
     tool.startsWith('mail_') ||
     tool.startsWith('calendar_') ||

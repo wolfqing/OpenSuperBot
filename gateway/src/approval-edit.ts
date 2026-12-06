@@ -1714,6 +1714,10 @@ export function applyApprovalEdit(approval: ApprovalRow, rawEdit: unknown): Appl
     return { ok: false, error: 'Vault approvals cannot be edited.' }
   }
 
+  if (parsed.kind === 'desktop_ax_guardrail') {
+    return { ok: false, error: 'Desktop accessibility guardrail approvals cannot be edited.' }
+  }
+
   if (parsed.kind === 'computer_guardrail') {
     const validExpectedOrigin =
       parsed.tool === 'shell'

@@ -1,7 +1,7 @@
 import { EventEmitter } from 'node:events'
 import { describe, expect, it, vi } from 'vitest'
 import {
-  SAFE_WEB_PREFERENCES, downloadPath, isGateway, navigationDecision, permissionAllowed, secureContents, toGatewayUrl, windowOpenDecision,
+  SAFE_WEB_PREFERENCES, downloadPath, isAudioOnlyMediaRequest, isGateway, navigationDecision, permissionAllowed, secureContents, toGatewayUrl, windowOpenDecision,
   type ContentsLike,
 } from '../src/security.js'
 
@@ -49,9 +49,74 @@ describe('permissions', () => {
     expect(permissionAllowed('notifications', 'http://127.0.0.1:4747/', GW)).toBe(true)
     expect(permissionAllowed('clipboard-sanitized-write', GW, GW)).toBe(true)
     expect(permissionAllowed('notifications', 'https://example.com/', GW)).toBe(false)
-    for (const p of ['media', 'geolocation', 'clipboard-read', 'openExternal', 'pointerLock', 'fullscreen', 'midi', 'hid', 'serial', 'usb']) {
+    for (const p of ['media', 'display-capture', 'geolocation', 'clipboard-read', 'openExternal', 'pointerLock', 'fullscreen', 'midi', 'hid', 'serial', 'usb']) {
       expect([p, permissionAllowed(p, GW, GW)]).toEqual([p, false])
     }
+  })
+
+  it('grants audio-only microphone media permission exclusively to the gateway top-level main frame and denies camera or unqualified media', () => {
+    expect(permissionAllowed('media', GW, GW, { isMainFrame: true, securityOrigin: GW, mediaTypes: ['audio'] })).toBe(true)
+    expect(permissionAllowed('media', GW, GW, { isMainFrame: true, securityOrigin: `${GW}/`, mediaType: 'audio' })).toBe(true)
+    expect(permissionAllowed('media', 'http://localhost:4747/', GW, { isMainFrame: true, mediaType: 'audio' })).toBe(true)
+    expect(permissionAllowed('media', 'http://[::1]:4747/', GW, { isMainFrame: true, mediaTypes: ['audio'] })).toBe(true)
+    expect(permissionAllowed('media', GW, GW, { isMainFrame: true, securityOrigin: GW, embeddingOrigin: '', mediaType: 'audio' })).toBe(true)
+    expect(permissionAllowed('media', GW, GW, { isMainFrame: true, securityOrigin: GW, embeddingOrigin: GW, mediaType: 'audio' })).toBe(true)
+
+    expect(permissionAllowed('media', GW, GW, { isMainFrame: true, securityOrigin: GW, mediaTypes: ['video'] })).toBe(false)
+    expect(permissionAllowed('media', GW, GW, { isMainFrame: true, securityOrigin: GW, mediaTypes: ['audio', 'video'] })).toBe(false)
+    expect(permissionAllowed('media', GW, GW, { isMainFrame: true, securityOrigin: GW, mediaTypes: [] })).toBe(false)
+    expect(permissionAllowed('media', GW, GW, { isMainFrame: true, securityOrigin: GW, mediaType: 'video' })).toBe(false)
+    expect(permissionAllowed('media', GW, GW, { isMainFrame: true, securityOrigin: GW, mediaType: 'unknown' })).toBe(false)
+    expect(permissionAllowed('media', GW, GW, { isMainFrame: true, securityOrigin: GW })).toBe(false)
+    expect(permissionAllowed('media', GW, GW, { isMainFrame: true, securityOrigin: GW, mediaTypes: ['video'], mediaType: 'audio' })).toBe(false)
+
+    expect(permissionAllowed('media', 'https://example.com/', GW, { isMainFrame: true, mediaTypes: ['audio'] })).toBe(false)
+    expect(permissionAllowed('media', 'https://example.com/', GW, { isMainFrame: true, mediaType: 'audio' })).toBe(false)
+    expect(permissionAllowed('media', 'http://127.0.0.1:4748/', GW, { isMainFrame: true, mediaTypes: ['audio'] })).toBe(false)
+    expect(permissionAllowed('display-capture', GW, GW, { isMainFrame: true, mediaTypes: ['audio'] })).toBe(false)
+
+    expect(isAudioOnlyMediaRequest({ mediaTypes: ['audio'] })).toBe(true)
+    expect(isAudioOnlyMediaRequest({ mediaType: 'audio' })).toBe(true)
+    expect(isAudioOnlyMediaRequest(undefined)).toBe(false)
+    expect(isAudioOnlyMediaRequest({ mediaTypes: [] })).toBe(false)
+    expect(isAudioOnlyMediaRequest({ mediaTypes: ['audio', 'video'] })).toBe(false)
+  })
+
+  it('denies subframes, omitted isMainFrame for media, sandboxed null/empty securityOrigin, empty requestingUrl, and non-gateway embeddingOrigin', () => {
+    // Subframes (isMainFrame: false) are denied for ALL permissions, even with gateway URL
+    expect(permissionAllowed('media', GW, GW, { isMainFrame: false, securityOrigin: GW, mediaTypes: ['audio'] })).toBe(false)
+    expect(permissionAllowed('media', GW, GW, { isMainFrame: false, securityOrigin: GW, mediaType: 'audio' })).toBe(false)
+    expect(permissionAllowed('notifications', `${GW}/`, GW, { isMainFrame: false })).toBe(false)
+    expect(permissionAllowed('clipboard-sanitized-write', GW, GW, { isMainFrame: false })).toBe(false)
+
+    // Omitted isMainFrame fails closed for media
+    expect(permissionAllowed('media', GW, GW, { mediaTypes: ['audio'] })).toBe(false)
+    expect(permissionAllowed('media', GW, GW, { mediaType: 'audio' })).toBe(false)
+    expect(permissionAllowed('media', GW, GW, { securityOrigin: GW, mediaTypes: ['audio'] })).toBe(false)
+    expect(permissionAllowed('media', GW, GW, { securityOrigin: GW, embeddingOrigin: GW, mediaType: 'audio' })).toBe(false)
+
+    // CSP-sandboxed /api/uploads/... windows report securityOrigin: 'null' (or '') — denied even with gateway URL & isMainFrame: true
+    expect(permissionAllowed('media', `${GW}/api/uploads/1`, GW, { isMainFrame: true, securityOrigin: 'null', mediaTypes: ['audio'] })).toBe(false)
+    expect(permissionAllowed('media', `${GW}/api/uploads/1`, GW, { isMainFrame: true, securityOrigin: 'null', mediaType: 'audio' })).toBe(false)
+    expect(permissionAllowed('media', GW, GW, { isMainFrame: true, securityOrigin: '', mediaTypes: ['audio'] })).toBe(false)
+    expect(permissionAllowed('media', GW, GW, { isMainFrame: true, securityOrigin: 'https://evil.example', mediaTypes: ['audio'] })).toBe(false)
+    expect(permissionAllowed('media', GW, GW, { isMainFrame: true, securityOrigin: 'http://127.0.0.1:4748', mediaTypes: ['audio'] })).toBe(false)
+    expect(permissionAllowed('notifications', `${GW}/api/uploads/1`, GW, { isMainFrame: true, securityOrigin: 'null' })).toBe(false)
+    expect(permissionAllowed('clipboard-sanitized-write', `${GW}/api/uploads/1`, GW, { isMainFrame: true, securityOrigin: '' })).toBe(false)
+
+    // Empty / opaque requestingUrl (e.g., about:srcdoc iframe without wc.getURL() fallback) is denied
+    expect(permissionAllowed('media', '', GW, { isMainFrame: true, mediaTypes: ['audio'] })).toBe(false)
+    expect(permissionAllowed('media', 'null', GW, { isMainFrame: true, mediaTypes: ['audio'] })).toBe(false)
+    expect(permissionAllowed('media', 'about:srcdoc', GW, { isMainFrame: true, mediaTypes: ['audio'] })).toBe(false)
+    expect(permissionAllowed('notifications', '', GW, { isMainFrame: true })).toBe(false)
+    expect(permissionAllowed('clipboard-sanitized-write', '', GW, { isMainFrame: true })).toBe(false)
+
+    // Non-gateway embeddingOrigin is denied
+    expect(permissionAllowed('media', GW, GW, { isMainFrame: true, securityOrigin: GW, embeddingOrigin: 'https://evil.example', mediaTypes: ['audio'] })).toBe(false)
+    expect(permissionAllowed('media', GW, GW, { isMainFrame: true, securityOrigin: GW, embeddingOrigin: 'null', mediaType: 'audio' })).toBe(false)
+    expect(permissionAllowed('media', GW, GW, { isMainFrame: true, securityOrigin: GW, embeddingOrigin: 'http://127.0.0.1:4748', mediaType: 'audio' })).toBe(false)
+    expect(permissionAllowed('notifications', GW, GW, { isMainFrame: true, embeddingOrigin: 'https://evil.example' })).toBe(false)
+    expect(permissionAllowed('clipboard-sanitized-write', GW, GW, { isMainFrame: true, embeddingOrigin: 'null' })).toBe(false)
   })
 })
 

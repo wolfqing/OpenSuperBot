@@ -5,15 +5,20 @@ import {
   SignedOut,
   cancelBackgroundTask,
   cancelDispatchPlan,
+  commitMeetingNotes,
   createMcpServer,
   createWikiPage,
   deleteMcpServer,
   deleteWikiPage,
   fetchBackgroundTasks,
+  fetchDesktopAxApps,
   fetchDiagnostics,
   fetchDispatchPlans,
+  fetchHardwareAutopilot,
   fetchLlmQueue,
   fetchMcpServers,
+  fetchMeetingCapabilities,
+  fetchPersonalProfile,
   fetchQuietDigest,
   fetchRuleProposals,
   fetchTeamCharter,
@@ -24,14 +29,20 @@ import {
   resolveApproval,
   resolveRuleProposal,
   revertWikiPage,
+  saveMeetingSttConfig,
+  savePersonalProfile,
   saveTeamCharter,
   saveWikiPage,
   setBotMcpServers,
   setMcpServerBots,
   startDispatchPlan,
   steerBackgroundTask,
+  suggestPersonalProfile,
+  summarizeMeeting,
   syncWikiFromChats,
   testMcpServer,
+  transcribeMeeting,
+  updateComputerDesktopAx,
   updateMcpServer,
 } from '../api'
 import type {
@@ -43,6 +54,10 @@ import type {
   BackgroundTaskView,
   BotRefPayload,
   ComputerInfo,
+  DesktopAxBlockCategory,
+  DesktopAxRunningApp,
+  DesktopAxView,
+  DesktopAxWhyCode,
   DiagnosticsBundle,
   DispatchPlanActionResponse,
   DispatchPlanPayload,
@@ -50,11 +65,18 @@ import type {
   DispatchPlanView,
   DispatchStepStatus,
   GatewayEvent,
+  HardwareAutopilotReport,
   LlmPriority,
   LlmQueueEndpointView,
   LlmQueueSnapshot,
   McpServerView,
+  MeetingCapabilities,
+  MeetingCommitResult,
+  MeetingSummaryDraft,
+  MeetingTranscribeResult,
   Message,
+  PersonalProfileSnapshot,
+  PersonalProfileSuggestion,
   QuietDigestFlushResponse,
   QuietDigestPayload,
   QuietDigestSummary,
@@ -70,6 +92,7 @@ import type {
   WikiRevision,
   WikiSyncResponse,
 } from '../types'
+import { desktopAxBlockCategoryText, desktopAxWhyText, errorText } from './describe'
 import { en, type MessageKey } from './en'
 import { I18nProvider, makeT, pickLang, translate, useT } from './index'
 import { zhCN } from './zh-CN'
@@ -1704,5 +1727,498 @@ describe('Team Charter & Dispatch Plans API client', () => {
     expect(err500).toMatchObject({ status: 500, code: 'internal' })
 
     await expect(fetchDiagnostics()).rejects.toBeInstanceOf(SignedOut)
+  })
+
+  it('includes Phase 14 personal profile keys in both languages and handles /api/profile endpoints and profile_changed event', async () => {
+    const profileKeys: MessageKey[] = [
+      'settings.profile.title',
+      'settings.profile.hint',
+      'settings.profile.label',
+      'settings.profile.placeholder',
+      'settings.profile.fillTemplate',
+      'settings.profile.template',
+      'settings.profile.suggest',
+      'settings.profile.suggesting',
+      'settings.profile.suggestTitle',
+      'settings.profile.applyDraft',
+      'settings.profile.dismissDraft',
+      'settings.profile.noChanges',
+      'settings.profile.suggestFailed',
+      'settings.profile.save',
+      'settings.profile.saving',
+      'settings.profile.saved',
+      'settings.profile.saveFailed',
+      'settings.profile.tooLong',
+      'settings.profile.loadFailed',
+      'settings.profile.retry',
+      'settings.profile.suggestBusy',
+      'settings.profile.suggestDemo',
+    ]
+    for (const key of profileKeys) {
+      expect(en[key]).toBeTruthy()
+      expect(zhCN[key]).toBeTruthy()
+      expect({ key, names: placeholders(zhCN[key]) }).toEqual({ key, names: placeholders(en[key]) })
+    }
+    expect(en['settings.profile.title']).toBe('Personal profile')
+    expect(zhCN['settings.profile.title']).toBe('个人工作画像')
+    expect(translate('en', 'settings.profile.tooLong', { max: 4000 })).toBe('Profile must be at most 4000 characters.')
+    expect(translate('zh-CN', 'settings.profile.tooLong', { max: 4000 })).toBe('画像内容不能超过 4000 个字符。')
+
+    const snapshot: PersonalProfileSnapshot = {
+      content: '## Role & Context\n- Engineering lead',
+      updatedAt: 1700000000000,
+      maxChars: 4000,
+    }
+    const suggestion: PersonalProfileSuggestion = {
+      draft: '## Role & Context\n- Engineering lead\n\n## Communication & Output Style\n- Conclusion first',
+      changes: ['Added communication preference'],
+      hasChanges: true,
+      sampledMessages: 10,
+    }
+
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify(snapshot), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ error: 'not found' }), { status: 404 }))
+      .mockResolvedValueOnce(new Response('unauthorized', { status: 401 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ ...snapshot, updatedAt: 1700000001000 }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ error: 'too long', code: 'invalid_content' }), { status: 400 }))
+      .mockResolvedValueOnce(new Response('unauthorized', { status: 401 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify(suggestion), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ error: 'llm error', code: 'profile_suggest_failed' }), { status: 502 }))
+      .mockResolvedValueOnce(new Response('unauthorized', { status: 401 }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    expect(await fetchPersonalProfile()).toEqual(snapshot)
+    expect(fetchMock.mock.calls[0]![0]).toBe('/api/profile')
+
+    const get404 = await fetchPersonalProfile().catch((e: unknown) => e)
+    expect(get404).toBeInstanceOf(ApiError)
+    expect(get404).toMatchObject({ status: 404 })
+    await expect(fetchPersonalProfile()).rejects.toBeInstanceOf(SignedOut)
+
+    expect(await savePersonalProfile(snapshot.content)).toEqual({ ...snapshot, updatedAt: 1700000001000 })
+    expect(fetchMock.mock.calls[3]![0]).toBe('/api/profile')
+    expect((fetchMock.mock.calls[3]![1] as RequestInit).method).toBe('PUT')
+    expect(JSON.parse(String((fetchMock.mock.calls[3]![1] as RequestInit).body))).toEqual({ content: snapshot.content })
+
+    const put400 = await savePersonalProfile('x'.repeat(5000)).catch((e: unknown) => e)
+    expect(put400).toBeInstanceOf(ApiError)
+    expect(put400).toMatchObject({ status: 400, code: 'invalid_content' })
+    await expect(savePersonalProfile('ok')).rejects.toBeInstanceOf(SignedOut)
+
+    const suggestController = new AbortController()
+    expect(await suggestPersonalProfile(suggestController.signal)).toEqual(suggestion)
+    expect(fetchMock.mock.calls[6]![0]).toBe('/api/profile/suggest')
+    expect((fetchMock.mock.calls[6]![1] as RequestInit).method).toBe('POST')
+    expect((fetchMock.mock.calls[6]![1] as RequestInit).signal).toBe(suggestController.signal)
+    expect(JSON.parse(String((fetchMock.mock.calls[6]![1] as RequestInit).body))).toEqual({})
+
+    const post502 = await suggestPersonalProfile().catch((e: unknown) => e)
+    expect(post502).toBeInstanceOf(ApiError)
+    expect(post502).toMatchObject({ status: 502, code: 'profile_suggest_failed' })
+    await expect(suggestPersonalProfile()).rejects.toBeInstanceOf(SignedOut)
+
+    const ev: GatewayEvent = { type: 'profile_changed', updatedAt: 1700000001000 }
+    expect(ev.type).toBe('profile_changed')
+  })
+
+  it('includes Phase 15 hardware autopilot & concurrency keys in both languages and fetches /api/hardware/autopilot', async () => {
+    const autopilotKeys: MessageKey[] = [
+      'settings.localLlm.optionRecommended',
+      'settings.localLlm.autopilotSummary',
+      'settings.localLlm.applyRecommended',
+      'autopilot.title',
+      'autopilot.loading',
+      'autopilot.refresh',
+      'autopilot.refreshing',
+      'autopilot.retry',
+      'autopilot.error',
+      'autopilot.hw.unified',
+      'autopilot.hw.discrete',
+      'autopilot.hw.discreteMulti',
+      'autopilot.hw.cpuOnly',
+      'autopilot.hw.cpuFallback',
+      'autopilot.tier.cloud_recommended',
+      'autopilot.tier.entry',
+      'autopilot.tier.balanced',
+      'autopilot.tier.high',
+      'autopilot.tier.workstation',
+      'autopilot.ollama.running',
+      'autopilot.ollama.runningVersion',
+      'autopilot.ollama.versionWarning',
+      'autopilot.ollama.unreachable',
+      'autopilot.ollama.remoteSkipped',
+      'autopilot.preferCloud',
+      'autopilot.role.primary',
+      'autopilot.role.vision',
+      'autopilot.role.fast',
+      'autopilot.role.quality',
+      'autopilot.reason.balanced_vision_tools',
+      'autopilot.reason.lightweight_fallback',
+      'autopilot.reason.entry_text_tools',
+      'autopilot.reason.fast_text_tools',
+      'autopilot.reason.strong_text_tools',
+      'autopilot.reason.fast_moe_tools',
+      'autopilot.reason.flagship_local_tools',
+      'autopilot.badge.vision',
+      'autopilot.badge.installed',
+      'autopilot.sizeApprox',
+      'autopilot.useModel',
+      'autopilot.selected',
+      'autopilot.copyPull',
+      'autopilot.copied',
+      'autopilot.manualPullHint',
+      'autopilot.otherInstalled',
+      'autopilot.otherMore',
+      'autopilot.concurrencyHint',
+      'setup.ollama.testModel',
+      'setup.ollama.applyConcurrency',
+    ]
+    for (const key of autopilotKeys) {
+      expect(en[key]).toBeTruthy()
+      expect(zhCN[key]).toBeTruthy()
+      expect({ key, names: placeholders(zhCN[key]) }).toEqual({ key, names: placeholders(en[key]) })
+    }
+    expect(translate('en', 'settings.localLlm.optionRecommended', { count: 2 })).toBe('2 concurrent (Recommended)')
+    expect(translate('zh-CN', 'settings.localLlm.optionRecommended', { count: 2 })).toBe('2 并发（推荐）')
+
+    const report: HardwareAutopilotReport = {
+      detectedAt: '2026-11-29T12:00:00.000Z',
+      hardware: {
+        platform: 'darwin',
+        arch: 'arm64',
+        cpuModel: 'Apple M4 Pro',
+        cpuCores: 14,
+        totalRamGiB: 36,
+        memoryKind: 'unified',
+        effectiveVramGiB: 27,
+        gpus: [{ name: 'Apple M4 Pro', vendor: 'apple', vramGiB: null, unified: true }],
+      },
+      ollama: {
+        status: 'running',
+        origin: 'http://localhost:11434',
+        version: '0.13.1',
+        versionWarning: null,
+        installedModels: [],
+      },
+      recommendation: {
+        tier: 'high',
+        preferCloud: false,
+        recommendedConcurrency: 2,
+        primaryModelId: 'qwen3:30b-a3b',
+        models: [],
+      },
+      localLlm: { currentConcurrency: 1, locked: false },
+    }
+
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify(report), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify(report), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ error: 'invalid_base_url' }), { status: 400 }))
+      .mockResolvedValueOnce(new Response('unauthorized', { status: 401 }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    expect(await fetchHardwareAutopilot()).toEqual(report)
+    expect(fetchMock.mock.calls[0]![0]).toBe('/api/hardware/autopilot')
+    expect(fetchMock.mock.calls[0]![1]).toBeUndefined()
+
+    const controller = new AbortController()
+    expect(await fetchHardwareAutopilot({
+      baseURL: ' http://localhost:11434/v1 ',
+      refresh: true,
+      signal: controller.signal,
+    })).toEqual(report)
+    expect(fetchMock.mock.calls[1]![0]).toBe('/api/hardware/autopilot?baseURL=http%3A%2F%2Flocalhost%3A11434%2Fv1&refresh=1')
+    expect((fetchMock.mock.calls[1]![1] as RequestInit).signal).toBe(controller.signal)
+
+    const err400 = await fetchHardwareAutopilot({ baseURL: 'ftp://bad' }).catch((e: unknown) => e)
+    expect(err400).toBeInstanceOf(ApiError)
+    expect(err400).toMatchObject({ status: 400, message: 'invalid_base_url' })
+
+    await expect(fetchHardwareAutopilot()).rejects.toBeInstanceOf(SignedOut)
+  })
+
+  it('includes Phase 16 meeting notes & wiki session keys in both languages and exercises /api/meetings/* helpers', async () => {
+    const meetingKeys: MessageKey[] = [
+      'wiki.filter.session',
+      'wiki.kind.session',
+      'wiki.meetingNotes',
+      'feed.meetingNotes',
+      'meetings.title',
+      'meetings.subtitle',
+      'meetings.close',
+      'meetings.loading',
+      'meetings.unsupported',
+      'meetings.mode.record',
+      'meetings.mode.file',
+      'meetings.mode.paste',
+      'meetings.record.start',
+      'meetings.record.pause',
+      'meetings.record.resume',
+      'meetings.record.stop',
+      'meetings.record.discard',
+      'meetings.record.captured',
+      'meetings.file.tooLarge',
+      'meetings.engine.label',
+      'meetings.engine.sttConfigured',
+      'meetings.engine.connection',
+      'meetings.engine.localCli',
+      'meetings.sttConfig.toggle',
+      'meetings.sttConfig.apiKeySavedPlaceholder',
+      'meetings.transcriptPreview.heading',
+      'meetings.action.transcribeAndSummarize',
+      'meetings.action.transcribeOnly',
+      'meetings.action.editManually',
+      'meetings.review.duplicateBadge',
+      'meetings.review.commit',
+      'meetings.done.todosCreatedMany',
+      'meetings.done.todosSkipped',
+      'meetings.done.viewInWiki',
+      'meetings.error.audio_too_large',
+      'meetings.error.unsupported_audio_format',
+      'meetings.error.stt_invalid_url',
+      'meetings.error.meeting_summarize_demo_unsupported',
+      'meetings.error.locked',
+      'meetings.error.textTooLarge',
+    ]
+    for (const key of meetingKeys) {
+      expect(en[key]).toBeTruthy()
+      expect(zhCN[key]).toBeTruthy()
+      expect({ key, names: placeholders(zhCN[key]) }).toEqual({ key, names: placeholders(en[key]) })
+    }
+    expect(en['wiki.kind.session']).toBe('Meeting')
+    expect(zhCN['wiki.kind.session']).toBe('会议纪要')
+    expect(translate('en', 'meetings.done.todosCreatedMany', { count: 3 })).toBe('Added 3 to-dos to Today.')
+    expect(translate('zh-CN', 'meetings.done.todosCreatedMany', { count: 3 })).toBe('已向「今日」新增 3 条待办。')
+
+    const caps: MeetingCapabilities = {
+      demoMode: false,
+      maxAudioBytes: 20 * 1024 * 1024,
+      maxTextChars: 120_000,
+      stt: {
+        baseURL: 'https://stt.example.test/v1',
+        model: 'whisper-1',
+        key: { set: true, masked: '****9999', source: 'file' },
+        locked: [],
+        configured: true,
+      },
+      reusableConnections: [],
+      localCli: { available: false, engine: null, model: null, hasFfmpeg: false, needsModelPath: false },
+    }
+    const transcribeRes: MeetingTranscribeResult = {
+      transcript: 'Hello team',
+      engine: 'text',
+      format: 'txt',
+      charCount: 10,
+      truncated: false,
+    }
+    const summaryRes: MeetingSummaryDraft = {
+      title: 'Sync',
+      meetingDate: '2026-11-29',
+      summary: 'Short sync',
+      participants: ['Alice'],
+      tags: ['sync'],
+      keyPoints: ['Aligned'],
+      decisions: [],
+      openItems: [],
+      todos: [],
+      transcriptTruncated: false,
+    }
+    const commitRes: MeetingCommitResult = {
+      page: {
+        id: 'session/2026-11-29-sync',
+        kind: 'session',
+        slug: '2026-11-29-sync',
+        title: 'Sync',
+        summary: 'Short sync',
+        tags: ['sync'],
+        body: '## Overview',
+        sourceTainted: false,
+        updatedBy: 'operator',
+        version: 1,
+        createdAt: 1,
+        updatedAt: 1,
+      },
+      todosCreated: [],
+      todosSkippedDuplicate: 0,
+    }
+
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify(caps), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ stt: caps.stt }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify(transcribeRes), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify(summaryRes), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify(commitRes), { status: 201 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ error: 'busy', code: 'meeting_transcribe_busy' }), { status: 409 }))
+      .mockResolvedValueOnce(new Response('unauthorized', { status: 401 }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    const ac = new AbortController()
+    expect(await fetchMeetingCapabilities(ac.signal)).toEqual(caps)
+    expect(fetchMock.mock.calls[0]![0]).toBe('/api/meetings/capabilities')
+    expect((fetchMock.mock.calls[0]![1] as RequestInit).signal).toBe(ac.signal)
+
+    expect(await saveMeetingSttConfig({ baseURL: 'https://stt.example.test/v1', model: 'whisper-1' })).toEqual({ stt: caps.stt })
+    expect(fetchMock.mock.calls[1]![0]).toBe('/api/meetings/config')
+    expect((fetchMock.mock.calls[1]![1] as RequestInit).method).toBe('PUT')
+
+    expect(await transcribeMeeting({ mode: 'text', text: 'Hello team', format: 'txt' }, ac.signal)).toEqual(transcribeRes)
+    expect(fetchMock.mock.calls[2]![0]).toBe('/api/meetings/transcribe')
+    expect((fetchMock.mock.calls[2]![1] as RequestInit).signal).toBe(ac.signal)
+
+    expect(await summarizeMeeting({ transcript: 'Hello team', titleHint: 'Sync' }, ac.signal)).toEqual(summaryRes)
+    expect(fetchMock.mock.calls[3]![0]).toBe('/api/meetings/summarize')
+    expect((fetchMock.mock.calls[3]![1] as RequestInit).signal).toBe(ac.signal)
+
+    expect(await commitMeetingNotes({ title: 'Sync', summary: 'Short sync' }, ac.signal)).toEqual(commitRes)
+    expect(fetchMock.mock.calls[4]![0]).toBe('/api/meetings/commit')
+    expect((fetchMock.mock.calls[4]![1] as RequestInit).signal).toBe(ac.signal)
+
+    const err409 = await transcribeMeeting({ mode: 'text', text: 'busy' }).catch((e: unknown) => e)
+    expect(err409).toBeInstanceOf(ApiError)
+    expect(err409).toMatchObject({ status: 409, code: 'meeting_transcribe_busy' })
+
+    await expect(fetchMeetingCapabilities()).rejects.toBeInstanceOf(SignedOut)
+  })
+
+  it('includes Phase 17 native desktop accessibility keys in both languages, formats errorText, and calls desktop-ax endpoints', async () => {
+    const desktopAxKeys: MessageKey[] = [
+      'panel.desktopAx.title',
+      'panel.desktopAx.toggleAria',
+      'panel.desktopAx.switchText',
+      'panel.desktopAx.safetyHint',
+      'panel.desktopAx.updating',
+      'panel.desktopAx.why.mac_accessibility_permission_required',
+      'panel.desktopAx.why.platform_unsupported',
+      'panel.desktopAx.why.container_mode',
+      'panel.desktopAx.readOnlyBadge',
+      'panel.desktopAx.readOnlyNote',
+      'panel.desktopAx.focusActive',
+      'panel.desktopAx.focusYielded',
+      'panel.desktopAx.allowedAppsLabel',
+      'panel.desktopAx.allowedAppsEmpty',
+      'panel.desktopAx.removeAppAria',
+      'panel.desktopAx.addPlaceholder',
+      'panel.desktopAx.addAria',
+      'panel.desktopAx.addButton',
+      'panel.desktopAx.pickRunning',
+      'panel.desktopAx.hideRunning',
+      'panel.desktopAx.refreshRunning',
+      'panel.desktopAx.loadingRunning',
+      'panel.desktopAx.runningEmpty',
+      'panel.desktopAx.blockedBadge',
+      'panel.desktopAx.blockCategory.personal_browser',
+      'panel.desktopAx.blockCategory.password_manager',
+      'panel.desktopAx.blockCategory.terminal_or_system',
+      'panel.desktopAx.blockCategory.self_app',
+      'panel.desktopAx.frontmostTag',
+      'error.desktop_ax_app_blocked',
+      'error.desktop_ax_local_only',
+      'error.mac_accessibility_permission_required',
+      'error.platform_unsupported',
+      'error.invalid_desktop_ax',
+    ]
+    for (const key of desktopAxKeys) {
+      expect(en[key]).toBeTruthy()
+      expect(zhCN[key]).toBeTruthy()
+      expect({ key, names: placeholders(zhCN[key]) }).toEqual({ key, names: placeholders(en[key]) })
+    }
+
+    const tEn = makeT('en')
+    const tZh = makeT('zh-CN')
+    expect(errorText(tEn, {
+      message: 'blocked',
+      code: 'desktop_ax_app_blocked',
+      params: { app: 'Google Chrome', category: 'personal_browser' },
+    })).toBe('Google Chrome cannot be allowed (Personal browser is always blocked for safety).')
+    expect(errorText(tZh, {
+      message: 'blocked',
+      code: 'desktop_ax_app_blocked',
+      params: { app: '1Password', category: 'password_manager' },
+    })).toBe('无法允许「1Password」（出于安全保护，密码管理器始终被硬拦截）。')
+    expect(errorText(tEn, { message: 'x', code: 'desktop_ax_local_only' })).toContain('local computer mode')
+    expect(errorText(tZh, { message: 'x', code: 'mac_accessibility_permission_required' })).toContain('辅助功能')
+    expect(errorText(tEn, { message: 'x', code: 'platform_unsupported' })).toContain('not supported')
+    expect(errorText(tZh, { message: 'x', code: 'invalid_desktop_ax' })).toContain('无效')
+
+    const whyCodes: DesktopAxWhyCode[] = [
+      'platform_unsupported',
+      'mac_accessibility_permission_required',
+      'windows_read_only',
+      'container_mode',
+    ]
+    for (const code of whyCodes) {
+      expect(desktopAxWhyText(tEn, code)).toBeTruthy()
+      expect(desktopAxWhyText(tZh, code)).toBeTruthy()
+    }
+    const categories: DesktopAxBlockCategory[] = [
+      'personal_browser',
+      'password_manager',
+      'terminal_or_system',
+      'self_app',
+    ]
+    for (const cat of categories) {
+      expect(desktopAxBlockCategoryText(tEn, cat)).toBeTruthy()
+      expect(desktopAxBlockCategoryText(tZh, cat)).toBeTruthy()
+    }
+
+    const axView: DesktopAxView = {
+      enabled: true,
+      available: true,
+      writeSupported: true,
+      platform: 'darwin',
+      whyCode: null,
+      allowedApps: ['Notes'],
+      focusState: 'idle',
+      activeApp: null,
+      lastYieldedAt: null,
+    }
+    const runningApps: DesktopAxRunningApp[] = [
+      { name: 'Notes', bundleId: 'com.apple.Notes', blocked: false, blockCategory: null, frontmost: true },
+      { name: 'Google Chrome', bundleId: 'com.google.Chrome', blocked: true, blockCategory: 'personal_browser', frontmost: false },
+    ]
+    const ev: GatewayEvent = {
+      type: 'desktop_ax_status',
+      botId: 'researcher',
+      focusState: 'yielded',
+      activeApp: null,
+      lastYieldedAt: 1700000000000,
+    }
+    expect(ev.type).toBe('desktop_ax_status')
+
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ ok: true, desktopAx: axView }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        error: 'app blocked',
+        code: 'desktop_ax_app_blocked',
+        params: { app: 'Google Chrome', category: 'personal_browser' },
+      }), { status: 400 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        error: 'permission required',
+        code: 'mac_accessibility_permission_required',
+      }), { status: 409 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ apps: runningApps }), { status: 200 }))
+      .mockResolvedValueOnce(new Response('unauthorized', { status: 401 }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    expect(await updateComputerDesktopAx('bot 1', { enabled: true, allowedApps: ['Notes'] })).toEqual({ ok: true, desktopAx: axView })
+    expect(fetchMock.mock.calls[0]![0]).toBe('/api/bots/bot%201/computer/desktop-ax')
+    expect((fetchMock.mock.calls[0]![1] as RequestInit).method).toBe('PATCH')
+    expect(JSON.parse(String((fetchMock.mock.calls[0]![1] as RequestInit).body))).toEqual({ enabled: true, allowedApps: ['Notes'] })
+
+    const err400 = await updateComputerDesktopAx('bot 1', { allowedApps: ['Google Chrome'] }).catch((e: unknown) => e)
+    expect(err400).toBeInstanceOf(ApiError)
+    expect(err400).toMatchObject({ status: 400, code: 'desktop_ax_app_blocked', params: { app: 'Google Chrome', category: 'personal_browser' } })
+
+    const err409 = await updateComputerDesktopAx('bot 1', { enabled: true }).catch((e: unknown) => e)
+    expect(err409).toBeInstanceOf(ApiError)
+    expect(err409).toMatchObject({ status: 409, code: 'mac_accessibility_permission_required' })
+
+    const ac = new AbortController()
+    expect(await fetchDesktopAxApps('bot 1', ac.signal)).toEqual({ apps: runningApps })
+    expect(fetchMock.mock.calls[3]![0]).toBe('/api/bots/bot%201/computer/desktop-ax/apps')
+    expect((fetchMock.mock.calls[3]![1] as RequestInit).signal).toBe(ac.signal)
+
+    await expect(fetchDesktopAxApps('bot 1')).rejects.toBeInstanceOf(SignedOut)
   })
 })

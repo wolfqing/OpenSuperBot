@@ -5,7 +5,7 @@
  * - 新窗口：网关自己的页（屏幕、附件的图片）在 App 里开一个同样安全设置的窗口——它要带登录 cookie，
  *   交给系统浏览器会 401；外部 http(s) 交给系统浏览器；别的协议（file:、javascript:、自定义协议）一律不开。
  * - 下载：网关回 attachment 的（附件）在 App 里接住，存进「下载」文件夹（文件名不覆盖已有的）。
- * - 权限：只给网关的页通知和写剪贴板（「复制」按钮），别的一律拒——麦克风、摄像头、定位、读剪贴板……
+ * - 权限：只给网关顶层主框架通知、写剪贴板（「复制」按钮）和纯音频麦克风（media 且仅含 audio），子帧、沙箱 null 源、摄像头（video）及别的一律拒——定位、读剪贴板、录屏……
  * - 不许 <webview>。
  */
 
@@ -55,9 +55,46 @@ export function windowOpenDecision(url: string, gatewayOrigin: string): WindowDe
 
 const GRANTED = new Set(['notifications', 'clipboard-sanitized-write'])
 
-/** 网页要权限：只有网关的页、只有这两样 */
-export function permissionAllowed(permission: string, requestingUrl: string, gatewayOrigin: string): boolean {
-  return GRANTED.has(permission) && isGateway(requestingUrl, gatewayOrigin)
+export type PermissionDetails = {
+  isMainFrame?: boolean | undefined
+  securityOrigin?: string | undefined
+  embeddingOrigin?: string | undefined
+  mediaTypes?: ReadonlyArray<string> | undefined
+  mediaType?: string | undefined
+}
+
+export type MediaPermissionDetails = PermissionDetails
+
+/** 仅当明确限定为纯音频（麦克风）请求时返回 true；摄像头、混合或未指明类型一律拒绝 */
+export function isAudioOnlyMediaRequest(details?: MediaPermissionDetails): boolean {
+  if (Array.isArray(details?.mediaTypes)) {
+    return details.mediaTypes.length > 0 && details.mediaTypes.every((m) => m === 'audio')
+  }
+  if (typeof details?.mediaType === 'string') {
+    return details.mediaType === 'audio'
+  }
+  return false
+}
+
+/** 网页要权限：只有网关顶层主框架放行通知、写剪贴板和纯音频麦克风（子帧、沙箱 null 源、摄像头与未指明类型的 media 一律拒绝） */
+export function permissionAllowed(
+  permission: string,
+  requestingUrl: string,
+  gatewayOrigin: string,
+  details?: MediaPermissionDetails,
+): boolean {
+  if (!isGateway(requestingUrl, gatewayOrigin)) return false
+  if (details?.isMainFrame === false) return false
+  if (details?.securityOrigin !== undefined && !isGateway(details.securityOrigin, gatewayOrigin)) return false
+  if (details?.embeddingOrigin !== undefined && details.embeddingOrigin !== '' && !isGateway(details.embeddingOrigin, gatewayOrigin)) {
+    return false
+  }
+  if (GRANTED.has(permission)) return true
+  if (permission === 'media') {
+    if (details?.isMainFrame !== true) return false
+    return isAudioOnlyMediaRequest(details)
+  }
+  return false
 }
 
 /** 下载存到哪：同名就加 (1)、(2)……不覆盖已有的文件；名字里的路径分隔符一律去掉 */

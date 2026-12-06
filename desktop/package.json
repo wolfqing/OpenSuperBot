@@ -2,7 +2,7 @@
   "name": "@opensuperbot/desktop",
   "productName": "OpenSuperBot",
   "desktopName": "opensuperbot.desktop",
-  "version": "0.8.2",
+  "version": "0.9.1",
   "private": true,
   "description": "OpenSuperBot desktop app: hosts the gateway and shows the UI in a window",
   "type": "module",
@@ -24,11 +24,11 @@
     "package:linux:arm64": "electron-builder --config electron-builder.config.cjs --linux AppImage deb --arm64"
   },
   "devDependencies": {
-    "@types/node": "^26.6.6",
-    "electron": "45.4.1",
+    "@types/node": "^26.6.11",
+    "electron": "45.5.0",
     "electron-builder": "26.18.0",
     "typescript": "^7.0.2",
-    "vitest": "^5.1.1"
+    "vitest": "^5.1.2"
   },
   "homepage": "https://github.com/wolfqing/OpenSuperBot",
   "repository": {

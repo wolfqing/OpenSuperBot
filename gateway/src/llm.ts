@@ -295,6 +295,9 @@ const clientKey = (c: LlmTarget) => JSON.stringify([c.api ?? 'chat', c.model, c.
 export function createLiveLLM<C extends LlmTarget>(current: () => C, make: (c: C) => LLM = (c) => createLLM(c)): LLM {
   let cached: { key: string; llm: LLM } | undefined
   return {
+    get isStub(): true | undefined {
+      return current().model === 'stub' ? true : undefined
+    },
     async chat(messages, tools, opts) {
       const config = current()
       const key = clientKey(config)

@@ -1228,4 +1228,64 @@ describe('WikiDialog', () => {
     await userEvent.click(screen.getByRole('button', { name: 'Sync from chats' }))
     expect(await screen.findByRole('alert')).toHaveTextContent('Chat sync is not available on this gateway.')
   })
+
+  it('supports session filter tab, auto-opens initialPageId, and triggers onOpenMeetingNotes from header', async () => {
+    const onOpenMeetingNotes = vi.fn()
+    const calls: string[] = []
+    const sessionSummary: WikiPageSummary = {
+      id: 'session/2026-11-29-weekly-sync',
+      kind: 'session',
+      slug: '2026-11-29-weekly-sync',
+      title: 'Weekly Sync',
+      summary: 'Aligned on Phase 16 rollout',
+      tags: ['meeting'],
+      sourceTainted: false,
+      updatedBy: 'operator',
+      version: 1,
+      createdAt: 500,
+      updatedAt: 500,
+    }
+    const sessionDetail: WikiPageDetail = {
+      ...sessionSummary,
+      body: '## Decisions\n\n- [d1] Ship meeting notes this week',
+    }
+
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL) => {
+      const url = String(input)
+      calls.push(url)
+      if (url === '/api/wiki?limit=200') {
+        return jsonResponse({ pages: [acmeSummary, sessionSummary], total: 2 })
+      }
+      if (url === '/api/wiki?kind=session&limit=200') {
+        return jsonResponse({ pages: [sessionSummary], total: 1 })
+      }
+      if (url === '/api/wiki/session/2026-11-29-weekly-sync') {
+        return jsonResponse({ page: sessionDetail, revisions: [] })
+      }
+      return jsonResponse({ error: 'not found' }, 404)
+    }))
+
+    render(
+      <WikiDialog
+        roster={rosterArray}
+        initialPageId="session/2026-11-29-weekly-sync"
+        onOpenMeetingNotes={onOpenMeetingNotes}
+        onClose={() => {}}
+      />,
+    )
+
+    // Auto-opens initialPageId immediately
+    expect(await screen.findByText('session/2026-11-29-weekly-sync')).toBeInTheDocument()
+    expect(screen.getByText(/Ship meeting notes this week/)).toBeInTheDocument()
+
+    // Filter by Meetings (session)
+    await userEvent.click(screen.getByRole('button', { name: 'Meetings' }))
+    await waitFor(() => expect(calls).toContain('/api/wiki?kind=session&limit=200'))
+    expect(screen.queryByText('Acme Corp')).toBeNull()
+    expect(screen.getAllByText('Meeting').length).toBeGreaterThan(0)
+
+    // Header Meeting notes shortcut button invokes callback
+    await userEvent.click(screen.getByRole('button', { name: 'Meeting notes' }))
+    expect(onOpenMeetingNotes).toHaveBeenCalledTimes(1)
+  })
 })

@@ -93,7 +93,7 @@ export const WIKI_TOOLS: ToolDef[] = [
     function: {
       name: 'wiki_search',
       description:
-        'Search the shared team entity wiki (contacts, clients, projects, topics) AND your accessible conversation history in one call with 1–6 keyword, synonym, or bilingual queries. Returns both curated "pages" and matching message "originals"; call wiki_read on a page id to read its full Markdown body.',
+        'Search the shared team entity wiki (contacts, clients, projects, topics, sessions) AND your accessible conversation history in one call with 1–6 keyword, synonym, or bilingual queries. Returns both curated "pages" and matching message "originals"; call wiki_read on a page id to read its full Markdown body.',
       parameters: {
         type: 'object',
         properties: {
@@ -108,7 +108,7 @@ export const WIKI_TOOLS: ToolDef[] = [
           kind: {
             type: 'string',
             enum: [...WIKI_KINDS],
-            description: 'Optional entity kind filter for wiki pages: contact, client, project, or topic.',
+            description: 'Optional entity kind filter for wiki pages: contact, client, project, topic, or session.',
           },
           limit: {
             type: 'number',
@@ -153,7 +153,7 @@ export const WIKI_TOOLS: ToolDef[] = [
           kind: {
             type: 'string',
             enum: [...WIKI_KINDS],
-            description: 'Entity kind: contact, client, project, or topic.',
+            description: 'Entity kind: contact, client, project, topic, or session.',
           },
           slug: {
             type: 'string',
@@ -226,14 +226,14 @@ export const WIKI_TOOLS: ToolDef[] = [
     function: {
       name: 'wiki_upsert',
       description:
-        'Create or replace a whole free-form shared team wiki page for durable factual knowledge about a contact, client, project, or topic. Prefer wiki_patch when incrementally updating an existing entity page. Never store behavioral rules (use save_memory / MEMORY.md) or passwords/secrets here.',
+        'Create or replace a whole free-form shared team wiki page for durable factual knowledge about a contact, client, project, topic, or session (meeting notes). Prefer wiki_patch when incrementally updating an existing entity page. Never store behavioral rules (use save_memory / MEMORY.md) or passwords/secrets here.',
       parameters: {
         type: 'object',
         properties: {
           kind: {
             type: 'string',
             enum: [...WIKI_KINDS],
-            description: 'Entity kind: contact, client, project, or topic.',
+            description: 'Entity kind: contact, client, project, topic, or session.',
           },
           slug: {
             type: 'string',

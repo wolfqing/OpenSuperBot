@@ -1,9 +1,9 @@
 import { fileToBase64 } from './attachments'
 import type {
   AboutInfo, AppKey, ApprovalEditInput, AttachmentPayload, BackgroundTaskActionResponse, BackgroundTaskView, Bot, BotChannelGrantEntry, BotLlm, BrowserStatus, ChannelDiscoveredChat, ChannelsSnapshot, CheckResult, ComputerInfo, ConnectionsState, ConnectorsSnapshot,
-  Conversation, CreateGoalInput, CreateMcpServerInput, CreateSpaceInput, CreateVaultItemInput, DiagnosticsBundle, DispatchPlanActionResponse, DispatchPlanView, FeedItemStatus, FeedSnapshot, FeedTopic, FieldError, GatewayEvent, GoalMilestone,
-  GoalsSnapshot, GoalUpdateItem, GoalView, IdeaItem, IdeaStatus, ImportMcpServersInput, ImportMcpServersResult, LlmPriority, LlmQueueEndpointView, LlmQueueSnapshot, McpServersSnapshot,
-  McpServerView, Message, MilestoneStatus, ProviderPreset, QuietDigestBotSummary, QuietDigestFlushResponse, QuietDigestSummary, ResolveRuleProposalResponse, RoutineAction, RuleDuration, RuleProposalStatus, RuleProposalView,
+  Conversation, CreateGoalInput, CreateMcpServerInput, CreateSpaceInput, CreateVaultItemInput, DesktopAxRunningApp, DesktopAxView, DiagnosticsBundle, DispatchPlanActionResponse, DispatchPlanView, FeedItemStatus, FeedSnapshot, FeedTopic, FieldError, GatewayEvent, GoalMilestone,
+  GoalsSnapshot, GoalUpdateItem, GoalView, HardwareAutopilotReport, IdeaItem, IdeaStatus, ImportMcpServersInput, ImportMcpServersResult, LlmPriority, LlmQueueEndpointView, LlmQueueSnapshot, McpServersSnapshot,
+  McpServerView, MeetingCapabilities, MeetingCommitInput, MeetingCommitResult, MeetingSttConfigView, MeetingSummaryDraft, MeetingTranscribeRequest, MeetingTranscribeResult, Message, MilestoneStatus, PersonalProfileSnapshot, PersonalProfileSuggestion, ProviderPreset, QuietDigestBotSummary, QuietDigestFlushResponse, QuietDigestSummary, ResolveRuleProposalResponse, RoutineAction, RuleDuration, RuleProposalStatus, RuleProposalView,
   ServerEvent, SettingsView, SetupInfo, SpaceGrant, SpaceItem, SpaceItemData, SpaceRole, SpacesSnapshot, SpaceView, TeamCharterView, TodoItem, TodoStatus, UpdateGoalPatch, UpdateMcpServerPatch, UpdateSpacePatch, UpdateVaultItemPatch,
   VaultItemView, VaultSnapshot, WikiCreateInput, WikiKind, WikiListResponse, WikiPageResponse, WikiSaveInput, WikiSyncResponse, WorkflowDraft, WorkflowTrace, SavedWorkflowTrace,
 } from './types'
@@ -17,6 +17,10 @@ export type {
   BackgroundTaskView,
   CreateMcpServerInput,
   CreateVaultItemInput,
+  DesktopAxBlockCategory,
+  DesktopAxRunningApp,
+  DesktopAxView,
+  DesktopAxWhyCode,
   DiagnosticsBundle,
   DispatchPlanActionResponse,
   DispatchPlanPayload,
@@ -25,14 +29,39 @@ export type {
   DispatchStepStatus,
   DispatchStepView,
   GatewayEvent,
+  HardwareAutopilotReport,
+  HardwareGpuVendor,
+  HardwareMemoryKind,
+  HardwareRecommendation,
+  HardwareSummary,
+  HardwareTier,
   ImportMcpServersInput,
   ImportMcpServersResult,
   LlmPriority,
   LlmQueueEndpointView,
   LlmQueueSnapshot,
+  LocalWhisperCapability,
+  MeetingCapabilities,
+  MeetingCommitInput,
+  MeetingCommitResult,
+  MeetingCommitTodoInput,
+  MeetingDraftTodo,
+  MeetingSttConfigView,
+  MeetingSttConnectionOption,
+  MeetingSummaryDraft,
+  MeetingTranscribeRequest,
+  MeetingTranscribeResult,
+  OllamaInstalledModel,
+  OllamaProbeResult,
+  OllamaProbeStatus,
+  PersonalProfileSnapshot,
+  PersonalProfileSuggestion,
   QuietDigestBotSummary,
   QuietDigestFlushResponse,
   QuietDigestSummary,
+  RecommendedLocalModel,
+  RecommendedModelReasonCode,
+  RecommendedModelRole,
   ResolveRuleProposalResponse,
   RuleProposalStatus,
   RuleProposalView,
@@ -88,8 +117,8 @@ async function getJson<T>(path: string): Promise<T> {
   return res.json() as Promise<T>
 }
 
-async function getApiJson<T>(path: string): Promise<T> {
-  const res = await request(path)
+async function getApiJson<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await request(path, init)
   if (!res.ok) {
     const data = (await res.json().catch(() => ({}))) as {
       error?: string
@@ -106,11 +135,12 @@ async function getApiJson<T>(path: string): Promise<T> {
  * 默认 409 不算失败：审批被别处先定了、问题已经答过，这种「晚了一步」不值得报错。
  * strict 时 409 也抛：开命令行被拒（没沙箱、自检失败）回的就是 409，原因要摆到面板上。
  */
-async function send(method: string, path: string, body?: unknown, opts: { strict?: boolean } = {}): Promise<Response> {
+async function send(method: string, path: string, body?: unknown, opts: { strict?: boolean; signal?: AbortSignal } = {}): Promise<Response> {
   const res = await request(path, {
     method,
     headers: { 'Content-Type': 'application/json' },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    ...(opts.signal ? { signal: opts.signal } : {}),
   })
   if (!res.ok && (opts.strict || res.status !== 409)) {
     const data = (await res.json().catch(() => ({}))) as {
@@ -799,6 +829,43 @@ export async function syncWikiFromChats(): Promise<WikiSyncResponse> {
   return res.json() as Promise<WikiSyncResponse>
 }
 
+/** 会议录音转写能力探测、STT 配置、转写、结构化摘要与原子沉淀 */
+export function fetchMeetingCapabilities(signal?: AbortSignal): Promise<MeetingCapabilities> {
+  return getApiJson<MeetingCapabilities>('/api/meetings/capabilities', signal ? { signal } : undefined)
+}
+
+export async function saveMeetingSttConfig(
+  patch: { baseURL?: string; model?: string; apiKey?: string },
+  signal?: AbortSignal,
+): Promise<{ stt: MeetingSttConfigView }> {
+  const res = await send('PUT', '/api/meetings/config', patch, { strict: true, ...(signal ? { signal } : {}) })
+  return res.json() as Promise<{ stt: MeetingSttConfigView }>
+}
+
+export async function transcribeMeeting(
+  payload: MeetingTranscribeRequest,
+  signal?: AbortSignal,
+): Promise<MeetingTranscribeResult> {
+  const res = await send('POST', '/api/meetings/transcribe', payload, { strict: true, ...(signal ? { signal } : {}) })
+  return res.json() as Promise<MeetingTranscribeResult>
+}
+
+export async function summarizeMeeting(
+  payload: { transcript: string; titleHint?: string; meetingDate?: string; languageHint?: string },
+  signal?: AbortSignal,
+): Promise<MeetingSummaryDraft> {
+  const res = await send('POST', '/api/meetings/summarize', payload, { strict: true, ...(signal ? { signal } : {}) })
+  return res.json() as Promise<MeetingSummaryDraft>
+}
+
+export async function commitMeetingNotes(
+  payload: MeetingCommitInput,
+  signal?: AbortSignal,
+): Promise<MeetingCommitResult> {
+  const res = await send('POST', '/api/meetings/commit', payload, { strict: true, ...(signal ? { signal } : {}) })
+  return res.json() as Promise<MeetingCommitResult>
+}
+
 /** 免打扰晨报摘要与待投递数量 */
 export function fetchQuietDigest(): Promise<QuietDigestSummary> {
   return getApiJson<QuietDigestSummary>('/api/quiet-digest')
@@ -807,6 +874,21 @@ export function fetchQuietDigest(): Promise<QuietDigestSummary> {
 /** 本地模型优先级队列快照（并发上限、各端点运行中与排队中数量） */
 export function fetchLlmQueue(): Promise<LlmQueueSnapshot> {
   return getApiJson<LlmQueueSnapshot>('/api/llm-queue')
+}
+
+/** 本机硬件探测、本机 Ollama 探活与本地模型/并发推荐 */
+export function fetchHardwareAutopilot(opts?: {
+  baseURL?: string
+  refresh?: boolean
+  signal?: AbortSignal
+}): Promise<HardwareAutopilotReport> {
+  const params = new URLSearchParams()
+  const baseURL = opts?.baseURL?.trim()
+  if (baseURL) params.set('baseURL', baseURL)
+  if (opts?.refresh) params.set('refresh', '1')
+  const qs = params.toString()
+  const path = qs ? `/api/hardware/autopilot?${qs}` : '/api/hardware/autopilot'
+  return getApiJson<HardwareAutopilotReport>(path, opts?.signal ? { signal: opts.signal } : undefined)
 }
 
 /** 查询某位同事的后台任务列表（运行中/排队中在前，最新在前） */
@@ -835,6 +917,23 @@ export function fetchTeamCharter(threadId: string): Promise<TeamCharterView> {
 export async function saveTeamCharter(threadId: string, content: string): Promise<TeamCharterView> {
   const res = await send('PUT', `/api/threads/${encodeURIComponent(threadId)}/team`, { content }, { strict: true })
   return res.json() as Promise<TeamCharterView>
+}
+
+/** 读取操作者个人工作画像（profile.md） */
+export function fetchPersonalProfile(): Promise<PersonalProfileSnapshot> {
+  return getApiJson<PersonalProfileSnapshot>('/api/profile')
+}
+
+/** 保存操作者个人工作画像（profile.md） */
+export async function savePersonalProfile(content: string): Promise<PersonalProfileSnapshot> {
+  const res = await send('PUT', '/api/profile', { content }, { strict: true })
+  return res.json() as Promise<PersonalProfileSnapshot>
+}
+
+/** 基于近期干净对话整理个人工作画像建议（后端只读不写盘） */
+export async function suggestPersonalProfile(signal?: AbortSignal): Promise<PersonalProfileSuggestion> {
+  const res = await send('POST', '/api/profile/suggest', {}, { strict: true, ...(signal ? { signal } : {}) })
+  return res.json() as Promise<PersonalProfileSuggestion>
 }
 
 /** 查询某个群聊的协作流水线列表 */
@@ -939,6 +1038,26 @@ export async function forgetMemoryRule(botId: string, rule: string): Promise<voi
 /** 本机电脑：开关这位同事的命令行（开了也在沙箱里，只能写它自己的文件夹） */
 export async function setComputerShell(botId: string, enabled: boolean): Promise<void> {
   await send('PATCH', `/api/bots/${encodeURIComponent(botId)}/computer`, { shell: enabled }, { strict: true })
+}
+
+/** 本机电脑：更新原生桌面无障碍控制开关与白名单 */
+export async function updateComputerDesktopAx(
+  botId: string,
+  patch: { enabled?: boolean; allowedApps?: string[] },
+): Promise<{ ok: true; desktopAx: DesktopAxView }> {
+  const res = await send('PATCH', `/api/bots/${encodeURIComponent(botId)}/computer/desktop-ax`, patch, { strict: true })
+  return res.json() as Promise<{ ok: true; desktopAx: DesktopAxView }>
+}
+
+/** 本机电脑：读取当前运行中的桌面应用清单（含硬拦截分类标记） */
+export function fetchDesktopAxApps(
+  botId: string,
+  signal?: AbortSignal,
+): Promise<{ apps: DesktopAxRunningApp[] }> {
+  return getApiJson<{ apps: DesktopAxRunningApp[] }>(
+    `/api/bots/${encodeURIComponent(botId)}/computer/desktop-ax/apps`,
+    signal ? { signal } : undefined,
+  )
 }
 
 /** 本机电脑：登录完了把浏览器窗口收回后台（shown=false），或主动开出来（shown=true） */

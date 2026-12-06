@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
-  ApiError, SignedOut, answerQuestion, cancelBackgroundTask, cancelDispatchPlan, cancelWorkflowRecording, checkSession, connectEvents, createBot, deleteWorkflow, discardWorkflowDraft, fetchBackgroundTasks, fetchBots, fetchComputer, fetchConnections, fetchConnectors, fetchConversations, fetchWorkflowTraces,
+  ApiError, SignedOut, answerQuestion, cancelBackgroundTask, cancelDispatchPlan, cancelWorkflowRecording, checkSession, connectEvents, createBot, deleteWorkflow, discardWorkflowDraft, fetchBackgroundTasks, fetchBots, fetchComputer, fetchConnections, fetchConnectors, fetchConversations, fetchDesktopAxApps, fetchWorkflowTraces,
   fetchChannels, fetchFeed, fetchGoals, fetchMcpServers, fetchMessages, fetchProviders, fetchSetup, fetchSpaces, fetchUiPrefs, fetchVault, forgetMemoryRule, removeUpload, resolveApproval, resolveRuleProposal, revokeRule, saveSettings, sendMessage, setBotChannels, setBotConnectors, setBotMcpServers, setBotSpaceRole, setBotVaultItems,
-  runWorkflow, saveWorkflowDraft, setComputerShell, setComputerWindow, startDispatchPlan, startWorkflowRecording, steerBackgroundTask, stopThread, stopWorkflowRecording, stopWorkflowRun, updateRoutine, updateWorkflowDraft, uploadFile,
+  runWorkflow, saveWorkflowDraft, setComputerShell, setComputerWindow, startDispatchPlan, startWorkflowRecording, steerBackgroundTask, stopThread, stopWorkflowRecording, stopWorkflowRun, updateComputerDesktopAx, updateRoutine, updateWorkflowDraft, uploadFile,
 } from './api'
 import { BotModelChip, BotModelPicker, botModel, botSeesImages } from './components/BotModelPicker'
 import { ConfirmDialog, useEscape } from './components/ConfirmDialog'
@@ -11,6 +11,7 @@ import { DemoBanner } from './components/DemoBanner'
 import { ComputerPanel } from './components/ComputerPanel'
 import { FeedView, type TodayTab } from './components/FeedView'
 import { BookOpenIcon, SidebarIcon, XIcon } from './components/Icons'
+import { MeetingNotesDialog } from './components/MeetingNotesDialog'
 import { ModelsDialog } from './components/ModelsDialog'
 import { NewBotForm } from './components/NewBotForm'
 import { SettingsDialog } from './components/SettingsDialog'
@@ -220,8 +221,12 @@ function Workspace({
   const [connectorsOpen, setConnectorsOpen] = useState(false)
   const [vaultOpen, setVaultOpen] = useState(false)
   const [wikiOpen, setWikiOpen] = useState(false)
+  const [wikiInitialPageId, setWikiInitialPageId] = useState<string | null>(null)
+  const [meetingNotesOpen, setMeetingNotesOpen] = useState(false)
   const [wikiRefreshTick, setWikiRefreshTick] = useState(0)
   const [quietDigestTick, setQuietDigestTick] = useState(0)
+  const [profileTick, setProfileTick] = useState(0)
+  const [profileUpdatedAt, setProfileUpdatedAt] = useState<number | null | undefined>(undefined)
   const [charterOpen, setCharterOpen] = useState(false)
   const [teamCharterTick, setTeamCharterTick] = useState(0)
   const [pickerFor, setPickerFor] = useState<string | null>(null)
@@ -670,6 +675,8 @@ function Workspace({
         if (panelFor.current) void loadPanel(panelFor.current)
         setWikiRefreshTick((n) => n + 1)
         setQuietDigestTick((n) => n + 1)
+        setProfileUpdatedAt(undefined)
+        setProfileTick((n) => n + 1)
         setTeamCharterTick((n) => n + 1)
         return
       }
@@ -733,6 +740,32 @@ function Workspace({
       }
       if (e.type === 'team_charter_changed') {
         if (e.threadId === threadIdRef.current) setTeamCharterTick((n) => n + 1)
+        return
+      }
+      if (e.type === 'profile_changed') {
+        setProfileUpdatedAt(e.updatedAt)
+        setProfileTick((n) => n + 1)
+        return
+      }
+      if (e.type === 'desktop_ax_status') {
+        if (panelFor.current === e.botId) {
+          setPanel((curr) => (
+            curr && curr.botId === e.botId && curr.info?.desktopAx
+              ? {
+                  ...curr,
+                  info: {
+                    ...curr.info,
+                    desktopAx: {
+                      ...curr.info.desktopAx,
+                      focusState: e.focusState,
+                      activeApp: e.activeApp,
+                      lastYieldedAt: e.lastYieldedAt,
+                    },
+                  },
+                }
+              : curr
+          ))
+        }
         return
       }
       if (e.type === 'dispatch_plan_changed') {
@@ -1014,6 +1047,18 @@ function Workspace({
   }
   const onWindowDone = () => panelAction((botId) => setComputerWindow(botId, false))
   const onShell = (enabled: boolean) => panelAction((botId) => setComputerShell(botId, enabled))
+  const onDesktopAx = (patch: { enabled?: boolean; allowedApps?: string[] }) =>
+    panelAction(async (botId) => { await updateComputerDesktopAx(botId, patch) })
+  const onListDesktopAxApps = async (signal?: AbortSignal) => {
+    if (!panel) return []
+    try {
+      const res = await fetchDesktopAxApps(panel.botId, signal)
+      return res.apps
+    } catch (err) {
+      if (err instanceof SignedOut) { setSignedOut(true); return [] }
+      throw err
+    }
+  }
   const onWorkflowStartRecording = (title: string, intent: string) =>
     panelAction((botId) => startWorkflowRecording(botId, title, intent))
   const onWorkflowStopRecording = () => panelAction(async (botId) => { await stopWorkflowRecording(botId) })
@@ -1305,6 +1350,7 @@ function Workspace({
             }
           }}
           onChange={setFeed}
+          onOpenMeetingNotes={() => setMeetingNotesOpen(true)}
           onOpenThread={selectConversation}
           onOpenComputer={openBotComputer}
           onDecide={(approvalId, decision, remember, items, edit) => (
@@ -1387,6 +1433,8 @@ function Workspace({
           onForgetRule={onForgetRule}
           onWindowDone={onWindowDone}
           onShell={onShell}
+          onDesktopAx={onDesktopAx}
+          onListDesktopAxApps={onListDesktopAxApps}
           onWorkflowStartRecording={onWorkflowStartRecording}
           onWorkflowStopRecording={onWorkflowStopRecording}
           onWorkflowCancelRecording={onWorkflowCancelRecording}
@@ -1405,7 +1453,7 @@ function Workspace({
           onCancelBackgroundTask={onCancelBackgroundTask}
         />
       ) : null}
-      {settingsOpen && !modelsOpen && !connectorsOpen && !vaultOpen && !wikiOpen ? (
+      {settingsOpen && !modelsOpen && !connectorsOpen && !vaultOpen && !wikiOpen && !meetingNotesOpen ? (
         <SettingsDialog
           llms={llms}
           providers={providers}
@@ -1418,6 +1466,8 @@ function Workspace({
           onModels={() => setModelsOpen(true)}
           onWizard={() => void reopenWizard()}
           quietDigestTick={quietDigestTick}
+          profileTick={profileTick}
+          profileUpdatedAt={profileUpdatedAt}
           onSignedOut={signOut}
           onClose={() => setSettingsOpen(false)}
         />
@@ -1464,8 +1514,33 @@ function Workspace({
         <WikiDialog
           roster={roster}
           refreshTick={wikiRefreshTick}
-          onClose={() => setWikiOpen(false)}
+          initialPageId={wikiInitialPageId}
+          onOpenMeetingNotes={() => {
+            setWikiOpen(false)
+            setWikiInitialPageId(null)
+            setMeetingNotesOpen(true)
+          }}
+          onClose={() => {
+            setWikiOpen(false)
+            setWikiInitialPageId(null)
+          }}
           onSignedOut={signOut}
+        />
+      ) : null}
+      {meetingNotesOpen ? (
+        <MeetingNotesDialog
+          roster={roster}
+          onOpenWikiPage={(pageId) => {
+            setMeetingNotesOpen(false)
+            setWikiInitialPageId(pageId)
+            setWikiOpen(true)
+          }}
+          onCommitted={() => {
+            setWikiRefreshTick((n) => n + 1)
+            void loadFeed().catch(guard)
+          }}
+          onSignedOut={signOut}
+          onClose={() => setMeetingNotesOpen(false)}
         />
       ) : null}
       {charterOpen && selected?.kind === 'group' ? (
@@ -1477,7 +1552,7 @@ function Workspace({
           onClose={() => setCharterOpen(false)}
         />
       ) : null}
-      {llms && pickerFor && !modelsOpen && !connectorsOpen && !vaultOpen && !wikiOpen ? (
+      {llms && pickerFor && !modelsOpen && !connectorsOpen && !vaultOpen && !wikiOpen && !meetingNotesOpen ? (
         <BotModelPicker
           botId={pickerFor}
           botName={roster[pickerFor]?.name ?? pickerFor}

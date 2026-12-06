@@ -2,7 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { I18nProvider } from '../i18n'
-import type { AboutInfo, ConnectionsState, LlmQueueSnapshot, ModelConnection, ProviderPreset, QuietDigestSummary, SettingsView, SetupInfo } from '../types'
+import type { AboutInfo, ConnectionsState, HardwareAutopilotReport, LlmQueueSnapshot, ModelConnection, ProviderPreset, QuietDigestSummary, SettingsView, SetupInfo } from '../types'
 import { SettingsDialog } from './SettingsDialog'
 
 const providers: ProviderPreset[] = [
@@ -55,13 +55,14 @@ function gateway(settings: SettingsView, extra: Record<string, (body: Record<str
     'GET /api/settings': () => ({ body: settings }),
     'GET /api/setup': () => ({ body: setup }),
     'GET /api/about': () => ({ body: about }),
+    'GET /api/profile': () => ({ body: { content: '', updatedAt: null, maxChars: 4000 } }),
     ...extra,
   })
 }
 
-function show(opts: { lang?: 'en' | 'zh-CN'; theme?: 'dark' | 'light' | 'system'; quietDigestTick?: number } = {}) {
+function show(opts: { lang?: 'en' | 'zh-CN'; theme?: 'dark' | 'light' | 'system'; quietDigestTick?: number; profileTick?: number; profileUpdatedAt?: number | null } = {}) {
   const props = { onLanguage: vi.fn(), onTheme: vi.fn(), onBrowser: vi.fn(), onModels: vi.fn(), onWizard: vi.fn(), onSignedOut: vi.fn(), onClose: vi.fn() }
-  const renderView = (tick?: number) => (
+  const renderView = (tick?: number, pTick?: number, pUpdatedAt?: number | null) => (
     <I18nProvider lang={opts.lang ?? 'en'}>
       <SettingsDialog
         llms={llms}
@@ -70,12 +71,19 @@ function show(opts: { lang?: 'en' | 'zh-CN'; theme?: 'dark' | 'light' | 'system'
         language=""
         theme={opts.theme ?? 'dark'}
         {...(tick !== undefined ? { quietDigestTick: tick } : {})}
+        {...(pTick !== undefined ? { profileTick: pTick } : {})}
+        {...(pUpdatedAt !== undefined ? { profileUpdatedAt: pUpdatedAt } : {})}
         {...props}
       />
     </I18nProvider>
   )
-  const rendered = render(renderView(opts.quietDigestTick))
-  return { ...props, rerenderTick: (tick: number) => rendered.rerender(renderView(tick)) }
+  const rendered = render(renderView(opts.quietDigestTick, opts.profileTick, opts.profileUpdatedAt))
+  return {
+    ...props,
+    unmount: rendered.unmount,
+    rerenderTick: (tick: number) => rendered.rerender(renderView(tick, opts.profileTick, opts.profileUpdatedAt)),
+    rerenderProfileTick: (pTick: number, pUpdatedAt?: number | null) => rendered.rerender(renderView(opts.quietDigestTick, pTick, pUpdatedAt)),
+  }
 }
 
 afterEach(() => { vi.unstubAllGlobals() })
@@ -761,5 +769,609 @@ describe('SettingsDialog', () => {
       URL.createObjectURL = origCreateObjectURL
       URL.revokeObjectURL = origRevokeObjectURL
     }
+  })
+
+  it('loads personal profile, inserts template when empty, enforces character limit, and saves via PUT /api/profile', async () => {
+    let savedProfile = ''
+    const calls = gateway(view(), {
+      'GET /api/profile': () => ({ body: { content: savedProfile, updatedAt: savedProfile ? 1000 : null, maxChars: 4000 } }),
+      'PUT /api/profile': (b) => {
+        savedProfile = String(b.content ?? '')
+        return { body: { content: savedProfile, updatedAt: 2000, maxChars: 4000 } }
+      },
+    })
+
+    const user = userEvent.setup()
+    show()
+
+    const textarea = (await screen.findByRole('textbox', { name: 'Personal profile (profile.md)' })) as HTMLTextAreaElement
+    expect(textarea.value).toBe('')
+    expect(screen.getByText('0 / 4,000')).toBeInTheDocument()
+
+    const saveBtn = screen.getByRole('button', { name: 'Save profile' })
+    expect(saveBtn).toBeDisabled()
+
+    // Insert template when empty
+    const templateBtn = screen.getByRole('button', { name: 'Insert template' })
+    await user.click(templateBtn)
+    expect(textarea.value).toContain('## Role & Context')
+    expect(textarea.value).toContain('## Communication & Output Style')
+    expect(textarea.value).toContain('## Current Priorities')
+    expect(textarea.value).toContain('## Working Habits')
+    expect(screen.queryByRole('button', { name: 'Insert template' })).toBeNull()
+    expect(saveBtn).toBeEnabled()
+
+    // Over-limit text disables save and shows alert
+    fireEvent.change(textarea, { target: { value: 'a'.repeat(4001) } })
+    expect(screen.getByText('4,001 / 4,000')).toBeInTheDocument()
+    expect(screen.getByRole('alert')).toHaveTextContent('Profile must be at most 4000 characters.')
+    expect(saveBtn).toBeDisabled()
+
+    // CRLF at exact normalized limit stays valid
+    fireEvent.change(textarea, { target: { value: `${'a'.repeat(3999)}\r\n` } })
+    expect(screen.getByText('4,000 / 4,000')).toBeInTheDocument()
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(saveBtn).toBeEnabled()
+
+    // Save valid profile
+    fireEvent.change(textarea, { target: { value: '## Role & Context\n- Product lead, conclusion first.' } })
+    await user.click(saveBtn)
+
+    expect(await screen.findByText('Saved to profile.md.')).toBeInTheDocument()
+    expect(calls).toContainEqual({
+      method: 'PUT',
+      path: '/api/profile',
+      body: { content: '## Role & Context\n- Product lead, conclusion first.' },
+    })
+    expect(saveBtn).toBeDisabled()
+  })
+
+  it('reviews suggestions from recent chats without auto-saving, applies to editor before saving, handles no-changes/errors, and speaks Chinese', async () => {
+    let savedProfile = '## Role & Context\n- Founder'
+    let suggestReply: () => { status?: number; body: unknown } = () => ({
+      body: {
+        draft: '## Role & Context\n- Founder\n\n## Communication & Output Style\n- Conclusion first, concise bullets.',
+        changes: ['Added communication preference: conclusion first'],
+        hasChanges: true,
+        sampledMessages: 14,
+      },
+    })
+
+    const calls = gateway(view(), {
+      'GET /api/profile': () => ({ body: { content: savedProfile, updatedAt: 1000, maxChars: 4000 } }),
+      'POST /api/profile/suggest': () => suggestReply(),
+      'PUT /api/profile': (b) => {
+        savedProfile = String(b.content ?? '')
+        return { body: { content: savedProfile, updatedAt: 2000, maxChars: 4000 } }
+      },
+    })
+
+    const user = userEvent.setup()
+    show()
+
+    const textarea = (await screen.findByRole('textbox', { name: 'Personal profile (profile.md)' })) as HTMLTextAreaElement
+    expect(textarea.value).toBe('## Role & Context\n- Founder')
+
+    // Generate suggestion -> must NOT auto-save
+    await user.click(screen.getByRole('button', { name: 'Suggest from recent chats' }))
+    expect(await screen.findByText('Suggested profile update (not saved yet)')).toBeInTheDocument()
+    expect(screen.getByText('Added communication preference: conclusion first')).toBeInTheDocument()
+    expect(calls.filter((c) => c.method === 'POST' && c.path === '/api/profile/suggest')).toHaveLength(1)
+    expect(calls.filter((c) => c.method === 'PUT' && c.path === '/api/profile')).toHaveLength(0)
+
+    // Dismiss hides review panel without modifying editor
+    await user.click(screen.getByRole('button', { name: 'Dismiss' }))
+    expect(screen.queryByText('Suggested profile update (not saved yet)')).toBeNull()
+    expect(textarea.value).toBe('## Role & Context\n- Founder')
+
+    // Suggest again and Apply to editor -> still does NOT auto-save until Save profile is clicked
+    await user.click(screen.getByRole('button', { name: 'Suggest from recent chats' }))
+    expect(await screen.findByText('Suggested profile update (not saved yet)')).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Apply to editor' }))
+
+    expect(screen.queryByText('Suggested profile update (not saved yet)')).toBeNull()
+    expect(textarea.value).toContain('Conclusion first, concise bullets.')
+    expect(calls.filter((c) => c.method === 'PUT' && c.path === '/api/profile')).toHaveLength(0)
+
+    const saveBtn = screen.getByRole('button', { name: 'Save profile' })
+    expect(saveBtn).toBeEnabled()
+    await user.click(saveBtn)
+    expect(await screen.findByText('Saved to profile.md.')).toBeInTheDocument()
+    expect(calls.filter((c) => c.method === 'PUT' && c.path === '/api/profile')).toHaveLength(1)
+
+    // hasChanges: false feedback
+    suggestReply = () => ({
+      body: { draft: savedProfile, changes: [], hasChanges: false, sampledMessages: 3 },
+    })
+    await user.click(screen.getByRole('button', { name: 'Suggest from recent chats' }))
+    expect(await screen.findByText('No new profile updates found in recent clean chats.')).toBeInTheDocument()
+
+    // Suggestion failure feedback
+    suggestReply = () => ({ status: 502, body: { error: 'llm unavailable', code: 'profile_suggest_failed' } })
+    await user.click(screen.getByRole('button', { name: 'Suggest from recent chats' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('Could not generate a profile suggestion')
+
+    // Chinese rendering + template + SignedOut handling
+    cleanup()
+    let zhSuggestStatus = 200
+    gateway(view(), {
+      'GET /api/profile': () => ({ body: { content: '', updatedAt: null, maxChars: 4000 } }),
+      'POST /api/profile/suggest': () => (
+        zhSuggestStatus === 401
+          ? { status: 401, body: { error: 'sign in' } }
+          : { body: { draft: '', changes: [], hasChanges: false, sampledMessages: 0 } }
+      ),
+    })
+    const zhProps = show({ lang: 'zh-CN' })
+
+    const zhTextarea = (await screen.findByRole('textbox', { name: '个人工作画像 (profile.md)' })) as HTMLTextAreaElement
+    expect(screen.getByRole('heading', { name: '个人工作画像' })).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: '填入参考模板' }))
+    expect(zhTextarea.value).toContain('## 身份与职责')
+    expect(zhTextarea.value).toContain('## 沟通与输出偏好')
+    expect(zhTextarea.value).toContain('## 当前关注重点')
+    expect(zhTextarea.value).toContain('## 工作习惯')
+    expect(screen.getByRole('button', { name: '保存画像' })).toBeEnabled()
+
+    await user.click(screen.getByRole('button', { name: '从近期对话整理建议' }))
+    expect(await screen.findByText('近期干净对话中暂无新的画像补充建议。')).toBeInTheDocument()
+
+    zhSuggestStatus = 401
+    await user.click(screen.getByRole('button', { name: '从近期对话整理建议' }))
+    await waitFor(() => expect(zhProps.onSignedOut).toHaveBeenCalledTimes(1))
+  })
+
+  it('refreshes personal profile on profileTick when clean, preserves dirty drafts, and hides section on 404', async () => {
+    let serverContent = 'Initial profile'
+    gateway(view(), {
+      'GET /api/profile': () => ({ body: { content: serverContent, updatedAt: 1000, maxChars: 4000 } }),
+    })
+
+    const user = userEvent.setup()
+    const { rerenderProfileTick } = show({ profileTick: 0 })
+
+    const textarea = (await screen.findByRole('textbox', { name: 'Personal profile (profile.md)' })) as HTMLTextAreaElement
+    expect(textarea.value).toBe('Initial profile')
+
+    // Clean state -> profileTick updates editor
+    serverContent = 'Updated from another tab'
+    rerenderProfileTick(1)
+    await waitFor(() => {
+      expect(textarea.value).toBe('Updated from another tab')
+    })
+
+    // Dirty state -> profileTick preserves local edits
+    await user.type(textarea, '\nMy unsaved preference')
+    expect(textarea.value).toBe('Updated from another tab\nMy unsaved preference')
+    serverContent = 'Remote update while editing'
+    rerenderProfileTick(2)
+    await new Promise((r) => setTimeout(r, 20))
+    expect(textarea.value).toBe('Updated from another tab\nMy unsaved preference')
+    expect(screen.getByRole('button', { name: 'Save profile' })).toBeEnabled()
+
+    // Older gateway returning 404 on /api/profile degrades gracefully without failing Settings
+    cleanup()
+    gateway(view(), {
+      'GET /api/profile': () => ({ status: 404, body: {} }),
+    })
+    show()
+    expect(await screen.findByText(/Default: DeepSeek · deepseek-flash/)).toBeInTheDocument()
+    expect(screen.queryByRole('heading', { name: 'Personal profile' })).toBeNull()
+  })
+
+  it('C2: locks profile editor on initial non-404 GET /api/profile failure until Retry succeeds', async () => {
+    let failProfile = true
+    const calls = gateway(view(), {
+      'GET /api/profile': () => (
+        failProfile
+          ? { status: 500, body: { error: 'disk read error' } }
+          : { body: { content: 'Existing saved profile', updatedAt: 1000, maxChars: 4000 } }
+      ),
+    })
+
+    const user = userEvent.setup()
+    show()
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('Could not load profile.md')
+    const textarea = screen.getByRole('textbox', { name: 'Personal profile (profile.md)' }) as HTMLTextAreaElement
+    expect(textarea).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Insert template' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Suggest from recent chats' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Save profile' })).toBeDisabled()
+
+    const retryBtn = screen.getByRole('button', { name: 'Retry' })
+    failProfile = false
+    await user.click(retryBtn)
+
+    await waitFor(() => expect(textarea.value).toBe('Existing saved profile'))
+    expect(textarea).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'Suggest from recent chats' })).toBeEnabled()
+    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull()
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(calls.filter((c) => c.method === 'GET' && c.path === '/api/profile')).toHaveLength(2)
+  })
+
+  it('I8: prevents in-flight GET from clobbering edits, clears stale suggestions on remote update, skips tick while suggesting, and aborts suggestion on unmount', async () => {
+    let profileGetCount = 0
+    let resolveInFlightGet!: (res: Response) => void
+    let capturedSuggestSignal: AbortSignal | undefined
+    let resolveInFlightSuggest!: (res: Response) => void
+    let serverContent = 'Initial profile'
+    let holdNextGet = false
+    let holdNextSuggest = false
+
+    const json = (body: unknown, status = 200) =>
+      new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
+
+    vi.stubGlobal('fetch', vi.fn((path: string, init?: RequestInit) => {
+      const method = init?.method ?? 'GET'
+      if (method === 'GET' && path === '/api/settings') return Promise.resolve(json(view()))
+      if (method === 'GET' && path === '/api/setup') return Promise.resolve(json(setup))
+      if (method === 'GET' && path === '/api/about') return Promise.resolve(json(about))
+      if (method === 'GET' && path === '/api/profile') {
+        profileGetCount += 1
+        if (holdNextGet) {
+          holdNextGet = false
+          return new Promise<Response>((resolve) => { resolveInFlightGet = resolve })
+        }
+        return Promise.resolve(json({ content: serverContent, updatedAt: 1000 + profileGetCount, maxChars: 4000 }))
+      }
+      if (method === 'POST' && path === '/api/profile/suggest') {
+        capturedSuggestSignal = init?.signal ?? undefined
+        if (holdNextSuggest) {
+          holdNextSuggest = false
+          return new Promise<Response>((resolve) => { resolveInFlightSuggest = resolve })
+        }
+        return Promise.resolve(json({
+          draft: 'Initial profile\n- Suggested addition',
+          changes: ['Added preference'],
+          hasChanges: true,
+          sampledMessages: 5,
+        }))
+      }
+      return Promise.resolve(json({}, 404))
+    }))
+
+    const user = userEvent.setup()
+    const { rerenderProfileTick, unmount } = show({ profileTick: 0 })
+
+    const textarea = (await screen.findByRole('textbox', { name: 'Personal profile (profile.md)' })) as HTMLTextAreaElement
+    expect(textarea.value).toBe('Initial profile')
+
+    // 1. Open a suggestion, then receive a remote profileTick with different content -> clears stale suggestion
+    await user.click(screen.getByRole('button', { name: 'Suggest from recent chats' }))
+    expect(await screen.findByText('Suggested profile update (not saved yet)')).toBeInTheDocument()
+
+    serverContent = 'Remote newer profile'
+    rerenderProfileTick(1, 2000)
+    await waitFor(() => expect(textarea.value).toBe('Remote newer profile'))
+    expect(screen.queryByText('Suggested profile update (not saved yet)')).toBeNull()
+
+    // 2. Start an in-flight GET via profileTick, then edit locally BEFORE it resolves -> edit must win
+    holdNextGet = true
+    rerenderProfileTick(2, 2001)
+    await waitFor(() => expect(resolveInFlightGet).toBeTypeOf('function'))
+    fireEvent.change(textarea, { target: { value: 'Remote newer profile\nLocal edit before GET resolves' } })
+    resolveInFlightGet(json({ content: 'Stale remote response', updatedAt: 2001, maxChars: 4000 }))
+    await new Promise((r) => setTimeout(r, 15))
+    expect(textarea.value).toBe('Remote newer profile\nLocal edit before GET resolves')
+
+    // Reset to clean state matching server so we can test suggestion + unmount abort
+    fireEvent.change(textarea, { target: { value: 'Remote newer profile' } })
+
+    // 3. While suggestion is in-flight: profileTick skips GET, and unmounting aborts AbortSignal
+    holdNextSuggest = true
+    const getsBeforeSuggest = profileGetCount
+    await user.click(screen.getByRole('button', { name: 'Suggest from recent chats' }))
+    await waitFor(() => expect(capturedSuggestSignal).toBeDefined())
+    expect(capturedSuggestSignal?.aborted).toBe(false)
+
+    rerenderProfileTick(3, 2002)
+    await new Promise((r) => setTimeout(r, 15))
+    expect(profileGetCount).toBe(getsBeforeSuggest)
+
+    unmount()
+    expect(capturedSuggestSignal?.aborted).toBe(true)
+    resolveInFlightSuggest(json({ draft: '', changes: [], hasChanges: false, sampledMessages: 0 }))
+    await new Promise((r) => setTimeout(r, 10))
+  })
+
+  it('M3: disables suggest in demo mode, surfaces busy/demo error copy, and skips self-echo profileTick after save', async () => {
+    // 1. Demo mode disables Suggest and shows demo hint
+    gateway(view({ model: 'stub', provider: '' }))
+    const demoRender = show()
+    const demoSuggestBtn = await screen.findByRole('button', { name: 'Suggest from recent chats' })
+    expect(demoSuggestBtn).toBeDisabled()
+    expect(screen.getByText('Connect a real AI model to generate profile suggestions.')).toBeInTheDocument()
+    demoRender.unmount()
+
+    // 2. Specific 409 profile_suggest_busy & profile_suggest_demo_unsupported error copy + self-echo skip
+    let savedProfile = 'Initial'
+    let savedUpdatedAt = 1000
+    let suggestReply: () => { status?: number; body: unknown } = () => ({
+      status: 409,
+      body: { error: 'busy', code: 'profile_suggest_busy' },
+    })
+
+    const calls = gateway(view(), {
+      'GET /api/profile': () => ({ body: { content: savedProfile, updatedAt: savedUpdatedAt, maxChars: 4000 } }),
+      'PUT /api/profile': (b) => {
+        savedProfile = String(b.content ?? '')
+        savedUpdatedAt = 2000
+        return { body: { content: savedProfile, updatedAt: savedUpdatedAt, maxChars: 4000 } }
+      },
+      'POST /api/profile/suggest': () => suggestReply(),
+    })
+
+    const user = userEvent.setup()
+    const { rerenderProfileTick } = show({ profileTick: 0 })
+
+    const textarea = (await screen.findByRole('textbox', { name: 'Personal profile (profile.md)' })) as HTMLTextAreaElement
+    await user.click(screen.getByRole('button', { name: 'Suggest from recent chats' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('A profile suggestion is already running — try again in a moment.')
+
+    suggestReply = () => ({ status: 400, body: { error: 'demo', code: 'profile_suggest_demo_unsupported' } })
+    await user.click(screen.getByRole('button', { name: 'Suggest from recent chats' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('Connect a real AI model to generate profile suggestions.')
+
+    // Save -> returns updatedAt: 2000
+    fireEvent.change(textarea, { target: { value: 'Saved locally' } })
+    await user.click(screen.getByRole('button', { name: 'Save profile' }))
+    expect(await screen.findByText('Saved to profile.md.')).toBeInTheDocument()
+
+    const getsAfterSave = calls.filter((c) => c.method === 'GET' && c.path === '/api/profile').length
+    // Self-echo tick with updatedAt === 2000 must skip redundant GET
+    rerenderProfileTick(1, 2000)
+    await new Promise((r) => setTimeout(r, 15))
+    expect(calls.filter((c) => c.method === 'GET' && c.path === '/api/profile')).toHaveLength(getsAfterSave)
+
+    // True remote update with updatedAt === 3000 must refresh
+    savedProfile = 'Saved from another tab'
+    savedUpdatedAt = 3000
+    rerenderProfileTick(2, 3000)
+    await waitFor(() => expect(textarea.value).toBe('Saved from another tab'))
+    expect(calls.filter((c) => c.method === 'GET' && c.path === '/api/profile')).toHaveLength(getsAfterSave + 1)
+  })
+
+  it('shows dynamic recommended concurrency from Hardware Autopilot, applies one-click recommendation, and respects env lock', async () => {
+    const highReport: HardwareAutopilotReport = {
+      detectedAt: '2026-11-29T12:00:00.000Z',
+      hardware: {
+        platform: 'darwin',
+        arch: 'arm64',
+        cpuModel: 'Apple M4 Pro',
+        cpuCores: 14,
+        totalRamGiB: 36,
+        memoryKind: 'unified',
+        effectiveVramGiB: 27,
+        gpus: [{ name: 'Apple M4 Pro', vendor: 'apple', vramGiB: null, unified: true }],
+      },
+      ollama: {
+        status: 'running',
+        origin: 'http://localhost:11434',
+        version: '0.13.1',
+        versionWarning: null,
+        installedModels: [],
+      },
+      recommendation: {
+        tier: 'high',
+        preferCloud: false,
+        recommendedConcurrency: 2,
+        primaryModelId: 'qwen3:30b-a3b',
+        models: [],
+      },
+      localLlm: {
+        currentConcurrency: 1,
+        locked: false,
+      },
+    }
+
+    let concurrency = 1
+    let queueSnapshot: LlmQueueSnapshot = { concurrency: 1, endpoints: [] }
+
+    const calls = gateway(view({ localLlmConcurrency: 1 }), {
+      'GET /api/hardware/autopilot': () => ({ body: highReport }),
+      'GET /api/llm-queue': () => ({ body: queueSnapshot }),
+      'PUT /api/settings': (b) => {
+        concurrency = Number(b.localLlmConcurrency)
+        queueSnapshot = {
+          concurrency,
+          endpoints: [
+            {
+              key: 'local:loopback:11434',
+              active: 2,
+              queued: 0,
+              byPriority: { interactive: 2, background: 0, routine: 0, low: 0 },
+            },
+          ],
+        }
+        return { body: view({ localLlmConcurrency: concurrency }, { localLlmConcurrency: 'saved' }) }
+      },
+    })
+
+    const user = userEvent.setup()
+    show()
+
+    const select = (await screen.findByLabelText('Local model concurrency')) as HTMLSelectElement
+    expect(Array.from(select.options).map((o) => o.textContent)).toEqual([
+      '1 concurrent',
+      '2 concurrent (Recommended)',
+      '4 concurrent',
+      '8 concurrent',
+      'Unlimited',
+    ])
+    expect(screen.getByText('This machine: Apple M4 Pro · 36 GB unified memory · Recommended concurrency: 2')).toBeInTheDocument()
+
+    const applyBtn = screen.getByRole('button', { name: 'Apply recommended (2)' })
+    await user.click(applyBtn)
+
+    await waitFor(() => {
+      expect(calls).toContainEqual({
+        method: 'PUT',
+        path: '/api/settings',
+        body: { localLlmConcurrency: 2 },
+      })
+    })
+    await waitFor(() => {
+      expect(calls.filter((c) => c.method === 'GET' && c.path === '/api/llm-queue').length).toBe(2)
+    })
+    expect(select.value).toBe('2')
+    expect(screen.queryByRole('button', { name: 'Apply recommended (2)' })).toBeNull()
+    expect(await screen.findByText('Local queue: 2 active')).toBeInTheDocument()
+
+    // Env-locked concurrency hides the Apply button and keeps selector disabled (workstation tier -> 4)
+    cleanup()
+    const workstationReport: HardwareAutopilotReport = {
+      ...highReport,
+      hardware: {
+        platform: 'linux',
+        arch: 'x64',
+        cpuModel: 'AMD EPYC',
+        cpuCores: 32,
+        totalRamGiB: 128,
+        memoryKind: 'discrete_gpu',
+        effectiveVramGiB: 48,
+        gpus: [{ name: 'NVIDIA RTX 6000 Ada', vendor: 'nvidia', vramGiB: 48, unified: false }],
+      },
+      recommendation: {
+        ...highReport.recommendation,
+        tier: 'workstation',
+        recommendedConcurrency: 4,
+      },
+      localLlm: {
+        currentConcurrency: 1,
+        locked: true,
+      },
+    }
+    gateway(view({ localLlmConcurrency: 1 }, { localLlmConcurrency: 'env' }), {
+      'GET /api/hardware/autopilot': () => ({ body: workstationReport }),
+    })
+    show({ lang: 'zh-CN' })
+
+    const zhSelect = (await screen.findByLabelText('本地模型并发上限')) as HTMLSelectElement
+    expect(zhSelect).toBeDisabled()
+    expect(Array.from(zhSelect.options).map((o) => o.textContent)).toEqual([
+      '1 并发',
+      '2 并发',
+      '4 并发（推荐）',
+      '8 并发',
+      '不限制',
+    ])
+    expect(screen.getByText('本机探测：NVIDIA RTX 6000 Ada · 48 GB 显存 · 推荐并发：4')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /应用推荐并发/ })).toBeNull()
+  })
+
+  it('falls back silently on 404 from /api/hardware/autopilot and calls onSignedOut on 401', async () => {
+    gateway(view({ localLlmConcurrency: 1 }))
+    show()
+    const select = (await screen.findByLabelText('Local model concurrency')) as HTMLSelectElement
+    expect(select.options[0]!.textContent).toBe('1 (Recommended)')
+    expect(screen.queryByText(/This machine:/)).toBeNull()
+
+    cleanup()
+    gateway(view(), {
+      'GET /api/hardware/autopilot': () => ({ status: 401, body: { error: 'unauthorized' } }),
+    })
+    const p = show()
+    await waitFor(() => expect(p.onSignedOut).toHaveBeenCalledTimes(1))
+  })
+
+  it('renders Settings immediately while GET /api/hardware/autopilot is still pending, updates when it resolves, and aborts on unmount', async () => {
+    const highReport: HardwareAutopilotReport = {
+      detectedAt: '2026-11-29T12:00:00.000Z',
+      hardware: {
+        platform: 'darwin',
+        arch: 'arm64',
+        cpuModel: 'Apple M4 Pro',
+        cpuCores: 14,
+        totalRamGiB: 36,
+        memoryKind: 'unified',
+        effectiveVramGiB: 27,
+        gpus: [{ name: 'Apple M4 Pro', vendor: 'apple', vramGiB: null, unified: true }],
+      },
+      ollama: {
+        status: 'running',
+        origin: 'http://localhost:11434',
+        version: '0.13.1',
+        versionWarning: null,
+        installedModels: [],
+      },
+      recommendation: {
+        tier: 'high',
+        preferCloud: false,
+        recommendedConcurrency: 2,
+        primaryModelId: 'qwen3:30b-a3b',
+        models: [],
+      },
+      localLlm: {
+        currentConcurrency: 1,
+        locked: false,
+      },
+    }
+
+    const json = (body: unknown, status = 200) =>
+      new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
+
+    let resolveAutopilot!: (res: Response) => void
+    let autopilotSignal: AbortSignal | undefined
+    vi.stubGlobal('fetch', vi.fn((path: string, init?: RequestInit) => {
+      if (path === '/api/settings') return Promise.resolve(json(view({ localLlmConcurrency: 1 })))
+      if (path === '/api/setup') return Promise.resolve(json(setup))
+      if (path === '/api/about') return Promise.resolve(json(about))
+      if (path === '/api/profile') return Promise.resolve(json({ content: '', updatedAt: null, maxChars: 4000 }))
+      if (path === '/api/hardware/autopilot') {
+        autopilotSignal = init?.signal ?? undefined
+        return new Promise<Response>((resolve) => { resolveAutopilot = resolve })
+      }
+      return Promise.resolve(json({}, 404))
+    }))
+
+    show()
+
+    // Core settings render immediately while /api/hardware/autopilot is still pending
+    const select = (await screen.findByLabelText('Local model concurrency')) as HTMLSelectElement
+    expect(screen.getByText(/Default: DeepSeek · deepseek-flash/)).toBeInTheDocument()
+    expect(select.options[0]!.textContent).toBe('1 (Recommended)')
+    expect(screen.queryByText(/This machine:/)).toBeNull()
+    expect(autopilotSignal?.aborted).toBe(false)
+
+    // Resolving /api/hardware/autopilot later progressively enhances the concurrency recommendation
+    resolveAutopilot(json(highReport))
+    expect(
+      await screen.findByText('This machine: Apple M4 Pro · 36 GB unified memory · Recommended concurrency: 2'),
+    ).toBeInTheDocument()
+    expect(Array.from(select.options).map((o) => o.textContent)).toEqual([
+      '1 concurrent',
+      '2 concurrent (Recommended)',
+      '4 concurrent',
+      '8 concurrent',
+      'Unlimited',
+    ])
+    expect(screen.getByRole('button', { name: 'Apply recommended (2)' })).toBeInTheDocument()
+
+    // Unmounting while a pending /api/hardware/autopilot request is in flight aborts its signal cleanly
+    cleanup()
+    let pendingSignal: AbortSignal | undefined
+    let rejectPending!: (err: unknown) => void
+    vi.stubGlobal('fetch', vi.fn((path: string, init?: RequestInit) => {
+      if (path === '/api/settings') return Promise.resolve(json(view({ localLlmConcurrency: 1 })))
+      if (path === '/api/setup') return Promise.resolve(json(setup))
+      if (path === '/api/about') return Promise.resolve(json(about))
+      if (path === '/api/profile') return Promise.resolve(json({ content: '', updatedAt: null, maxChars: 4000 }))
+      if (path === '/api/hardware/autopilot') {
+        pendingSignal = init?.signal ?? undefined
+        return new Promise<Response>((_resolve, reject) => { rejectPending = reject })
+      }
+      return Promise.resolve(json({}, 404))
+    }))
+
+    const pendingView = show()
+    expect(await screen.findByLabelText('Local model concurrency')).toBeInTheDocument()
+    expect(pendingSignal?.aborted).toBe(false)
+    pendingView.unmount()
+    expect(pendingSignal?.aborted).toBe(true)
+    rejectPending(new DOMException('Aborted', 'AbortError'))
+    await Promise.resolve()
+    expect(pendingView.onSignedOut).not.toHaveBeenCalled()
   })
 })

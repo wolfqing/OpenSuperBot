@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { homedir, release } from 'node:os'
 import { join, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { BrowserWindow, Menu, Notification, Tray, app, dialog, ipcMain, nativeImage, net, session, shell, utilityProcess, type MenuItemConstructorOptions } from 'electron'
+import { BrowserWindow, Menu, Notification, Tray, app, dialog, ipcMain, nativeImage, net, session, shell, systemPreferences, utilityProcess, type MenuItemConstructorOptions } from 'electron'
 import { fetchNames, fetchSummary, notificationFor, quitQuestion, texts, trayStatus, watchGateway, type GatewayMessageEvent, type Summary } from './activity.js'
 import { diagnosticsText } from './diagnostics.js'
 import { registerDesktopApi } from './ipc.js'
@@ -11,7 +11,7 @@ import { loginItem } from './loginitem.js'
 import { aboutPage, dataUrl, errorPage, pageLang, startingPage } from './pages.js'
 import { appLayout, resources } from './paths.js'
 import { DEFAULT_PORT, choosePort, portInUse, probePort, readState, writeState } from './port.js'
-import { SAFE_WEB_PREFERENCES, downloadPath, permissionAllowed, secureContents } from './security.js'
+import { SAFE_WEB_PREFERENCES, downloadPath, isGateway, permissionAllowed, secureContents } from './security.js'
 import { createSupervisor, type FailReason } from './supervisor.js'
 import { checkForUpdate, type AvailableUpdate } from './updates.js'
 
@@ -396,15 +396,55 @@ function run() {
     })
   })
 
-  /** 权限只给网关的页、只给通知和写剪贴板；附件下载存进「下载」文件夹 */
+  /** 权限只给网关顶层主框架：通知、写剪贴板，以及仅主窗口可用的纯音频麦克风；附件下载存进「下载」文件夹 */
   function secureSession() {
     const s = session.defaultSession
+    const isMainWindowContents = (wc: Electron.WebContents | null): boolean =>
+      Boolean(wc && !wc.isDestroyed() && win && !win.isDestroyed() && wc === win.webContents)
+
     s.setPermissionRequestHandler((wc, permission, callback, details) => {
-      const ok = permissionAllowed(permission, details.requestingUrl || wc.getURL(), base(port))
-      if (!ok) say(`denied permission ${permission} to ${(details.requestingUrl || wc.getURL()).slice(0, 120)}`)
-      callback(ok)
+      const mediaTypes = 'mediaTypes' in details && Array.isArray(details.mediaTypes) ? details.mediaTypes : undefined
+      const securityOrigin = 'securityOrigin' in details && typeof details.securityOrigin === 'string' ? details.securityOrigin : undefined
+      // 严禁回退到 wc.getURL()：about:srcdoc 等沙箱子帧 requestingUrl 为空，回退会继承父页面网关地址
+      const url = details.requestingUrl || ''
+      const ok =
+        (permission !== 'media' || isMainWindowContents(wc)) &&
+        permissionAllowed(permission, url, base(port), {
+          isMainFrame: details.isMainFrame,
+          ...(securityOrigin !== undefined ? { securityOrigin } : {}),
+          ...(mediaTypes ? { mediaTypes } : {}),
+        })
+      if (!ok) {
+        say(`denied permission ${permission}${mediaTypes ? ` (${mediaTypes.join(',') || 'none'})` : ''} to ${url.slice(0, 120)}`)
+        callback(false)
+        return
+      }
+      if (permission === 'media' && process.platform === 'darwin') {
+        void systemPreferences
+          .askForMediaAccess('microphone')
+          .then((granted) => {
+            if (!granted) say('macOS microphone access denied')
+            const stillValid = Boolean(granted) && !wc.isDestroyed() && isMainWindowContents(wc) && isGateway(wc.getURL(), base(port))
+            callback(stillValid)
+          })
+          .catch((err) => {
+            say(`macOS microphone access check failed: ${err instanceof Error ? err.message : String(err)}`)
+            callback(false)
+          })
+        return
+      }
+      callback(true)
     })
-    s.setPermissionCheckHandler((_wc, permission, requestingOrigin) => permissionAllowed(permission, requestingOrigin, base(port)))
+    s.setPermissionCheckHandler((wc, permission, requestingOrigin, details) => {
+      if (permission === 'media' && !isMainWindowContents(wc)) return false
+      const checkUrl = requestingOrigin || details?.securityOrigin || ''
+      return permissionAllowed(permission, checkUrl, base(port), {
+        isMainFrame: details?.isMainFrame,
+        securityOrigin: details?.securityOrigin,
+        embeddingOrigin: details?.embeddingOrigin,
+        mediaType: details?.mediaType,
+      })
+    })
     s.on('will-download', (_e, item, wc) => {
       // OPENSUPERBOT_DESKTOP_DOWNLOADS 换个下载文件夹（冒烟测试用，不往真的「下载」里写）
       const dir = process.env.OPENSUPERBOT_DESKTOP_DOWNLOADS?.trim() || app.getPath('downloads')

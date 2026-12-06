@@ -2,7 +2,8 @@ import { useState } from 'react'
 import { ApiError, FieldErrors, downloadBrowser, saveSettings, testConnection, updateConnection, type ConnectionFields } from '../api'
 import { useT, type MessageKey, type T } from '../i18n'
 import { errorText, sandboxMissingText } from '../i18n/describe'
-import type { BrowserStatus, CheckResult, ConnectionsState, FieldError, ModelConnection, ProviderPreset, SetupInfo } from '../types'
+import type { BrowserStatus, CheckResult, ConnectionsState, FieldError, HardwareAutopilotReport, ModelConnection, ProviderPreset, SetupInfo } from '../types'
+import { LocalModelAutopilot } from './LocalModelAutopilot'
 import { CheckLine, NOTES, checkText, fieldText } from './ModelsDialog'
 import { StartAtLogin } from './StartAtLogin'
 import { useEscape } from './ConfirmDialog'
@@ -56,6 +57,10 @@ export function SetupWizard({ setup, providers, main, browser, language, onLangu
   const [apiKey, setApiKey] = useState('')
   const [baseURL, setBaseURL] = useState('')
   const [model, setModel] = useState('')
+  const [visionOverride, setVisionOverride] = useState<boolean | undefined>(undefined)
+  const [autopilotReport, setAutopilotReport] = useState<HardwareAutopilotReport | null>(null)
+  const [autopilotBaseURL, setAutopilotBaseURL] = useState('')
+  const [applyRecommendedConcurrency, setApplyRecommendedConcurrency] = useState(true)
   const [planOk, setPlanOk] = useState(false)
   const [check, setCheck] = useState<CheckResult | 'testing' | undefined>()
   /** 测通时用的模型：选了别的，保存前再测一次 */
@@ -64,13 +69,23 @@ export function SetupWizard({ setup, providers, main, browser, language, onLangu
   const [errors, setErrors] = useState<FieldError[]>([])
   const [busy, setBusy] = useState(false)
 
+  const mainLocked = new Set(main?.locked ?? [])
   const preset = providers.find((p) => p.id === providerId)
   const isCustom = providerId === 'custom'
+  const isOllama = preset?.id === 'ollama'
   /** 自定义和本机的（Ollama）地址要人自己确认；其余用预设的 */
   const showAddress = isCustom || preset?.region === 'local'
   const needsPlanOk = Boolean(preset?.plan) && !planOk
   /** 选的就是默认连接现在那一家、而且存了 key：不粘新的就沿用（网关只在地址没换时才用存着的 key） */
   const keyKept = Boolean(main && main.provider === providerId && main.key.set)
+  const recommendedConcurrency = autopilotReport?.recommendation.recommendedConcurrency ?? 1
+  const canOfferConcurrency = isOllama
+    && Boolean(autopilotReport)
+    && autopilotBaseURL === baseURL.trim()
+    && autopilotReport!.ollama.status !== 'remote_skipped'
+    && recommendedConcurrency > 1
+    && !autopilotReport!.localLlm.locked
+    && autopilotReport!.localLlm.currentConcurrency !== recommendedConcurrency
 
   const go = (next: Step) => { setErrors([]); setStep(next) }
 
@@ -91,14 +106,30 @@ export function SetupWizard({ setup, providers, main, browser, language, onLangu
     // 换了服务商：刚粘的 key 一起清掉，一家的 key 绝不带去另一家
     setProviderId(p.id)
     setApiKey('')
-    // 选回默认连接现在那一家：地址和模型照它现在的（演示模式的 stub 除外）
+    // 选回默认连接现在那一家：地址和模型照它现在的（演示模式的 stub 除外）；环境变量锁定的字段保持原样
     const same = main && main.provider === p.id
-    setBaseURL(same ? main.baseURL : p.baseURL)
-    setModel(same && main.model !== 'stub' ? main.model : p.defaultModel)
+    setBaseURL(main && mainLocked.has('baseURL') ? main.baseURL : same ? main.baseURL : p.baseURL)
+    setModel(main && mainLocked.has('model') ? main.model : same && main.model !== 'stub' ? main.model : p.defaultModel)
+    setVisionOverride(undefined)
+    setAutopilotReport(null)
+    setAutopilotBaseURL('')
+    setApplyRecommendedConcurrency(true)
     setPlanOk(false)
     setCheck(undefined)
     setModels([])
     go('key')
+  }
+
+  const handleAutopilotReport = (next: HardwareAutopilotReport | null) => {
+    setAutopilotReport(next)
+    setAutopilotBaseURL(next ? baseURL.trim() : '')
+  }
+
+  const selectAutopilotModel = (id: string, vision?: boolean) => {
+    if (mainLocked.has('model')) return
+    setModel(id)
+    setVisionOverride(mainLocked.has('vision') ? undefined : vision)
+    setCheck(undefined)
   }
 
   const fields = (m: string): ConnectionFields => ({
@@ -106,7 +137,19 @@ export function SetupWizard({ setup, providers, main, browser, language, onLangu
     ...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
     ...(showAddress ? { baseURL: baseURL.trim() } : {}),
     model: m.trim(),
+    ...(visionOverride !== undefined && !mainLocked.has('vision') ? { vision: visionOverride } : {}),
   })
+
+  /** 写入默认连接时绝不发环境变量锁定的字段，防止重开向导遇到 400 locked */
+  const saveFields = (m: string): ConnectionFields => {
+    const out: ConnectionFields = {}
+    if (!mainLocked.has('provider')) out.provider = providerId
+    if (!mainLocked.has('apiKey') && apiKey.trim()) out.apiKey = apiKey.trim()
+    if (!mainLocked.has('baseURL') && showAddress) out.baseURL = baseURL.trim()
+    if (!mainLocked.has('model')) out.model = m.trim()
+    if (!mainLocked.has('vision') && visionOverride !== undefined) out.vision = visionOverride
+    return out
+  }
 
   /** 测一次；通了返回 true */
   const runTest = async (m: string): Promise<boolean> => {
@@ -135,7 +178,10 @@ export function SetupWizard({ setup, providers, main, browser, language, onLangu
     if (model.trim() !== testedModel && !(await runTest(model))) return
     setBusy(true)
     try {
-      onConnections(await updateConnection(MAIN, fields(model)))
+      onConnections(await updateConnection(MAIN, saveFields(model)))
+      if (canOfferConcurrency && applyRecommendedConcurrency) {
+        await saveSettings({ localLlmConcurrency: recommendedConcurrency }).catch(() => {})
+      }
       go('computer')
     } catch (err) {
       setErrors(err instanceof FieldErrors ? err.errors : [{ key: '', code: 'invalid' }])
@@ -272,8 +318,29 @@ export function SetupWizard({ setup, providers, main, browser, language, onLangu
             {isCustom ? (
               <label>
                 <span className="conn-label">{t('models.form.model')}</span>
-                <input value={model} spellCheck={false} onChange={(e) => { setModel(e.target.value); setCheck(undefined) }} />
+                <input value={model} spellCheck={false} disabled={mainLocked.has('model')} onChange={(e) => { setModel(e.target.value); setCheck(undefined) }} />
               </label>
+            ) : null}
+            {isOllama ? (
+              <>
+                <LocalModelAutopilot
+                  mode="wizard"
+                  baseURL={baseURL}
+                  selectedModel={model}
+                  disabled={check === 'testing'}
+                  selectionDisabled={mainLocked.has('model')}
+                  initialReport={autopilotReport}
+                  initialBaseURL={autopilotBaseURL}
+                  onReport={handleAutopilotReport}
+                  onSelectModel={selectAutopilotModel}
+                />
+                {autopilotReport ? (
+                  <div className="setup-ollama-test-model">
+                    <span>{t('setup.ollama.testModel')}</span>
+                    <code>{model}</code>
+                  </div>
+                ) : null}
+              </>
             ) : null}
             {errorLines}
             <CheckLine result={check} model={model} />
@@ -303,10 +370,34 @@ export function SetupWizard({ setup, providers, main, browser, language, onLangu
             </p>
             <label>
               <span className="conn-label">{t('models.form.model')}</span>
-              <input value={model} list="setup-models" spellCheck={false} onChange={(e) => setModel(e.target.value)} />
+              <input value={model} list="setup-models" spellCheck={false} disabled={mainLocked.has('model')} onChange={(e) => { setModel(e.target.value); setVisionOverride(undefined) }} />
               <datalist id="setup-models">{models.map((m) => <option key={m} value={m} />)}</datalist>
             </label>
             {models.length ? <p className="setup-hint">{t('setup.model.listed', { count: models.length })}</p> : null}
+            {isOllama ? (
+              <LocalModelAutopilot
+                mode="wizard"
+                baseURL={baseURL}
+                selectedModel={model}
+                disabled={busy || check === 'testing'}
+                selectionDisabled={mainLocked.has('model')}
+                initialReport={autopilotReport}
+                initialBaseURL={autopilotBaseURL}
+                onReport={handleAutopilotReport}
+                onSelectModel={selectAutopilotModel}
+              />
+            ) : null}
+            {canOfferConcurrency ? (
+              <label className="conn-check-row setup-autopilot-concurrency">
+                <input
+                  type="checkbox"
+                  checked={applyRecommendedConcurrency}
+                  disabled={busy}
+                  onChange={(e) => setApplyRecommendedConcurrency(e.target.checked)}
+                />
+                <span>{t('setup.ollama.applyConcurrency', { count: recommendedConcurrency })}</span>
+              </label>
+            ) : null}
             {errorLines}
             {check && check !== 'testing' && !check.ok ? <CheckLine result={check} model={model} /> : null}
             {check === 'testing' ? <CheckLine result="testing" model={model} /> : null}

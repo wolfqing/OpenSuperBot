@@ -470,7 +470,8 @@ export function sanitizeItemData(raw: unknown, targetBlock?: SpaceBlock): SpaceI
       if (!Number.isFinite(val)) throw new SpaceSchemaError(`Field "${key}" must be a finite number`)
       clean = val
     } else if (typeof val === 'string') {
-      const maxStr = imageCols.has(key) ? 12_000 : 2_000
+      const isHydratedDataImage = !targetBlock && DATA_IMAGE_RE.test(val.trim())
+      const maxStr = imageCols.has(key) || isHydratedDataImage ? 12_000 : 2_000
       if (val.length > maxStr) throw new SpaceSchemaError(`Field "${key}" exceeds ${maxStr} characters`)
       if (urlCols.has(key) && val.trim() && !isSafeHttpUrl(val)) {
         throw new SpaceSchemaError(`Field "${key}" must be an http:// or https:// URL`)

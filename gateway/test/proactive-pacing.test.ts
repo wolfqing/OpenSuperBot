@@ -21,6 +21,7 @@ import {
   DEFAULT_WEBHOOK_COALESCE_MS,
   MAX_COALESCED_EVENTS,
   MAX_QUEUED_WEBHOOK_EVENTS,
+  createWebhookCoalescer,
   normalizeProactivePacing,
   pruneDeferredProactive,
 } from '../src/proactive/pacing.js'
@@ -82,6 +83,31 @@ describe('normalizeProactivePacing', () => {
       webhookCoalesceMs: 0,
       dailyNonUrgentCap: 3,
     })
+  })
+})
+
+describe('webhook coalescer busy retries', () => {
+  it('keeps an accepted batch and retries it when the teammate cannot start a workflow yet', async () => {
+    let attempts = 0
+    const delivered: string[] = []
+    const coalescer = createWebhookCoalescer({
+      coalesceMs: 0,
+      busyRetryMs: 5,
+      isRoutineRunning: () => false,
+      onFlush: (_routineId, payload) => {
+        attempts++
+        if (attempts === 1) return 'busy'
+        delivered.push(payload)
+        return 'ran'
+      },
+    })
+    try {
+      expect(coalescer.enqueue(7, 'accepted webhook body')).toEqual({ ok: true })
+      await vi.waitFor(() => expect(delivered).toEqual(['accepted webhook body']))
+      expect(attempts).toBe(2)
+    } finally {
+      coalescer.stopAll()
+    }
   })
 })
 

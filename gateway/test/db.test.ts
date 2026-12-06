@@ -358,18 +358,18 @@ describe('schema migrations', () => {
     upgraded.close()
   })
 
-  it('migrates v28 databases to v29 with local messaging channel tables', () => {
-    expect(SCHEMA_VERSION).toBe(29)
+  it('migrates v30 databases to v31 with local messaging channel tables', () => {
+    expect(SCHEMA_VERSION).toBe(31)
     const path = tempDb()
     const initial = openDb(path)
     initial.exec('DROP TABLE IF EXISTS channel_dedup; DROP TABLE IF EXISTS bot_channels; DROP TABLE IF EXISTS channel_accounts;')
-    initial.pragma('user_version = 28')
+    initial.pragma('user_version = 30')
     initial.close()
 
     const migrated: [number, number][] = []
     const upgraded = openDb(path, { onMigrate: (from, to) => migrated.push([from, to]) })
-    expect(migrated).toEqual([[28, 29]])
-    expect(schemaVersion(upgraded)).toBe(29)
+    expect(migrated).toEqual([[30, 31]])
+    expect(schemaVersion(upgraded)).toBe(31)
 
     upgraded
       .prepare(
@@ -404,5 +404,68 @@ describe('the per-teammate shell switch (schema v4)', () => {
     expect(setBotShell(db, 'bob', false)).toBe(true)
     expect(botShellEnabled(db, 'bob')).toBe(false)
     expect(setBotShell(db, 'nobody', true)).toBe(false)
+  })
+})
+
+describe('schema v29 and v30 migrations', () => {
+  it('migrates v28 databases to v29 and persists enabled + allowedApps safely', async () => {
+    const { openDb, getBotDesktopAx, setBotDesktopAx, upsertBot, SCHEMA_VERSION, schemaVersion } = await import('../src/db.js')
+    expect(SCHEMA_VERSION).toBe(31)
+
+    const path = join(mkdtempSync(join(tmpdir(), 'osb-v29-')), 'opensuperbot.db')
+    const initial = openDb(path)
+    // Simulate a genuine v28 DB without the two v29 columns
+    initial.exec('ALTER TABLE bots DROP COLUMN desktop_ax_enabled; ALTER TABLE bots DROP COLUMN desktop_ax_apps_json;')
+    initial.pragma('user_version = 28')
+    initial.close()
+
+    const migrated: [number, number][] = []
+    const db = openDb(path, { onMigrate: (from, to) => migrated.push([from, to]) })
+    expect(migrated).toEqual([[28, 31]])
+    expect(schemaVersion(db)).toBe(SCHEMA_VERSION)
+
+    upsertBot(db, { id: 'alice', name: 'Alice', role: '', emoji: '', soul_path: '' })
+    expect(getBotDesktopAx(db, 'alice')).toEqual({ enabled: false, allowedApps: [] })
+
+    expect(setBotDesktopAx(db, 'alice', { enabled: true, allowedApps: ['Notes', 'Finder'] })).toBe(true)
+    expect(getBotDesktopAx(db, 'alice')).toEqual({ enabled: true, allowedApps: ['Notes', 'Finder'] })
+
+    expect(setBotDesktopAx(db, 'alice', { enabled: false })).toBe(true)
+    expect(getBotDesktopAx(db, 'alice')).toEqual({ enabled: false, allowedApps: ['Notes', 'Finder'] })
+
+    expect(setBotDesktopAx(db, 'missing', { enabled: true })).toBe(false)
+    expect(getBotDesktopAx(db, 'missing')).toEqual({ enabled: false, allowedApps: [] })
+
+    // Malformed JSON degrades safely to empty array
+    db.prepare('UPDATE bots SET desktop_ax_apps_json = ? WHERE id = ?').run('{not-json', 'alice')
+    expect(getBotDesktopAx(db, 'alice')).toEqual({ enabled: false, allowedApps: [] })
+
+    db.close()
+  })
+})
+
+describe('routine workflow reference (schema v30)', () => {
+  it('adds workflow_id to an existing routine without changing its schedule or webhook key', async () => {
+    const { createRoutine } = await import('../src/routines.js')
+    const path = join(mkdtempSync(join(tmpdir(), 'osb-v30-')), 'opensuperbot.db')
+    const initial = openDb(path)
+    upsertBot(initial, { id: 'alice', name: 'Alice', role: '', emoji: '', soul_path: '' })
+    const routine = createRoutine(initial, {
+      botId: 'alice', name: 'Issue intake', cron: '', instructions: 'summarize new issues', webhook: true,
+    })
+    initial.exec('ALTER TABLE routines DROP COLUMN workflow_id;')
+    initial.pragma('user_version = 29')
+    initial.close()
+
+    const migrated: [number, number][] = []
+    const db = openDb(path, { onMigrate: (from, to) => migrated.push([from, to]) })
+    expect(migrated).toEqual([[29, 31]])
+    expect(schemaVersion(db)).toBe(31)
+    expect(db.prepare('SELECT name, cron, instructions, enabled, webhook_key, workflow_id FROM routines WHERE id = ?').get(routine.id))
+      .toMatchObject({
+        name: 'Issue intake', cron: '', instructions: 'summarize new issues', enabled: 1,
+        webhook_key: routine.webhook_key, workflow_id: null,
+      })
+    db.close()
   })
 })

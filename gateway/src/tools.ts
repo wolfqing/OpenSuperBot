@@ -5,6 +5,7 @@ import { PUBLISH_FEED_TOOL, PUBLISH_FEED_TOOL_NAME } from './feed/tools.js'
 import { MANAGE_GOAL_TOOL, MANAGE_GOAL_TOOL_NAME, UPDATE_GOAL_PROGRESS_TOOL } from './goals/tools.js'
 import type { ToolDef } from './llm.js'
 import type { RoutineMode } from './routines.js'
+import { CREATE_NBA_SPACE_TOOL, CREATE_NBA_SPACE_TOOL_NAME } from './spaces/nba.js'
 import {
   MANAGE_SPACE_TOOL,
   MANAGE_SPACE_TOOL_NAME,
@@ -305,7 +306,7 @@ const WORKFLOW_TOOLS: ToolDef[] = [
     function: {
       name: 'create_routine',
       description:
-        'Set up recurring work for yourself. Use cron when your operator says "every day", "each Monday", "from now on at 9". Use webhook when the work should start whenever another system calls in ("when a GitHub issue opens", "whenever the form is submitted"); your operator copies the webhook address from your computer panel. You may also propose one yourself when a task clearly repeats.',
+        'Set up recurring work for yourself. Use cron or webhook as the trigger. Give exactly one of instructions (for agent work), workflow_id, or workflow_title (to replay a saved browser workflow). Only use a workflow when your operator asks for it; workflow routines must use act mode and cannot take placeholder values. Use workflow_title only for an older workflow your operator named exactly; duplicate titles require workflow_id.',
       parameters: {
         type: 'object',
         properties: {
@@ -329,9 +330,17 @@ const WORKFLOW_TOOLS: ToolDef[] = [
             type: 'string',
             description: 'Optional active goal id (e.g. "goal-a1b2c3d4") this routine belongs to.',
           },
+          workflow_id: {
+            type: 'string',
+            description: 'ID of a saved browser workflow to replay when this routine fires. Use this instead of instructions; only act routines can replay workflows.',
+          },
+          workflow_title: {
+            type: 'string',
+            description: 'Exact title of an older saved workflow that is not in the prompt catalog. The gateway resolves it only when that title matches one workflow owned by this teammate.',
+          },
           instructions: { type: 'string', description: 'What to do each time it fires, written to yourself.' },
         },
-        required: ['name', 'instructions'],
+        required: ['name'],
       },
     },
   },
@@ -509,6 +518,7 @@ const RELAY_TOOL: ToolDef = {
  */
 export const OPERATOR_ONLY_TOOL_NAMES: ReadonlySet<string> = new Set([
   'save_memory', 'forget_memory', 'create_routine', 'stop_routine', MANAGE_GOAL_TOOL_NAME, MANAGE_SPACE_TOOL_NAME,
+  CREATE_NBA_SPACE_TOOL_NAME,
 ])
 
 export const BACKGROUND_CONTROL_TOOL_NAMES: ReadonlySet<string> = new Set([
@@ -634,6 +644,7 @@ export function buildTools(opts: {
   hasActiveGoals?: boolean
   /** 网关挂载了声明式空间（Spaces）时在操作者回合暴露 manage_space */
   hasSpaces?: boolean
+  hasNbaSpace?: boolean
   /** 当前同事拥有至少 1 个空间（viewer/editor）时暴露 space_read（watch 可用） */
   hasReadableSpaces?: boolean
   /** 当前同事拥有至少 1 个可编辑空间（editor）时在非 watch 回合暴露写条目工具 */
@@ -680,6 +691,7 @@ export function buildTools(opts: {
     ...(opts.hasGoals ? [MANAGE_GOAL_TOOL] : []),
     ...(opts.hasActiveGoals ? [UPDATE_GOAL_PROGRESS_TOOL] : []),
     ...(opts.hasSpaces ? [MANAGE_SPACE_TOOL] : []),
+    ...(opts.hasNbaSpace ? [CREATE_NBA_SPACE_TOOL] : []),
     ...(opts.hasReadableSpaces ? [SPACE_READ_TOOL] : []),
     ...(opts.hasEditableSpaces ? [SPACE_UPSERT_ITEM_TOOL, SPACE_DELETE_ITEM_TOOL] : []),
     ...(opts.canProposeRule === true ? [PROPOSE_MEMORY_RULE_TOOL] : []),

@@ -237,4 +237,42 @@ describe('spaces store & REST API (v17)', () => {
       rmSync(dataDir, { recursive: true, force: true })
     }
   })
+
+  it('preserves base64 data:image card covers longer than 2000 chars across DB read round-trips', async () => {
+    const db = seedDb()
+    const gw = createApp({ db, llm: quietLlm })
+    const created = await gw.app.request('/api/spaces', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ title: 'Inline SVG Cards', template: 'cards' }),
+    })
+    expect(created.status).toBe(201)
+    const { space } = (await created.json()) as { space: SpaceView }
+    const longSvg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><!-- ${'x'.repeat(2400)} --></svg>`
+    const dataUri = `data:image/svg+xml;base64,${Buffer.from(longSvg, 'utf8').toString('base64')}`
+    expect(dataUri.length).toBeGreaterThan(2500)
+    expect(dataUri.length).toBeLessThan(12000)
+
+    const added = await gw.app.request(`/api/spaces/${space.id}/items`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        blockId: 'gallery',
+        title: 'Vector Card',
+        status: 'featured',
+        data: { image: dataUri, eyebrow: 'Design', metric: '$0', summary: 'Intact after read' },
+      }),
+    })
+    expect(added.status).toBe(201)
+
+    const fetched = await (await gw.app.request('/api/spaces')).json() as SpacesSnapshot
+    const item = fetched.spaces.find((s) => s.id === space.id)?.items[0]
+    expect(item?.data).toEqual({
+      image: dataUri,
+      eyebrow: 'Design',
+      metric: '$0',
+      summary: 'Intact after read',
+    })
+    db.close()
+  })
 })

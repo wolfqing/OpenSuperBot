@@ -478,7 +478,7 @@ function formatExchangeMessage(row: RawThreadMessage, botName: string): string |
   return null
 }
 
-function isExternalOrTaintedAction(
+export function isExternalOrTaintedAction(
   db: Db,
   action: { tool: string; trigger: string; summary: string },
 ): boolean {
@@ -494,6 +494,7 @@ function isExternalOrTaintedAction(
     tool === 'space_read' ||
     tool === 'search_history' ||
     tool.startsWith('browser_') ||
+    tool.startsWith('desktop_') ||
     tool.startsWith('mail_') ||
     tool.startsWith('calendar_') ||
     tool.startsWith('slack_') ||

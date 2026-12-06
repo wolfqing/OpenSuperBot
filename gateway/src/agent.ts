@@ -18,6 +18,28 @@ import { checkBrowserUrl } from './browser-page.js'
 import { CHANNEL_READ_TOOL_NAMES, isChannelTool } from './channels/tools.js'
 import type { BotComputer, Shot } from './computer.js'
 import { CONNECTOR_READ_TOOL_NAMES, isConnectorTool } from './connectors/tools.js'
+import {
+  DESKTOP_AX_READ_TOOL_NAMES,
+  DESKTOP_AX_TOOL_NAMES,
+  DESKTOP_AX_WRITE_TOOL_NAMES,
+  buildDesktopAxTools,
+  checkBlockedDesktopApp,
+  evaluateDesktopAxGuardrail,
+  executeDesktopAxWrite,
+  isAppInAllowlist,
+  isDesktopAxGuardrailTool,
+  normalizeDesktopAppName,
+  normalizePathArg,
+  parseDesktopPressInput,
+  validateDesktopTypeText,
+  verifyTargetNotBlockedAtRuntime,
+  type DesktopAxDriver,
+  type DesktopAxElementNode,
+  type DesktopAxFocusManager,
+  type DesktopAxGuardrailHit,
+  type FrozenDesktopAxGuardrailExecution,
+} from './desktop-ax.js'
+import { redactSecrets } from './diagnostics.js'
 import type { DispatchPlanView } from './dispatch-plans.js'
 import { MAX_FEED_ITEMS_PER_TURN, PUBLISH_FEED_TOOL_NAME } from './feed/tools.js'
 import {
@@ -65,12 +87,14 @@ import {
   type PromptRoutine,
   type PromptSpace,
   type PromptVaultItem,
+  type PromptWorkflow,
   type TimedMessage,
 } from './prompts.js'
 import { createRepeatGuard } from './loop-guard.js'
 import { recallFlashbackContext } from './flashback.js'
 import { formatHistorySearchResult, searchBotHistory } from './history-search.js'
 import type { CreateRuleProposalResult } from './proactive/rule-proposals.js'
+import { CREATE_NBA_SPACE_TOOL_NAME } from './spaces/nba.js'
 import {
   MANAGE_SPACE_TOOL_NAME,
   MAX_SPACE_WRITES_PER_TURN,
@@ -80,6 +104,13 @@ import {
   type SpaceToolResult,
 } from './spaces/tools.js'
 import { validateReportPayload, type ReportPayload } from './report.js'
+import {
+  MAX_ROOM_REPLY_NUDGES,
+  buildRoomReplyNudge,
+  isRoomPassReply,
+  roomReplyFallbackText,
+  type RoomReplyGuard,
+} from './room-reply-guard.js'
 import type { Skill } from './skills.js'
 import { normalizeMode, normalizeSurface, type RoutineMode, type RoutineSurface } from './routines.js'
 import { DEFAULT_SPILL_THRESHOLD_CHARS, SHELL_SPILL_THRESHOLD_CHARS, detachSlice, spillToolOutput } from './spill.js'
@@ -128,11 +159,16 @@ export type AgentDeps = {
   getComputer?: () => Promise<BotComputer>
   /** 电脑是什么做的、有没有命令行；不传 = 容器电脑，有 shell */
   computer?: { kind?: 'docker' | 'local'; shell?: boolean }
+  browserOnly?: boolean
+  redactOutput?: (value: string) => string
   saveShot?: (botId: string, shot: Shot) => Promise<{ url: string; width: number; height: number }>
   memory?: string
+  /** <data>/profile.md：操作者个人工作画像 */
+  personalProfile?: string
   /** AGENTS.md：操作手册（硬边界在这里） */
   manual?: string
   routines?: PromptRoutine[]
+  workflows?: PromptWorkflow[]
   /**
    * 命中操作者的规则、且这一回合认规则时带回 rule：这次直接放行，bot 当场接着干。
    * rulesAllowed=false 时网关不放行；有规则本来能放行的话回 ruleHeld，chip 上告诉人为什么还是问了。
@@ -147,6 +183,24 @@ export type AgentDeps = {
     frozen: FrozenComputerGuardrailExecution
     editable: ApprovalEditable
   }) => Promise<{ approvalId: number }>
+  /** 本机显式 Opt-in 原生桌面无障碍控制运行时 */
+  desktopAx?: {
+    enabled: boolean
+    available: boolean
+    writeSupported: boolean
+    allowedApps: string[]
+    getState?: () =>
+      | Promise<{ enabled: boolean; available: boolean; writeSupported: boolean; allowedApps: string[] }>
+      | { enabled: boolean; available: boolean; writeSupported: boolean; allowedApps: string[] }
+    driver: DesktopAxDriver
+    focusManager: DesktopAxFocusManager
+  }
+  /** 原生桌面高危操作冻结审批护栏回调（不可编辑、不可记住） */
+  onDesktopAxGuardrailApproval?: (input: {
+    hit: DesktopAxGuardrailHit
+    frozen: FrozenDesktopAxGuardrailExecution
+  }) => Promise<{ approvalId: number }>
+  stopAfterGuardrailApproval?: () => boolean
   /** false = 关闭高危动作确定性护栏（仅底层沙箱单元测试用；默认开启） */
   actionGuardrail?: boolean
   onSaveMemory?: (rule: string) => Promise<{ rule: string; diff: string; total: number }>
@@ -162,10 +216,14 @@ export type AgentDeps = {
     mode: RoutineMode
     surface?: RoutineSurface
     goalId?: string
-  }) => Promise<{ id: number; name: string; cron: string; human: string; webhook: boolean; mode: RoutineMode }>
+    workflowTitle?: string
+    workflowId?: string
+  }) => Promise<{ id: number; name: string; cron: string; human: string; webhook: boolean; mode: RoutineMode; workflowId?: string; workflowTitle?: string }>
   onStopRoutine?: (id: number) => Promise<{ ok: boolean; name?: string; reason?: string }>
   hop?: number
-  group?: { title: string; members: string[]; teamCharter?: string }
+  group?: { title: string; members: string[]; teamCharter?: string; canPass?: boolean }
+  /** 群聊防漏回守卫：控制 [NO_REPLY] 礼让与必答场景单次纠偏兜底 */
+  roomReplyGuard?: RoomReplyGuard
   onMessageBot?: (input: { to: string; content: string; tainted?: boolean }) =>
     Promise<{ delivered: boolean; reason?: string; toName?: string }>
   onAskForLogin?: (input: { site: string; why: string }) => Promise<void>
@@ -218,6 +276,8 @@ export type AgentDeps = {
   priority?: LlmPriority
   /** 回合起点已带入外部不受信任载荷（如 MCP 写操作返回正文）：本回合直接标记 outside-data */
   tainted?: boolean
+  /** `false` additionally blocks standing rules without changing the caller's turn origin. */
+  allowStandingRules?: boolean
   /** 本回合已带入或读到外部不受信任数据时通知调用方（如群聊轮次将 speaker 的 taint 传给 Chief） */
   onTainted?: () => void
   /** 操作者发来的文件：传进历史里的附件消息，回一份怎么给模型看的说明。不传 = 只报文件名 */
@@ -272,6 +332,7 @@ export type AgentDeps = {
   /** 声明式活看板（Spaces）：按同事授权目录与读写执行钩子 */
   spaces?: PromptSpace[]
   onManageSpace?: (input: { args: Record<string, unknown> }) => SpaceToolResult
+  onCreateNbaSpace?: (input: { args: Record<string, unknown>; signal?: AbortSignal | undefined }) => Promise<SpaceToolResult>
   onSpaceRead?: (input: { args: Record<string, unknown> }) => { ok: boolean; text: string; spaceId?: string; goalId?: string | null; tainted?: boolean }
   onSpaceUpsertItem?: (input: { args: Record<string, unknown>; ruleBlock: RuleBlock | null }) => SpaceToolResult
   onSpaceDeleteItem?: (input: { args: Record<string, unknown>; ruleBlock: RuleBlock | null }) => SpaceToolResult
@@ -358,6 +419,8 @@ type TurnContext = AgentDeps & {
   loadedDeferredMcp: Set<string>
   /** 本回合最近一次已知的活动浏览器页面 URL（供确定性护栏来源绑定回退使用） */
   lastKnownBrowserUrl?: string
+  /** 本回合经 desktop_inspect_app 观察过的元素路径索引（防 path-only 绕过高危护栏或触碰密码框） */
+  inspectedDesktopNodes: Map<string, Map<string, DesktopAxElementNode>>
   markBotOutput?: () => void
   markBypassedPacing?: () => void
 }
@@ -467,7 +530,7 @@ export async function runTurn(
       && effectiveMode === 'act'
     const timeZone = deps.timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone
     const hasSkills = Boolean(deps.skills?.length && deps.onReadSkill)
-    const tools = buildTools({
+    const builtTools = buildTools({
       hasComputer,
       hasWiki,
       canRelay,
@@ -491,10 +554,29 @@ export async function runTurn(
       hasGoals: Boolean(deps.onManageGoal),
       hasActiveGoals: Boolean(deps.goals?.length && deps.onUpdateGoalProgress),
       hasSpaces: Boolean(deps.onManageSpace),
+      hasNbaSpace: Boolean(deps.onCreateNbaSpace),
       hasReadableSpaces: Boolean(deps.spaces?.length && deps.onSpaceRead),
       hasEditableSpaces: Boolean(deps.spaces?.some((s) => s.role === 'editor') && deps.onSpaceUpsertItem),
       hasWebResearch: Boolean(deps.onWebSearch || deps.onWebFetch),
     })
+    const desktopAxEnabledForTurn = Boolean(
+      deps.desktopAx?.enabled && deps.desktopAx.available && deps.origin !== 'webhook',
+    )
+    const desktopAxWriteForTurn = Boolean(
+      desktopAxEnabledForTurn &&
+      deps.desktopAx?.writeSupported === true &&
+      effectiveMode === 'act' &&
+      deps.origin === 'operator' &&
+      !isBackgroundTask &&
+      !isPipelineStep,
+    )
+    const desktopAxTools =
+      desktopAxEnabledForTurn && !deps.browserOnly
+        ? buildDesktopAxTools({ writeSupported: desktopAxWriteForTurn })
+        : []
+    const tools = deps.browserOnly
+      ? builtTools.filter((tool) => BROWSER_HANDOFF_TOOL_NAMES.has(tool.function.name))
+      : [...builtTools, ...desktopAxTools]
     const systemMessage: ChatMsg = {
       role: 'system',
       content: buildSystemPrompt(bot, soul, {
@@ -510,11 +592,22 @@ export async function runTurn(
         canDispatchPlan: allowDispatchPlan,
         isPipelineStep,
         computer: deps.computer,
+        ...(desktopAxEnabledForTurn && deps.desktopAx
+          ? {
+              desktopAx: {
+                enabled: true,
+                writeSupported: desktopAxWriteForTurn,
+                allowedApps: deps.desktopAx.allowedApps,
+              },
+            }
+          : {}),
         memory: deps.memory,
+        personalProfile: deps.personalProfile,
         group: deps.group,
         canRelay,
         manual: deps.manual,
         routines: deps.routines,
+        workflows: deps.workflows,
         goals: deps.goals,
         spaces: deps.spaces,
         connectors: deps.connectors,
@@ -612,10 +705,12 @@ export async function runTurn(
       (m) => m.kind === 'webhook' || (m.kind === 'bot_ref' && (m.payload as { tainted?: unknown } | null)?.tainted === true),
     )
     let taintedByOutsideData = deps.tainted === true || deps.origin === 'webhook'
-    const computeRuleBlock = (): RuleBlock | null =>
-      deps.origin !== 'operator'
+    const computeRuleBlock = (): RuleBlock | null => {
+      const block = deps.origin !== 'operator'
         ? (deps.origin ?? 'unknown')
         : (hasOutsideDataHistory || taintedByOutsideData) ? 'outside-data' : null
+      return block ?? (deps.allowStandingRules === false ? 'outside-data' : null)
+    }
     const initiallyTainted = hasOutsideDataHistory || taintedByOutsideData
     const activeTools = [...tools]
     const activeMcpReadToolNames = new Set(deps.mcpReadToolNames ?? [])
@@ -631,6 +726,7 @@ export async function runTurn(
       effectiveMode,
       proposedRuleThisTurn: false,
       observedFiles: new Map(),
+      inspectedDesktopNodes: new Map(),
       activeTools,
       activeMcpReadToolNames,
       loadedDeferredMcp,
@@ -650,10 +746,16 @@ export async function runTurn(
     if (initiallyTainted) notifyTainted()
     let imagesSeen = false
     const repeatGuard = createRepeatGuard()
+    const repeatPreviewArgs = (call: ToolCall) => deps.redactOutput
+      ? redactAgentValue(call.args, deps.redactOutput)
+      : call.args
     const meter = createContextMeter()
     let prefixModified = false
     let emptyRetries = 0
     const MAX_EMPTY_RESPONSE_RETRIES = 2
+    let ranToolCall = false
+    let roomReplyNudges = 0
+    let forceNoToolsNextStep = false
     const maxSteps = deps.maxSteps && deps.maxSteps > 0 ? Math.floor(deps.maxSteps) : DEFAULT_MAX_STEPS
     const turnMs = deps.turnTimeoutMs ?? DEFAULT_TURN_MS
     const priority = deps.priority ?? defaultPriority(deps.origin)
@@ -720,9 +822,12 @@ export async function runTurn(
           meter.resetAnchor()
         }
       }
+      const useNoTools = forceNoToolsNextStep
+      forceNoToolsNextStep = false
+      const stepToolChoice = useNoTools ? { toolChoice: 'none' as const } : {}
       let turn
       try {
-        turn = await llm.chat(messages, activeTools, { signal, priority, ...(prefixModified ? { prefixModified: true } : {}) })
+        turn = await llm.chat(messages, activeTools, { signal, priority, ...(prefixModified ? { prefixModified: true } : {}), ...stepToolChoice })
       } catch (err) {
         // 规范上下文溢出：原位激进剪枝旧工具结果后重试一次；若为 step-0 且挂载了临时 Flashback 块则剥离后重试
         if (!signal?.aborted && isContextOverflowError(err)) {
@@ -733,7 +838,7 @@ export async function runTurn(
             messages = pruned.messages
             prefixModified = true
             meter.resetAnchor()
-            turn = await llm.chat(messages, activeTools, { signal, priority, prefixModified: true })
+            turn = await llm.chat(messages, activeTools, { signal, priority, prefixModified: true, ...stepToolChoice })
           } else if (flashbackInjected) {
             messages = messages.filter(
               (m) => !(m.role === 'user' && /^<historical_context_[0-9a-f]+\b/i.test(String(m.content ?? ''))),
@@ -741,7 +846,7 @@ export async function runTurn(
             flashbackInjected = false
             prefixModified = true
             meter.resetAnchor()
-            turn = await llm.chat(messages, activeTools, { signal, priority, prefixModified: true })
+            turn = await llm.chat(messages, activeTools, { signal, priority, prefixModified: true, ...stepToolChoice })
           } else {
             throw err
           }
@@ -759,8 +864,9 @@ export async function runTurn(
       }
       if (signal?.aborted) return stopped(notify, silentStop)
       if (turn.toolCalls.length > 0) {
+        ranToolCall = true
         emptyRetries = 0
-        messages.push(turn.raw)
+        messages.push(deps.redactOutput ? redactToolCallMessage(turn.raw, deps.redactOutput) : turn.raw)
         let latestImage: string | undefined
         const reminders: string[] = []
         const isParallelSafe = (call: ToolCall): boolean =>
@@ -796,7 +902,7 @@ export async function runTurn(
               }
               messages.push({ role: 'tool', tool_call_id: entry.call.id, content: entry.outcome.text })
               latestImage = entry.outcome.image ?? latestImage
-              const nudge = repeatGuard.observe(entry.call.name, entry.call.args)
+              const nudge = repeatGuard.observe(entry.call.name, entry.call.args, repeatPreviewArgs(entry.call))
               if (nudge) reminders.push(nudge)
             }
           } else {
@@ -810,8 +916,9 @@ export async function runTurn(
               })
               messages.push({ role: 'tool', tool_call_id: call.id, content: outcome.text })
               latestImage = outcome.image ?? latestImage
-              const nudge = repeatGuard.observe(call.name, call.args)
+              const nudge = repeatGuard.observe(call.name, call.args, repeatPreviewArgs(call))
               if (nudge) reminders.push(nudge)
+              if (deps.stopAfterGuardrailApproval?.()) return 'stopped'
             }
           }
         }
@@ -820,6 +927,47 @@ export async function runTurn(
         continue
       }
       const text = turn.content?.trim()
+      const isPass = Boolean(text && isRoomPassReply(text))
+      if (deps.roomReplyGuard && effectiveMode === 'act' && !llm.isStub) {
+        if (botPostedVisible) {
+          if (isPass) {
+            return 'replied'
+          }
+        } else if (deps.roomReplyGuard.mode === 'optional' && !ranToolCall && isPass) {
+          deps.roomReplyGuard.onPass?.()
+          return 'replied'
+        } else if ((deps.roomReplyGuard.mode === 'required' || ranToolCall) && (!text || isPass)) {
+          const timedOut = turnMs > 0 && Date.now() - startedAt >= turnMs
+          if (roomReplyNudges < MAX_ROOM_REPLY_NUDGES && !timedOut && !signal?.aborted) {
+            roomReplyNudges++
+            if (isPass && text) {
+              messages.push({ role: 'assistant', content: text })
+            }
+            messages.push({
+              role: 'user',
+              content: buildRoomReplyNudge({ ranToolCall, wasPassToken: isPass }),
+            })
+            if (step + 1 >= maxSteps) {
+              step--
+              forceNoToolsNextStep = true
+            }
+            continue
+          }
+          const fallback = roomReplyFallbackText(bot.name, ranToolCall)
+          deps.onFinalText?.(fallback)
+          say(fallback)
+          deps.onTurnTextReply?.(fallback)
+          return 'replied'
+        } else if (deps.roomReplyGuard.mode === 'optional' && !ranToolCall && !text) {
+          if (emptyRetries < MAX_EMPTY_RESPONSE_RETRIES) {
+            emptyRetries++
+            step--
+            continue
+          }
+          deps.roomReplyGuard.onPass?.()
+          return 'replied'
+        }
+      }
       // 非 stub 模型静默空回复（且本回合尚未投递过报告/审批/提问等卡片）：复用原前缀原位重试，不再静默吞掉
       if (!text && !botPostedVisible && effectiveMode === 'act' && !llm.isStub) {
         if (emptyRetries < MAX_EMPTY_RESPONSE_RETRIES) {
@@ -834,29 +982,31 @@ export async function runTurn(
         (effectiveMode === 'watch' && Boolean(text && WATCH_QUIET.test(text))) ||
         (effectiveMode === 'prepare' && Boolean(text && PREPARE_QUIET.test(text)))
       if (text && !silent) {
-        deps.onFinalText?.(text)
+        const safeText = deps.redactOutput?.(text) ?? text
+        deps.onFinalText?.(safeText)
         if (deps.quietBuffer && deps.onQuietBuffer && !turnBypassedPacing) {
-          await deps.onQuietBuffer({ kind: 'text', summary: text, payload: { text } })
+          await deps.onQuietBuffer({ kind: 'text', summary: safeText, payload: { text: safeText } })
         } else if (deps.interceptProactiveOutput && !turnBypassedPacing) {
           const res = await deps.interceptProactiveOutput({
             kind: 'text',
-            summary: text,
-            payload: { text },
+            summary: safeText,
+            payload: { text: safeText },
             tainted: Boolean(ctx.turnTainted),
           })
           if (!res.intercepted) {
-            say(text)
+            say(safeText)
           }
         } else {
-          say(text)
+          say(safeText)
         }
       }
-      if (text) deps.onTurnTextReply?.(text)
+      if (text) deps.onTurnTextReply?.(deps.redactOutput?.(text) ?? text)
       return 'replied'
     }
   } catch (err) {
     if (signal?.aborted) return stopped(notify, deps.isBackgroundTask || deps.isPipelineStep)
-    notify({ notice: 'error', params: { name: bot.name, detail: err instanceof Error ? err.message : String(err) } })
+    const detail = err instanceof Error ? err.message : String(err)
+    notify({ notice: 'error', params: { name: bot.name, detail: deps.redactOutput?.(detail) ?? detail } })
     return 'error'
   } finally {
     activity.close()
@@ -914,8 +1064,10 @@ async function closeOut(
     const turn = await deps.llm.chat(messages, tools, { signal: deps.signal, toolChoice: 'none', priority })
     if (turn.usage) deps.onUsage?.(turn.usage)
     if (deps.signal?.aborted) return stopped(notify, deps.isBackgroundTask || deps.isPipelineStep)
-    const text = turn.content?.trim()
-    notify({ notice: 'paused', params: limit, ...(text ? { lead: text } : {}) })
+    const rawText = turn.content?.trim()
+    const filtered = rawText && !(deps.roomReplyGuard && isRoomPassReply(rawText)) ? rawText : ''
+    const safeText = filtered ? deps.redactOutput?.(filtered) ?? filtered : undefined
+    notify({ notice: 'paused', params: limit, ...(safeText ? { lead: safeText } : {}) })
   } catch {
     if (deps.signal?.aborted) return stopped(notify, deps.isBackgroundTask || deps.isPipelineStep)
     notify({ notice: 'paused', params: limit })
@@ -991,6 +1143,10 @@ const COMPUTER_TOOL_NAMES = new Set([
   'browser_press', 'browser_scroll', 'browser_back', 'browser_screenshot', 'ask_for_login',
 ])
 
+const BROWSER_HANDOFF_TOOL_NAMES = new Set([
+  'browser_goto', 'browser_extract', 'browser_click', 'browser_type', 'browser_press', 'browser_scroll', 'browser_back',
+])
+
 /** 请人接管不是「电脑上的一步」，它有自己的卡片 */
 const ACTIVITY_TOOL_NAMES = new Set([...COMPUTER_TOOL_NAMES].filter((name) => name !== 'ask_for_login'))
 
@@ -1007,6 +1163,75 @@ const WORKFLOW_TOOL_NAMES = new Set([
 const MAX_OPTIONS = 6
 const MAX_OPTION_CHARS = 80
 
+function redactAgentValue(value: unknown, redact: (value: string) => string): unknown {
+  if (typeof value === 'string') return redact(value)
+  if (typeof value === 'number' || typeof value === 'boolean') {
+    const text = String(value)
+    const safeText = redact(text)
+    return safeText === text ? value : safeText
+  }
+  if (Array.isArray(value)) return value.map((item) => redactAgentValue(item, redact))
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [redact(key), redactAgentValue(item, redact)]))
+  }
+  return value
+}
+
+function containsRedactableNativeText(value: unknown, redact: (value: string) => string): boolean {
+  if (typeof value === 'string') {
+    if (redact(value) !== value) return true
+    try {
+      const parsed = JSON.parse(value) as unknown
+      return parsed !== value && containsRedactableNativeText(parsed, redact)
+    } catch {
+      return false
+    }
+  }
+  if (typeof value === 'number' || typeof value === 'boolean') return redact(String(value)) !== String(value)
+  if (Array.isArray(value)) return value.some((item) => containsRedactableNativeText(item, redact))
+  if (value && typeof value === 'object') {
+    return Object.entries(value).some(([key, item]) => redact(key) !== key || containsRedactableNativeText(item, redact))
+  }
+  return false
+}
+
+function redactToolCallMessage(message: ChatMsg, redact: (value: string) => string): ChatMsg {
+  const { native, ...plainMessage } = message
+  const safe: ChatMsg = {
+    ...plainMessage,
+    ...(typeof message.content === 'string' ? { content: redact(message.content) } : {}),
+  }
+  if (Array.isArray(message.tool_calls)) {
+    safe.tool_calls = message.tool_calls.map((toolCall) => {
+      if (!toolCall || typeof toolCall !== 'object' || Array.isArray(toolCall)) return toolCall
+      const call = toolCall as Record<string, unknown>
+      const fn = call.function
+      if (!fn || typeof fn !== 'object' || Array.isArray(fn)) return toolCall
+      const functionData = fn as Record<string, unknown>
+      const rawArguments = functionData.arguments
+      let safeArguments = rawArguments
+      if (typeof rawArguments === 'string') {
+        try {
+          const parsed = JSON.parse(rawArguments) as unknown
+          const redacted = redactAgentValue(parsed, redact)
+          const compact = JSON.stringify(redacted)
+          safeArguments = compact === JSON.stringify(parsed) ? rawArguments : compact
+        } catch {
+          // Invalid tool JSON cannot be safely parsed for value-level redaction.
+          safeArguments = '{}'
+        }
+      } else if (rawArguments !== undefined) {
+        safeArguments = redactAgentValue(rawArguments, redact)
+      }
+      return { ...call, function: { ...functionData, arguments: safeArguments } }
+    })
+  }
+  // Keep opaque native signatures unchanged. If native content includes a private value,
+  // omit it and let the adapter rebuild from the safe content and tool calls above.
+  if (native && !containsRedactableNativeText(native, redact)) safe.native = native
+  return safe
+}
+
 async function execToolCall(
   deps: TurnContext,
   call: ToolCall,
@@ -1015,11 +1240,16 @@ async function execToolCall(
   onOutsideDataRead?: () => void,
 ): Promise<ToolOutcome> {
   const args = (call.args ?? {}) as Record<string, unknown>
+  const redactOutput = deps.redactOutput ?? ((value: string) => value)
+  const safeArgs = deps.redactOutput ? redactAgentValue(args, redactOutput) as Record<string, unknown> : args
+  if (deps.browserOnly && !BROWSER_HANDOFF_TOOL_NAMES.has(call.name)) {
+    return { text: `${call.name} is unavailable during workflow browser handoff.` }
+  }
   const started = Date.now()
   const log = (ok: boolean, extra?: string | { summary?: string; goalId?: string }) => {
     const summaryOverride = typeof extra === 'string' ? extra : extra?.summary
     const goalId = typeof extra === 'string' ? undefined : extra?.goalId
-    const finalSummary = summaryOverride || summarize(call.name, args)
+    const finalSummary = redactOutput(summaryOverride || summarize(call.name, safeArgs))
     const ms = Date.now() - started
     deps.onAction?.({ tool: call.name, summary: finalSummary, ok, ms, ...(goalId ? { goalId } : {}) })
     deps.onStepProgress?.({ tool: call.name, summary: finalSummary, ok, ms })
@@ -1027,21 +1257,31 @@ async function execToolCall(
   const failed = (err: unknown): ToolOutcome => {
     log(false)
     // 工具失败必须回喂模型（让它换招/如实汇报），而不是炸掉整个回合
-    return { text: `Tool ${call.name} failed: ${err instanceof Error ? err.message : String(err)}` }
+    return { text: redactOutput(`Tool ${call.name} failed: ${err instanceof Error ? err.message : String(err)}`) }
   }
   if (call.argsError) {
     log(false)
-    return { text: `Invalid JSON arguments for ${call.name}: ${call.argsError}. Fix the JSON object and try again.` }
+    return { text: redactOutput(`Invalid JSON arguments for ${call.name}: ${call.argsError}. Fix the JSON object and try again.`) }
   }
   // 没在清单里给它的工具，模型硬要调也不行：清单是给模型看的，这里才是门
-  if (deps.effectiveMode === 'watch' && !WATCH_TOOL_NAMES.has(call.name) && !deps.activeMcpReadToolNames.has(call.name)) {
+  if (
+    deps.effectiveMode === 'watch'
+    && !WATCH_TOOL_NAMES.has(call.name)
+    && !deps.activeMcpReadToolNames.has(call.name)
+    && !DESKTOP_AX_READ_TOOL_NAMES.has(call.name)
+  ) {
     log(false)
     return {
       text: `${call.name} is not available in a watch routine: this run only looks. `
         + 'If something should be done, hold it for approval and your operator decides.',
     }
   }
-  if (deps.effectiveMode === 'prepare' && !PREPARE_TOOL_NAMES.has(call.name) && !deps.activeMcpReadToolNames.has(call.name)) {
+  if (
+    deps.effectiveMode === 'prepare'
+    && !PREPARE_TOOL_NAMES.has(call.name)
+    && !deps.activeMcpReadToolNames.has(call.name)
+    && !DESKTOP_AX_READ_TOOL_NAMES.has(call.name)
+  ) {
     log(false)
     return {
       text: `${call.name} is not available in a prepare routine: this run allows reading, wiki_upsert, wiki_patch, write_file, `
@@ -1093,6 +1333,7 @@ async function execToolCall(
         return { text: res.error }
       }
       log(true)
+      deps.markBotOutput?.()
       return {
         text:
           `Draft dispatch plan "${res.plan.title}" (${res.plan.id}, ${res.plan.steps.length} steps) posted to the group thread. `
@@ -1164,6 +1405,23 @@ async function execToolCall(
     log(res.ok, res.goalId ? { goalId: res.goalId } : undefined)
     return { text: res.text }
   }
+  if (call.name === CREATE_NBA_SPACE_TOOL_NAME) {
+    if (!deps.onCreateNbaSpace) return failed('NBA Spaces are not available on this gateway.')
+    const step = activity.start(call.name, summarize(call.name, args))
+    const result = await deps.onCreateNbaSpace({ args, signal: deps.signal })
+    activity.finish(step, result.ok, Date.now() - started)
+    if (result.ok) onOutsideDataRead?.()
+    if (result.chip) {
+      events.onMessage(insertMessage(deps.db, {
+        threadId: deps.threadId,
+        sender: deps.bot.id,
+        kind: 'space_updated',
+        payload: result.chip,
+      }))
+    }
+    log(result.ok)
+    return { text: result.text }
+  }
   if (call.name === MANAGE_SPACE_TOOL_NAME) {
     if (!deps.onManageSpace) {
       log(false)
@@ -1220,7 +1478,7 @@ async function execToolCall(
       log(false)
       return { text: 'Public web research is not available on this gateway.' }
     }
-    const step = activity.start(call.name, summarize(call.name, args))
+    const step = activity.start(call.name, redactOutput(summarize(call.name, safeArgs)))
     try {
       const res = await handler(args)
       // 任何来自公网的内容都属于不可信外部数据，强制污染本回合（禁自动放行规则）
@@ -1409,7 +1667,7 @@ async function execToolCall(
       log(false)
       return { text: 'Vault is not available on this gateway.' }
     }
-    const step = activity.start(call.name, summarize(call.name, args))
+    const step = activity.start(call.name, redactOutput(summarize(call.name, safeArgs)))
     try {
       const res = await deps.onVaultFill({ args, ruleBlock: deps.ruleBlock, events })
       if (res.usedItemId) deps.usedVaultItemIds.add(res.usedItemId)
@@ -1433,7 +1691,7 @@ async function execToolCall(
       log(false)
       return { text: 'Team wiki is not available on this gateway.' }
     }
-    const step = activity.start(call.name, summarize(call.name, args))
+    const step = activity.start(call.name, redactOutput(summarize(call.name, safeArgs)))
     try {
       const res = await deps.onWikiTool({ name: call.name, args, turnTainted: deps.turnTainted })
       if (res.tainted) onOutsideDataRead?.()
@@ -1441,6 +1699,312 @@ async function execToolCall(
       activity.finish(step, res.ok, Date.now() - started)
       log(res.ok, res.summary)
       return { text: res.text }
+    } catch (err) {
+      activity.finish(step, false, Date.now() - started)
+      return failed(err)
+    }
+  }
+  if (DESKTOP_AX_TOOL_NAMES.has(call.name)) {
+    const redactDesktop = (text: string): string => {
+      let out = redactSecrets(text, { redactHomePath: false })
+      out = redactOutput(out)
+      if (deps.redactVaultText) {
+        const vaultIds = [...new Set([
+          ...deps.usedVaultItemIds,
+          ...(deps.vaultItems?.map((v) => v.id) ?? []),
+        ])]
+        if (vaultIds.length > 0) out = deps.redactVaultText(vaultIds, out)
+      }
+      return out
+    }
+    const indexDesktopNodes = (appKey: string, nodes: DesktopAxElementNode[]) => {
+      const byPath = new Map<string, DesktopAxElementNode>()
+      const walk = (list: DesktopAxElementNode[]) => {
+        for (const node of list) {
+          if (node.path.length > 0) byPath.set(node.path.join('.'), node)
+          if (node.children?.length) walk(node.children)
+        }
+      }
+      walk(nodes)
+      deps.inspectedDesktopNodes.set(appKey, byPath)
+    }
+    if (!deps.desktopAx || deps.origin === 'webhook') {
+      log(false)
+      return { text: 'Native desktop accessibility is not enabled for this teammate.' }
+    }
+    const step = activity.start(call.name, redactOutput(summarize(call.name, safeArgs)))
+    try {
+      const live = deps.desktopAx.getState ? await deps.desktopAx.getState() : deps.desktopAx
+      if (!live.enabled || !live.available) {
+        activity.finish(step, false, Date.now() - started)
+        log(false, 'desktop accessibility disabled')
+        return { text: 'Native desktop accessibility is disabled or unavailable for this teammate.' }
+      }
+      if (DESKTOP_AX_WRITE_TOOL_NAMES.has(call.name)) {
+        if (!live.writeSupported) {
+          activity.finish(step, false, Date.now() - started)
+          log(false, 'desktop write unsupported')
+          return { text: 'Native desktop write actions are not supported on this platform (read-only mode).' }
+        }
+        if (
+          deps.effectiveMode !== 'act' ||
+          deps.origin !== 'operator' ||
+          deps.isBackgroundTask ||
+          deps.isPipelineStep
+        ) {
+          activity.finish(step, false, Date.now() - started)
+          log(false, 'desktop write restricted to foreground operator turns')
+          return {
+            text: 'Native desktop write actions are only allowed during foreground operator-initiated act turns.',
+          }
+        }
+      }
+
+      if (call.name === 'desktop_list_apps') {
+        const running = await deps.desktopAx.driver.listApps()
+        const visible = running
+          .filter((a) => !a.blocked && !checkBlockedDesktopApp(a.name, a.bundleId).blocked)
+          .map((a) => ({
+            name: a.name,
+            bundleId: a.bundleId,
+            frontmost: a.frontmost,
+            allowed: isAppInAllowlist(a.name, live.allowedApps, a.bundleId),
+          }))
+        activity.finish(step, true, Date.now() - started)
+        log(true)
+        return {
+          text: truncate(redactDesktop(JSON.stringify({ allowedApps: live.allowedApps, runningApps: visible }))),
+        }
+      }
+
+      const appName = typeof args.app === 'string' ? args.app.trim() : ''
+      if (!appName) {
+        activity.finish(step, false, Date.now() - started)
+        log(false)
+        return { text: `${call.name} requires a non-empty "app" name.` }
+      }
+
+      const block = checkBlockedDesktopApp(appName)
+      if (block.blocked) {
+        activity.finish(step, false, Date.now() - started)
+        log(false, `blocked app (${block.category})`)
+        return {
+          text: `Blocked: "${redactDesktop(appName)}" is a hard-blocked desktop application (${block.category}) and cannot be accessed.`,
+        }
+      }
+      if (!isAppInAllowlist(appName, live.allowedApps)) {
+        activity.finish(step, false, Date.now() - started)
+        log(false, 'app not allowlisted')
+        return {
+          text: `Blocked: "${redactDesktop(appName)}" is not in your allowed desktop apps list. Ask your operator to add it in your computer panel.`,
+        }
+      }
+
+      const runtimeBlock = await verifyTargetNotBlockedAtRuntime(appName, deps.desktopAx.driver)
+      if (!runtimeBlock.ok) {
+        activity.finish(step, false, Date.now() - started)
+        log(false, `blocked app at runtime (${runtimeBlock.category})`)
+        return {
+          text: `Blocked: "${redactDesktop(appName)}" resolves to a hard-blocked desktop application (${runtimeBlock.category}) and cannot be accessed.`,
+        }
+      }
+
+      if (call.name === 'desktop_inspect_app') {
+        onOutsideDataRead?.()
+        const maxDepth =
+          typeof args.maxDepth === 'number' && Number.isFinite(args.maxDepth)
+            ? Math.max(1, Math.min(6, Math.floor(args.maxDepth)))
+            : undefined
+        const res = await deps.desktopAx.driver.inspectApp(appName, maxDepth ? { maxDepth } : undefined)
+        if (!res.ok) {
+          activity.finish(step, false, Date.now() - started)
+          log(false)
+          return { text: redactDesktop(res.error || `Could not inspect ${appName}.`) }
+        }
+        if (res.nodes) {
+          indexDesktopNodes(normalizeDesktopAppName(appName), res.nodes)
+        }
+        activity.finish(step, true, Date.now() - started)
+        log(true)
+        return { text: truncate(redactDesktop(JSON.stringify(res))) }
+      }
+
+      if (call.name === 'desktop_focus_app') {
+        const focusCheck = await deps.desktopAx.focusManager.verifyOrYieldForFocus(
+          deps.bot.id,
+          appName,
+          deps.desktopAx.driver,
+        )
+        if (!focusCheck.ok) {
+          activity.finish(step, false, Date.now() - started)
+          log(false, `yielded: ${focusCheck.reason}`)
+          return {
+            text: focusCheck.reason === 'another_bot_active'
+              ? 'Yielded (another_bot_active): another teammate currently holds desktop focus. Stop desktop actions and try again later.'
+              : 'Yielded (operator_focus_yield): your operator is active in another window. Stop desktop actions immediately, do not steal focus, and inform your operator.',
+          }
+        }
+        const res = await deps.desktopAx.driver.focusApp(appName)
+        if (!res.ok) {
+          deps.desktopAx.focusManager.release(deps.bot.id)
+          activity.finish(step, false, Date.now() - started)
+          log(false)
+          return { text: redactDesktop(res.error || `Could not focus ${appName}.`) }
+        }
+        activity.finish(step, true, Date.now() - started)
+        log(true)
+        return { text: redactDesktop(res.summary || `Focused ${appName}.`) }
+      }
+
+      if (isDesktopAxGuardrailTool(call.name)) {
+        let resolvedLabel: string | undefined
+        let execArgs: Record<string, unknown> = { ...args }
+
+        if (call.name === 'desktop_type') {
+          const textCheck = validateDesktopTypeText(args.text)
+          if (!textCheck.ok) {
+            activity.finish(step, false, Date.now() - started)
+            log(false, 'invalid desktop_type text')
+            return { text: textCheck.error }
+          }
+          execArgs.text = textCheck.text
+        }
+
+        if (call.name === 'desktop_click' || call.name === 'desktop_type') {
+          if (args.path !== undefined) {
+            const normPath = normalizePathArg(args.path)
+            if (!normPath) {
+              activity.finish(step, false, Date.now() - started)
+              log(false, 'invalid element path')
+              return { text: 'Invalid "path": must be a non-empty array of non-negative integers from desktop_inspect_app.' }
+            }
+            const cachedNode = deps.inspectedDesktopNodes
+              .get(normalizeDesktopAppName(appName))
+              ?.get(normPath.join('.'))
+            if (!cachedNode) {
+              activity.finish(step, false, Date.now() - started)
+              log(false, 'uninspected element path')
+              return {
+                text: `Cannot target element path [${normPath.join(', ')}] in "${redactDesktop(appName)}" without inspecting it first in this turn. Call desktop_inspect_app for "${redactDesktop(appName)}" first.`,
+              }
+            }
+            if (cachedNode.isPassword) {
+              activity.finish(step, false, Date.now() - started)
+              log(false, 'blocked: password field')
+              return { text: 'Refused: password fields cannot be clicked or typed into.' }
+            }
+            const joined = [cachedNode.title, cachedNode.description].filter(Boolean).join(' ').trim()
+            if (joined) resolvedLabel = joined
+            execArgs = {
+              ...execArgs,
+              path: normPath,
+              expectedRole: cachedNode.role,
+              expectedTitle: cachedNode.title,
+              expectedDescription: cachedNode.description ?? '',
+            }
+          } else {
+            const targetTitle = typeof args.title === 'string' ? args.title.trim() : ''
+            const targetDesc = typeof args.description === 'string' ? args.description.trim() : ''
+            if (!targetTitle && !targetDesc) {
+              activity.finish(step, false, Date.now() - started)
+              log(false, 'missing target title or description')
+              return {
+                text: `${call.name} requires either a "path" from desktop_inspect_app or a non-empty "title" or "description" (role-only targeting is not allowed).`,
+              }
+            }
+          }
+        }
+
+        if (call.name === 'desktop_press') {
+          const parsedKey = parseDesktopPressInput(args.key, args.modifiers)
+          if (!parsedKey.ok) {
+            activity.finish(step, false, Date.now() - started)
+            log(false, 'invalid key')
+            return { text: parsedKey.error }
+          }
+          execArgs = { key: parsedKey.key, modifiers: parsedKey.modifiers }
+        }
+
+        const guardrailRes = evaluateDesktopAxGuardrail(
+          call.name,
+          appName,
+          execArgs,
+          resolvedLabel ? { resolvedLabel } : undefined,
+        )
+        if (guardrailRes.blocked) {
+          if (!deps.onDesktopAxGuardrailApproval) {
+            activity.finish(step, false, Date.now() - started)
+            log(false, 'blocked by safety guardrail')
+            return {
+              text: 'Blocked by safety guardrail: operator approval is not available in this context.',
+            }
+          }
+          const frozen: FrozenDesktopAxGuardrailExecution = {
+            kind: 'desktop_ax_guardrail',
+            tool: call.name,
+            appName,
+            args: execArgs,
+            riskCode: guardrailRes.riskCode,
+          }
+          const held = await deps.onDesktopAxGuardrailApproval({ hit: guardrailRes, frozen })
+          deps.markBypassedPacing?.()
+          const reason: BlockReason = { code: 'always_asks' }
+          events.onMessage(
+            insertMessage(deps.db, {
+              threadId: deps.threadId,
+              sender: deps.bot.id,
+              kind: 'approval_request',
+              payload: {
+                approvalId: held.approvalId,
+                action: redactDesktop(guardrailRes.action),
+                detail: redactDesktop(guardrailRes.detail),
+                kind: guardrailRes.approvalKind,
+                target: redactDesktop(guardrailRes.target),
+                status: 'pending',
+                canRemember: false,
+                rememberBlocked: blockText(reason),
+                rememberReason: reason,
+              },
+            }),
+          )
+          const heldSummary = redactOutput(`held for approval: ${summarize(call.name, safeArgs)}`).slice(0, 140)
+          step.summary = heldSummary
+          activity.finish(step, true, Date.now() - started)
+          log(true, heldSummary)
+          return {
+            text: "Held by safety guardrail for your operator's approval. Stop here — do not retry or work around this desktop action until your operator decides.",
+          }
+        }
+
+        const focusCheck = await deps.desktopAx.focusManager.verifyOrYieldForWrite(
+          deps.bot.id,
+          appName,
+          deps.desktopAx.driver,
+        )
+        if (!focusCheck.ok) {
+          activity.finish(step, false, Date.now() - started)
+          log(false, `yielded: ${focusCheck.reason}`)
+          return {
+            text: focusCheck.reason === 'another_bot_active'
+              ? 'Yielded (another_bot_active): another teammate currently holds desktop focus. Stop desktop actions and try again later.'
+              : 'Yielded (operator_focus_yield): your operator switched to another window. Stop desktop actions immediately, do not retry or steal focus, and inform your operator.',
+          }
+        }
+
+        const res = await executeDesktopAxWrite(deps.desktopAx.driver, call.name, appName, execArgs)
+        if (!res.ok) {
+          activity.finish(step, false, Date.now() - started)
+          log(false)
+          return { text: redactDesktop(res.error || `Desktop action ${call.name} failed.`) }
+        }
+        activity.finish(step, true, Date.now() - started)
+        log(true)
+        return { text: redactDesktop(res.summary || `Completed ${call.name} in ${appName}.`) }
+      }
+
+      activity.finish(step, false, Date.now() - started)
+      log(false)
+      return { text: `Unknown desktop accessibility tool: ${call.name}` }
     } catch (err) {
       activity.finish(step, false, Date.now() - started)
       return failed(err)
@@ -1486,7 +2050,7 @@ async function execToolCall(
           expectedOrigin = undefined
         }
       }
-      const step = ACTIVITY_TOOL_NAMES.has(call.name) ? activity.start(call.name, summarize(call.name, args)) : null
+      const step = ACTIVITY_TOOL_NAMES.has(call.name) ? activity.start(call.name, redactOutput(summarize(call.name, safeArgs))) : null
       if (call.name !== 'shell' && !expectedOrigin) {
         if (step) activity.finish(step, false, Date.now() - started)
         log(false, 'blocked: missing page origin')
@@ -1520,19 +2084,19 @@ async function execToolCall(
             kind: 'approval_request',
             payload: {
               approvalId: held.approvalId,
-              action: guardrailRes.action,
-              detail: guardrailRes.detail,
+              action: redactOutput(guardrailRes.action),
+              detail: redactOutput(guardrailRes.detail),
               kind: guardrailRes.approvalKind,
-              target: guardrailRes.target,
+              target: redactOutput(guardrailRes.target),
               status: 'pending',
               canRemember: false,
               rememberBlocked: blockText(reason),
               rememberReason: reason,
-              editable,
+              ...(!deps.browserOnly ? { editable } : {}),
             },
           }),
         )
-        const heldSummary = `held for approval: ${summarize(call.name, args)}`.slice(0, 140)
+        const heldSummary = redactOutput(`held for approval: ${summarize(call.name, safeArgs)}`).slice(0, 140)
         if (step) {
           step.summary = heldSummary
           activity.finish(step, true, Date.now() - started)
@@ -1548,9 +2112,10 @@ async function execToolCall(
     }
   }
   if (BROWSER_OUTSIDE_DATA_TOOL_NAMES.has(call.name)) onOutsideDataRead?.()
-  const step = ACTIVITY_TOOL_NAMES.has(call.name) ? activity.start(call.name, summarize(call.name, args)) : null
+  const step = ACTIVITY_TOOL_NAMES.has(call.name) ? activity.start(call.name, redactOutput(summarize(call.name, safeArgs))) : null
   try {
     const outcome = await execComputerTool(deps, call.name, args, events)
+    if (outcome.text) outcome.text = redactOutput(outcome.text)
     if (deps.redactVaultText && deps.usedVaultItemIds.size > 0 && outcome.text) {
       outcome.text = deps.redactVaultText([...deps.usedVaultItemIds], outcome.text)
     }
@@ -1694,6 +2259,7 @@ function summarize(tool: string, args: Record<string, unknown>): string {
       const note = pick('note')
       return `${gid ? `${gid}: ` : ''}${note}`.slice(0, 120)
     }
+    case CREATE_NBA_SPACE_TOOL_NAME: return pick('title')
     case MANAGE_SPACE_TOOL_NAME: {
       const action = pick('action') || 'update'
       const detail = pick('title') || pick('space_id')
@@ -1782,6 +2348,22 @@ function summarize(tool: string, args: Record<string, unknown>): string {
       const title = pick('title')
       return (kind && slug ? `${kind}/${slug}` : [kind, title].filter(Boolean).join(': ')).slice(0, 120) || 'page'
     }
+    case 'desktop_list_apps':
+      return 'running desktop apps'
+    case 'desktop_inspect_app':
+    case 'desktop_focus_app':
+      return pick('app') || 'app'
+    case 'desktop_click':
+    case 'desktop_type': {
+      const app = pick('app')
+      const title = pick('title')
+      return `${app}${title ? ` · ${title}` : ''}`.slice(0, 120) || 'desktop element'
+    }
+    case 'desktop_press': {
+      const app = pick('app')
+      const key = pick('key')
+      return `${app}${key ? ` · ${key}` : ''}`.slice(0, 120) || 'desktop key'
+    }
     default:
       return isMcpToolName(tool) ? summarizeMcpArgs(args) : ''
   }
@@ -1866,6 +2448,7 @@ async function execBackgroundTool(
         ...(deps.turnTainted ? { tainted: true } : {}),
       })
       if (!res.ok) return { ok: false, text: res.error }
+      deps.markBotOutput?.()
       return {
         ok: true,
         text: JSON.stringify({
@@ -1983,9 +2566,10 @@ async function execWorkflowTool(
       return "Held for your operator's approval. Stop here — do not perform it."
     }
     case 'ask_operator': {
-      const question = String(args.question ?? '').trim()
+      const redactOutput = deps.redactOutput ?? ((value: string) => value)
+      const question = redactOutput(String(args.question ?? '')).trim()
       const raw = Array.isArray(args.options) ? args.options : []
-      const options = [...new Set(raw.map((o) => String(o ?? '').trim().slice(0, MAX_OPTION_CHARS)).filter(Boolean))]
+      const options = [...new Set(raw.map((o) => redactOutput(String(o ?? '')).trim().slice(0, MAX_OPTION_CHARS)).filter(Boolean))]
       if (!question) return 'ask_operator needs a one-line "question".'
       if (options.length < 2 || options.length > MAX_OPTIONS) {
         return `ask_operator needs 2 to ${MAX_OPTIONS} distinct options; for an open question, just ask in plain text.`
@@ -2011,6 +2595,7 @@ async function execWorkflowTool(
       const result = await deps.onProposeMemoryRule({ rule, reason, sourceTainted })
       if (result.created) {
         deps.proposedRuleThisTurn = true
+        deps.markBotOutput?.()
         return 'Proposed the rule to your operator for review. It will only be saved to MEMORY.md if they accept it.'
       }
       switch (result.reason) {
@@ -2061,10 +2646,18 @@ async function execWorkflowTool(
       const surface = args.surface !== undefined ? normalizeSurface(args.surface, mode) : undefined
       const goalId = typeof args.goal_id === 'string' && args.goal_id.trim() ? args.goal_id.trim() : undefined
       const instructions = String(args.instructions ?? '').trim()
-      if (!routineName || !instructions) return 'create_routine needs "name" and "instructions".'
+      const workflowId = typeof args.workflow_id === 'string' && args.workflow_id.trim() ? args.workflow_id.trim() : undefined
+      const workflowTitle = typeof args.workflow_title === 'string' && args.workflow_title.trim() ? args.workflow_title.trim() : undefined
+      const workSelectors = [Boolean(instructions), Boolean(workflowId), Boolean(workflowTitle)].filter(Boolean).length
+      if (!routineName || workSelectors !== 1) {
+        return 'create_routine needs a "name" and exactly one of "instructions", "workflow_id", or "workflow_title".'
+      }
       if (!cron && !webhook) return 'create_routine needs a "cron" schedule, "webhook": true, or both.'
+      if ((workflowId || workflowTitle) && mode !== 'act') return 'Saved workflows can only be used with an act routine.'
       const routine = await deps.onCreateRoutine({
         name: routineName, cron, instructions, webhook, mode, ...(surface ? { surface } : {}), ...(goalId ? { goalId } : {}),
+        ...(workflowId ? { workflowId } : {}),
+        ...(workflowTitle ? { workflowTitle } : {}),
       })
       // webhook 的密钥只在操作者的电脑面板里出现，不进线程、也就不进模型的上下文
       events.onMessage(insertMessage(deps.db, {
@@ -2072,8 +2665,13 @@ async function execWorkflowTool(
         payload: {
           routineId: routine.id, name: routine.name, cron: routine.cron, human: routine.human, webhook: routine.webhook,
           mode: routine.mode,
+          ...(routine.workflowId ? { workflowId: routine.workflowId } : {}),
         },
       }))
+      if (routine.workflowId) {
+        return `Routine "${routine.name}" will run saved workflow ${routine.workflowId} (${routine.human}).`
+          + (routine.webhook ? ' Your operator copies its webhook address from your computer panel.' : '')
+      }
       return `Routine "${routine.name}" ${routine.cron ? 'scheduled' : 'set up'} (${routine.human}).`
         + (routine.webhook ? ' Your operator copies its webhook address from your computer panel.' : '')
     }

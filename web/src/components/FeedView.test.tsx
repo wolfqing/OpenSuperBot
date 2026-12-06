@@ -585,4 +585,24 @@ describe('FeedView', () => {
     await userEvent.click(screen.getByRole('button', { name: /Vendor Board/ }))
     expect(screen.getByText('Hello board')).toBeInTheDocument()
   })
+
+  it('renders a Meeting notes entry button in the Today header when onOpenMeetingNotes is provided', async () => {
+    const onOpenMeetingNotes = vi.fn()
+    render(
+      <FeedView
+        state={SNAPSHOT}
+        roster={ROSTER}
+        onChange={() => {}}
+        onOpenMeetingNotes={onOpenMeetingNotes}
+        onOpenThread={() => {}}
+        onOpenComputer={() => {}}
+        onDecide={() => {}}
+        onAnswer={() => {}}
+      />,
+    )
+
+    const btn = screen.getByRole('button', { name: 'Meeting notes' })
+    await userEvent.click(btn)
+    expect(onOpenMeetingNotes).toHaveBeenCalledTimes(1)
+  })
 })

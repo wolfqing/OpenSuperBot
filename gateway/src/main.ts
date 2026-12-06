@@ -141,6 +141,7 @@ const gateway = createApp({
   autoDistill: true,
   proactivePacing: true,
   builtinSkills: true,
+  desktopAx: true,
 })
 const { app, hub } = gateway
 

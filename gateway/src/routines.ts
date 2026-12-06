@@ -20,6 +20,8 @@ export type RoutineRow = {
   surface?: RoutineSurface
   /** 可选关联的目标 id（goals.id）；目标暂停/完成后定时触发会自动跳过 */
   goal_id?: string | null
+  /** 可选保存的 browser workflow；例行任务触发时按该 workflow 回放，而不是叫模型执行 instructions。 */
+  workflow_id?: string | null
 }
 
 export type RoutineMode = 'act' | 'watch' | 'prepare'
@@ -84,6 +86,7 @@ export function createRoutine(
     mode?: RoutineMode
     surface?: RoutineSurface
     goalId?: string | null
+    workflowId?: string | null
   },
 ): RoutineRow {
   const key = input.webhook ? randomBytes(18).toString('base64url') : null
@@ -91,9 +94,9 @@ export function createRoutine(
   const surface = normalizeSurface(input.surface, mode)
   const goalId = input.goalId ?? null
   const info = db.prepare(
-    `INSERT INTO routines (bot_id, name, cron, instructions, enabled, created_at, webhook_key, mode, surface, goal_id)
-     VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?)`,
-  ).run(input.botId, input.name, input.cron, input.instructions, Date.now(), key, mode, surface, goalId)
+    `INSERT INTO routines (bot_id, name, cron, instructions, enabled, created_at, webhook_key, mode, surface, goal_id, workflow_id)
+     VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)`,
+  ).run(input.botId, input.name, input.cron, input.instructions, Date.now(), key, mode, surface, goalId, input.workflowId ?? null)
   return db.prepare('SELECT * FROM routines WHERE id = ?').get(Number(info.lastInsertRowid)) as RoutineRow
 }
 
