@@ -1517,7 +1517,7 @@ export const zhCN: Record<MessageKey, string> = {
   'meetings.record.pause': '暂停',
   'meetings.record.resume': '继续',
   'meetings.record.stop': '停止录音',
-  'meetings.record.discard': '丢弃录音',
+  'meetings.record.discard': '放弃录音',
   'meetings.record.ready': '点击「开始录音」采集麦克风声音；在你点击转写前，音频仅保留在本地内存中。',
   'meetings.record.recording': '正在录音…',
   'meetings.record.paused': '已暂停',

@@ -84,5 +84,5 @@
 1. 主控汇总运行 `pnpm typecheck`、`pnpm build` 与全部受影响 Gateway + Web 测试套件。
 2. 派发 `research` 子代理对整个 `origin/main..HEAD` 分支做对抗式安全、并发、SSR/SSRF、隐私与前端竞态审查。
 3. 修复审查发现的全部问题并补充回归测试，复跑完整验证。
-4. 更新 [linger_learning_report.md](file:///Users/qingmacbookpro/.gemini/antigravity/brain/64ad7895-c7cb-4f01-a967-6a6b597729d0/linger_learning_report.md) 标记 Phase 15 完成。
+4. 更新学习进度报告，标记 Phase 15 完成。
 5. 若 `origin/main` 有新提交则先在工作树合入再验证，随后 `git push origin HEAD:main`，清理工作树与临时分支。
