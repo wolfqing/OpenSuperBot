@@ -357,7 +357,7 @@ official xAI product. [Download the latest release](https://github.com/wolfqing/
 
 - [ ] **teach-mode** — record a browser demonstration once and keep it as a workflow the teammate can run again,
       by hand or from a routine. Typed browser recording and deterministic replay ([docs/workflows.md](docs/workflows.md))
-      are in; UI controls and routine integration are tracked in [#1](../../issues/1)
+      are in; UI controls and routine integration are tracked in [#1](https://github.com/wolfqing/OpenSuperBot/issues/1)
 - [x] **Computers without Docker** on macOS and Linux — a browser profile and a folder per teammate, commands
       off by default and sandboxed when on (v0.4.0); on Windows, the browser and the folder
 - [x] **Desktop app with a first-run wizard** on macOS and Linux — no Docker, Node or terminal needed, menu bar /

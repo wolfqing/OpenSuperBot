@@ -19,6 +19,7 @@
     "build": "pnpm --filter @opensuperbot/web build && pnpm --filter @opensuperbot/gateway build && pnpm --filter @opensuperbot/desktop build",
     "start": "pnpm --filter @opensuperbot/gateway start",
     "desktop": "pnpm build && pnpm --filter @opensuperbot/desktop start",
+    "check": "node scripts/check-invariants.mjs",
     "typecheck": "pnpm -r typecheck",
     "test": "pnpm -r --workspace-concurrency=1 test",
     "desktop:package": "node desktop/scripts/stage.mjs && pnpm --filter @opensuperbot/desktop package",

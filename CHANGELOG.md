@@ -43,6 +43,14 @@ names.
 
 - Fixed missing `--surface`, `--surface-2`, and `--muted` CSS theme aliases across dark and light themes so Goals and
   Spaces cards inherit consistent surface elevation and typography contrast.
+- **Executable repo/i18n invariant enforcement & agent-doc pruning.** Added `scripts/check-invariants.mjs` (`pnpm check`
+  in CI: telemetry SDK ban, personal-path leak guard, broken relative link check, desktop staging check, and 1,500 B cap
+  on `AGENTS.md`/`CONTRIBUTING.md`), `gateway/test/repo-invariants.test.ts` (tool-registry validation, `WATCH`/`PREPARE`/
+  `OPERATOR_ONLY` boundaries, loopback default, channel handle normalization), and `web/src/i18n/glossary.test.ts`
+  (Chinese terminology, corner quotes, digit-unit spacing, placeholder multiplicity parity); fixed 4 glossary regressions
+  in `web/src/i18n/zh-CN.ts` and 2 broken issue links in `README.md`/`README.zh-CN.md`; pruned 27 historical/stale
+  `docs/superpowers/*` files (-415 KB), shrunk `CONTRIBUTING.md`, and added concise root `AGENTS.md` (500 B) based on
+  an 18-replicate blinded A/B/C ablation.
 
 ### Security
 
