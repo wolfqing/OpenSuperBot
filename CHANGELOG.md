@@ -21,9 +21,10 @@ names.
 
 ### Security
 
-- **Transitive `tar` and `cross-spawn` overrides.** Pinned transitive `electron-builder` dependencies to `tar@^8.0.2`
-  (resolving `GHSA-98v3-7xjr-fg83`, `GHSA-25mm-r35j-6hgm`, `GHSA-7c32-79xj-j3jp` and related `node-tar` extraction
-  advisories) and `cross-spawn@^7.1.2` (resolving `GHSA-ghv9-86vm-4v8m` on Windows).
+- **Transitive `tar`, `cross-spawn`, and `minimatch` overrides.** Pinned transitive `electron-builder` dependencies
+  to `tar@^8.0.2` (resolving `GHSA-98v3-7xjr-fg83`, `GHSA-25mm-r35j-6hgm`, `GHSA-7c32-79xj-j3jp` and related
+  `node-tar` extraction advisories), `cross-spawn@^7.1.2` (resolving `GHSA-ghv9-86vm-4v8m` on Windows), and
+  `minimatch@^11.0.10` (`>=7.0.0 <11.0.10`, resolving `GHSA-3924-r96c-gp9w`).
 
 ## [0.9.1] - 2026-11-30
 
