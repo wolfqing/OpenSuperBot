@@ -35,8 +35,8 @@ function isSafeHttpUrl(raw: string): boolean {
 }
 
 function currentThemeMode(): 'dark' | 'light' {
-  if (typeof document === 'undefined') return 'dark'
-  return document.documentElement.getAttribute('data-theme') === 'light' ? 'light' : 'dark'
+  if (typeof document === 'undefined') return 'light'
+  return document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light'
 }
 
 function safeJsonForScript(value: unknown): string {
@@ -47,10 +47,10 @@ function hostTokensStyle(mode: 'dark' | 'light', accent: SpaceAccent): string {
   const palette = (mode === 'light' ? LIGHT_ACCENTS : DARK_ACCENTS)[accent]
   const vars = mode === 'light'
     ? `color-scheme: light;
-      --bg: #f6f7f9; --bg-card: #ffffff; --bg-raised: #eef0f4; --bg-input: #ffffff; --bg-subtle: rgba(15,23,42,0.03);
-      --text: #14161a; --text-dim: #525a69; --text-faint: #657082;
-      --border: rgba(15,23,42,0.085); --border-strong: rgba(15,23,42,0.15);
-      --green: #15803d; --amber: #b4690e; --red: #c93a33; --blue: #1d6ce0;`
+      --bg: #FAF9F5; --bg-card: #FFFFFF; --bg-raised: #F5F4EE; --bg-input: #FFFFFF; --bg-subtle: rgba(24,24,22,0.035);
+      --text: #181816; --text-dim: #6B6A65; --text-faint: #9C9A92;
+      --border: #E6E4DD; --border-strong: #D6D3C9;
+      --green: #2E7D32; --amber: #C85A32; --red: #C84532; --blue: #4E5BD5;`
     : `color-scheme: dark;
       --bg: #0c0f19; --bg-card: #1e2233; --bg-raised: #121625; --bg-input: #141827; --bg-subtle: rgba(71,81,122,0.14);
       --text: #ffffff; --text-dim: #aeb4c9; --text-faint: #7a7f93;

@@ -63,8 +63,8 @@ export const pageLang = (locale: string): PageLang => (locale.toLowerCase().star
 const esc = (s: string) => s.replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[ch]!)
 
 const STYLE = `
-:root { color-scheme: dark light; --bg: #0c0f19; --card: #1e2233; --text: #ffffff; --dim: #aeb4c9; --border: rgba(122, 127, 147, 0.24); --red: #f06c6c; --glow: rgba(71, 81, 122, 0.22); --card-top: rgba(255, 255, 255, 0.065); --shadow: rgba(3, 5, 11, 0.56); }
-@media (prefers-color-scheme: light) { :root { --bg: #f6f7f9; --card: #fff; --text: #14161a; --dim: #5c6270; --border: #dfe2e8; --red: #c93a33; --glow: transparent; --card-top: rgba(255, 255, 255, 0.8); --shadow: rgba(15, 23, 42, 0.12); } }
+:root { color-scheme: light dark; --bg: #F5F4EE; --card: #FFFFFF; --text: #181816; --dim: #6B6A65; --border: #E6E4DD; --red: #C85A32; --glow: transparent; --card-top: rgba(255, 255, 255, 0.8); --shadow: rgba(24, 24, 22, 0.08); }
+@media (prefers-color-scheme: dark) { :root { --bg: #0c0f19; --card: #1e2233; --text: #ffffff; --dim: #aeb4c9; --border: rgba(122, 127, 147, 0.24); --red: #f06c6c; --glow: rgba(71, 81, 122, 0.22); --card-top: rgba(255, 255, 255, 0.065); --shadow: rgba(3, 5, 11, 0.56); } }
 * { box-sizing: border-box; }
 body { margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 48px 24px 24px;
   background: radial-gradient(ellipse 72% 44% at 50% -10%, var(--glow), transparent 72%), var(--bg); color: var(--text); font: 14px/1.6 -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'PingFang SC', sans-serif;

@@ -678,4 +678,36 @@ describe('Thread', () => {
     expect(screen.getByRole('button', { name: /Scan Hacker News/ })).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /Add NVDA, BTC/ })).toBeNull()
   })
+
+  it('supports drawer variant with prefillDraft auto-focus, collapse, and full-view expansion', async () => {
+    const user = userEvent.setup()
+    const onCollapseDrawer = vi.fn()
+    const onExpandToFull = vi.fn()
+    const { container } = render(
+      <Thread
+        conversation={dm}
+        roster={roster}
+        messages={[]}
+        thinking={false}
+        variant="drawer"
+        prefillDraft={{ key: 1, text: 'Regarding "Lean 4", explain ' }}
+        onCollapseDrawer={onCollapseDrawer}
+        onExpandToFull={onExpandToFull}
+        onSend={() => {}}
+        onDecide={() => {}}
+      />,
+    )
+
+    const aside = container.querySelector('aside.thread.thread-drawer')
+    expect(aside).not.toBeNull()
+    const box = screen.getByRole('textbox') as HTMLTextAreaElement
+    expect(box.value).toBe('Regarding "Lean 4", explain ')
+    expect(document.activeElement).toBe(box)
+
+    await user.click(screen.getByRole('button', { name: 'Expand to full view' }))
+    expect(onExpandToFull).toHaveBeenCalledTimes(1)
+
+    await user.click(screen.getByRole('button', { name: 'Collapse chat drawer' }))
+    expect(onCollapseDrawer).toHaveBeenCalledTimes(1)
+  })
 })

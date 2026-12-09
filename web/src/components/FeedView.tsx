@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import {
   ApiError,
   SignedOut,
@@ -15,6 +15,7 @@ import {
   incubateIdea,
   markAllFeedRead,
   promoteFeedToIdea,
+  promoteFeedToTodo,
   runAllFeedTopics,
   runFeedTopic,
   updateFeedItemStatus,
@@ -41,14 +42,19 @@ import { BotAvatar } from './BotAvatar'
 import type { Roster } from './ConnectorsDialog'
 import { GoalsView } from './GoalsView'
 import {
+  ArchiveIcon,
+  CheckSquareIcon,
   ClockIcon,
   CpuSparkleIcon,
   ExternalLinkIcon,
+  FileTextIcon,
   InboxIcon,
   LayoutGridIcon,
   LightbulbIcon,
+  MessageSquareIcon,
   MicIcon,
   NewspaperIcon,
+  PanelRightIcon,
   PlusIcon,
   RotateCwIcon,
   SidebarIcon,
@@ -69,9 +75,21 @@ function formatTime(ts: number, t: T, now = new Date()): string {
     : `${at.toLocaleDateString(t.locale, { month: 'short', day: 'numeric' })} ${time}`
 }
 
-export type TodayTab = 'briefings' | 'ideas' | 'goals' | 'spaces'
+export type TodayTab = 'today' | 'briefings' | 'ideas' | 'goals' | 'spaces'
 
 type FeedFilter = 'all' | 'unread' | 'proposal'
+
+function formatHeaderDate(locale: string | undefined, now = new Date()): string {
+  return now.toLocaleDateString(locale, { month: 'short', day: 'numeric', weekday: 'short' })
+}
+
+function hostnameOf(url: string): string {
+  try {
+    return new URL(url).hostname.replace(/^www\./, '')
+  } catch {
+    return ''
+  }
+}
 
 const STARTER_PROMPTS: ReadonlyArray<{ titleKey: MessageKey; promptKey: MessageKey }> = [
   { titleKey: 'feed.custom.starter1Title', promptKey: 'feed.custom.starter1Prompt' },
@@ -95,6 +113,12 @@ export function FeedView({
   onOpenComputer,
   tab: controlledTab,
   onTabChange,
+  hideTopTabs,
+  externalTopicFormTrigger,
+  onFollowupInDrawer,
+  onGenerateBriefing,
+  drawerCollapsed,
+  onOpenDrawer,
   goals,
   onGoalsChange,
   onRefreshGoals,
@@ -119,6 +143,17 @@ export function FeedView({
   /** 可选受控二级标签（默认落于 briefings「动态」） */
   tab?: TodayTab
   onTabChange?: (next: TodayTab) => void
+  /** 三栏模式下由左栏承担一级导航时，隐藏顶部重复的 Tabs 条 */
+  hideTopTabs?: boolean
+  /** 从 ⌘K 触发打开「新建订阅追踪」表单 */
+  externalTopicFormTrigger?: number
+  /** 三栏模式下：点击卡片「追问」时联动右侧伴随对话抽屉 */
+  onFollowupInDrawer?: (item: FeedItem) => void
+  /** 三栏模式下：点击卡片「生成简报」时将上下文送入 Chief 抽屉 */
+  onGenerateBriefing?: (item: FeedItem) => void
+  /** 右侧伴随对话抽屉当前是否已收起，收起时在页头显示展开按钮 */
+  drawerCollapsed?: boolean
+  onOpenDrawer?: () => void
   /** 嵌入在今日顶栏「待办与目标」二级标签下的快照与回调 */
   goals?: GoalsSnapshot | null
   onGoalsChange?: (next: GoalsSnapshot) => void
@@ -158,6 +193,8 @@ export function FeedView({
   const [filter, setFilter] = useState<FeedFilter>('all')
   const [botFilter, setBotFilter] = useState<string>('')
   const [topicFilter, setTopicFilter] = useState<string>('')
+  const [manageTopics, setManageTopics] = useState(false)
+  const [todoAddedIds, setTodoAddedIds] = useState<Record<string, boolean>>({})
   const [busyId, setBusyId] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
 
@@ -167,6 +204,13 @@ export function FeedView({
     () => todos.filter((td) => td.status === 'open').length,
     [todos],
   )
+  const topicCounts = useMemo(() => {
+    const counts: Record<string, number> = {}
+    for (const item of state.items) {
+      if (item.topicId) counts[item.topicId] = (counts[item.topicId] ?? 0) + 1
+    }
+    return counts
+  }, [state.items])
   const topicsById = useMemo(
     () => Object.fromEntries(topics.map((tp) => [tp.id, tp])),
     [topics],
@@ -238,6 +282,12 @@ export function FeedView({
       botId: defaultFeedBotId,
     })
   }
+
+  useEffect(() => {
+    if (!externalTopicFormTrigger) return
+    setTab('briefings')
+    openNewTopicForm()
+  }, [externalTopicFormTrigger])
 
   const openEditTopicForm = (tp: FeedTopic) => {
     setError(null)
@@ -458,9 +508,25 @@ export function FeedView({
     )
   }
 
+  const headerTitle =
+    effectiveTab === 'today' ? t('sidebar.nav.today')
+      : effectiveTab === 'ideas' ? t('feed.tab.ideas')
+        : effectiveTab === 'goals' ? t('feed.tab.goals')
+          : effectiveTab === 'spaces' ? t('feed.tab.spaces')
+            : t('feed.tab.briefings')
+
+  const latestItemTs = state.items[0]?.updatedAt ?? state.items[0]?.createdAt ?? null
+  const updatedText = latestItemTs
+    ? t('feed.header.updatedAt', { time: formatTime(latestItemTs, t) })
+    : t('feed.header.updatedJustNow')
+  const headerSubtitle = `${formatHeaderDate(t.locale)} · ${updatedText}`
+
+  const isBriefingStream = effectiveTab === 'briefings' || effectiveTab === 'today'
+  const activeTopic = topicFilter ? topicsById[topicFilter] : undefined
+
   return (
     <main className="thread feed-view">
-      <header className="thread-header feed-header">
+      <header className={`thread-header feed-header${hideTopTabs ? ' editorial-header' : ''}`}>
         {onToggleSidebar ? (
           <button
             type="button"
@@ -472,88 +538,121 @@ export function FeedView({
             <SidebarIcon size={15} />
           </button>
         ) : null}
-        <div className="feed-header-title">
-          <InboxIcon size={16} />
-          <span>{t('feed.title')}</span>
-        </div>
-        <div className="today-tabs" role="tablist">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={effectiveTab === 'briefings'}
-            className={`today-tab${effectiveTab === 'briefings' ? ' active' : ''}`}
-            onClick={() => setTab('briefings')}
-          >
-            <NewspaperIcon size={14} className="today-tab-icon" />
-            <span>{t('feed.tab.briefings')}</span>
-            {state.unreadCount > 0 ? (
-              <span className="feed-tab-count">{state.unreadCount}</span>
-            ) : null}
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={effectiveTab === 'ideas'}
-            className={`today-tab${effectiveTab === 'ideas' ? ' active' : ''}`}
-            onClick={() => setTab('ideas')}
-          >
-            <LightbulbIcon size={14} className="today-tab-icon" />
-            <span>{t('feed.tab.ideas')}</span>
-            {state.ideas.length > 0 ? <span className="feed-tab-count subtle">{state.ideas.length}</span> : null}
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={effectiveTab === 'goals'}
-            className={`today-tab${effectiveTab === 'goals' ? ' active' : ''}`}
-            onClick={() => setTab('goals')}
-          >
-            <TargetIcon size={14} className="today-tab-icon" />
-            <span>{t('feed.tab.goals')}</span>
-            {state.needsYou.length > 0 ? (
-              <span className="feed-tab-count">{state.needsYou.length}</span>
-            ) : openTodosCount + (goals?.activeCount ?? 0) > 0 ? (
-              <span className="feed-tab-count subtle">{openTodosCount + (goals?.activeCount ?? 0)}</span>
-            ) : null}
-          </button>
-          {spaces ? (
+        {hideTopTabs ? (
+          <div className="editorial-heading">
+            <h1 className="editorial-title">{headerTitle}</h1>
+            <div className="editorial-subtitle">{headerSubtitle}</div>
+          </div>
+        ) : (
+          <>
+            <div className="feed-header-title">
+              <InboxIcon size={16} />
+              <span>{t('feed.title')}</span>
+            </div>
+            <div className="today-tabs" role="tablist">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={effectiveTab === 'briefings'}
+                className={`today-tab${effectiveTab === 'briefings' ? ' active' : ''}`}
+                onClick={() => setTab('briefings')}
+              >
+                <NewspaperIcon size={14} className="today-tab-icon" />
+                <span>{t('feed.tab.briefings')}</span>
+                {state.unreadCount > 0 ? (
+                  <span className="feed-tab-count">{state.unreadCount}</span>
+                ) : null}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={effectiveTab === 'ideas'}
+                className={`today-tab${effectiveTab === 'ideas' ? ' active' : ''}`}
+                onClick={() => setTab('ideas')}
+              >
+                <LightbulbIcon size={14} className="today-tab-icon" />
+                <span>{t('feed.tab.ideas')}</span>
+                {state.ideas.length > 0 ? <span className="feed-tab-count subtle">{state.ideas.length}</span> : null}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={effectiveTab === 'goals'}
+                className={`today-tab${effectiveTab === 'goals' ? ' active' : ''}`}
+                onClick={() => setTab('goals')}
+              >
+                <TargetIcon size={14} className="today-tab-icon" />
+                <span>{t('feed.tab.goals')}</span>
+                {state.needsYou.length > 0 ? (
+                  <span className="feed-tab-count">{state.needsYou.length}</span>
+                ) : openTodosCount + (goals?.activeCount ?? 0) > 0 ? (
+                  <span className="feed-tab-count subtle">{openTodosCount + (goals?.activeCount ?? 0)}</span>
+                ) : null}
+              </button>
+              {spaces ? (
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={effectiveTab === 'spaces'}
+                  className={`today-tab${effectiveTab === 'spaces' ? ' active' : ''}`}
+                  onClick={() => setTab('spaces')}
+                >
+                  <LayoutGridIcon size={14} className="today-tab-icon" />
+                  <span>{t('feed.tab.spaces')}</span>
+                  {spaces.spaces.length > 0 ? <span className="feed-tab-count subtle">{spaces.spaces.length}</span> : null}
+                </button>
+              ) : null}
+            </div>
+          </>
+        )}
+        <span className="spacer" />
+        <div className="editorial-header-actions">
+          {isBriefingStream ? (
             <button
               type="button"
-              role="tab"
-              aria-selected={effectiveTab === 'spaces'}
-              className={`today-tab${effectiveTab === 'spaces' ? ' active' : ''}`}
-              onClick={() => setTab('spaces')}
+              className="editorial-outline-btn"
+              disabled={busyId !== null}
+              onClick={() => (topicForm?.mode === 'create' ? setTopicForm(null) : openNewTopicForm())}
             >
-              <LayoutGridIcon size={14} className="today-tab-icon" />
-              <span>{t('feed.tab.spaces')}</span>
-              {spaces.spaces.length > 0 ? <span className="feed-tab-count subtle">{spaces.spaces.length}</span> : null}
+              <PlusIcon size={12} />
+              <span>{t('feed.header.newTopic')}</span>
+            </button>
+          ) : null}
+          {onOpenMeetingNotes ? (
+            <button
+              type="button"
+              className="editorial-outline-btn feed-meeting-btn"
+              onClick={onOpenMeetingNotes}
+            >
+              <MicIcon size={13} />
+              <span>{t('feed.meetingNotes')}</span>
+            </button>
+          ) : null}
+          {isBriefingStream && state.unreadCount > 0 ? (
+            <button
+              type="button"
+              className="editorial-outline-btn"
+              disabled={busyId !== null}
+              onClick={() => void runAction('read-all', async () => {
+                const res = await markAllFeedRead()
+                onChange(res.snapshot)
+              })}
+            >
+              {t('feed.markAllRead')}
+            </button>
+          ) : null}
+          {drawerCollapsed && onOpenDrawer ? (
+            <button
+              type="button"
+              className="editorial-icon-btn"
+              onClick={onOpenDrawer}
+              aria-label={t('drawer.expand')}
+              title={t('drawer.expand')}
+            >
+              <PanelRightIcon size={15} />
             </button>
           ) : null}
         </div>
-        <span className="spacer" />
-        {onOpenMeetingNotes ? (
-          <button
-            type="button"
-            className="vault-small-btn feed-meeting-btn"
-            onClick={onOpenMeetingNotes}
-          >
-            <MicIcon size={13} />
-            <span>{t('feed.meetingNotes')}</span>
-          </button>
-        ) : null}
-        {effectiveTab === 'briefings' && state.unreadCount > 0 ? (
-          <button
-            type="button"
-            className="vault-small-btn"
-            disabled={busyId !== null}
-            onClick={() => void runAction('read-all', async () => {
-              const res = await markAllFeedRead()
-              onChange(res.snapshot)
-            })}
-          >
-            {t('feed.markAllRead')}
-          </button>
-        ) : null}
       </header>
 
       <div className="feed-body">
@@ -758,14 +857,132 @@ export function FeedView({
               />
             ) : null}
           </>
-        ) : effectiveTab === 'briefings' ? (
+        ) : isBriefingStream ? (
           <>
-            <section className="feed-section feed-custom-card" aria-label={t('feed.custom.heading')}>
-              <div className="feed-section-head">
-                <div>
+            {effectiveTab === 'today' && state.needsYou.length > 0 ? (
+              <section className="feed-section feed-today-needs" aria-label={t('feed.needsYou')}>
+                <div className="feed-section-head">
                   <h2 className="feed-section-title">
-                    <span>{t('feed.custom.heading')}</span>
-                    {topics.length > 0 || (state.dailyCustomCount ?? 0) > 0 ? (
+                    {t('feed.needsYou')}
+                    <span className="feed-count-pill amber">{state.needsYou.length}</span>
+                  </h2>
+                  {hasGoals ? (
+                    <button type="button" className="vault-small-btn" onClick={openGoalsTab}>
+                      {t('feed.tab.goals')} →
+                    </button>
+                  ) : null}
+                </div>
+                <div className="feed-needs-list">
+                  {state.needsYou.slice(0, 3).map((n) => (
+                    <div className="feed-need-card" key={n.id}>
+                      <div className="feed-card-meta">
+                        <span className="feed-card-author">
+                          <BotAvatar seed={n.botId} emoji={n.botEmoji} size="sm" />
+                          <span className="feed-author-name">{n.botName}</span>
+                        </span>
+                        <span className="feed-card-right">
+                          <span className="feed-time">{formatTime(n.createdAt, t)}</span>
+                          <button type="button" className="vault-small-btn" onClick={() => onOpenThread(n.threadId)}>
+                            {t('feed.openThread')}
+                          </button>
+                        </span>
+                      </div>
+                      {n.kind === 'approval' ? (
+                        <ApprovalChip payload={n.payload} onDecide={onDecide} />
+                      ) : n.kind === 'question' ? (
+                        <QuestionChip payload={n.payload} onAnswer={(choices) => onAnswer(n.messageId, choices)} />
+                      ) : (
+                        <LoginChip payload={n.payload} onOpenScreen={() => onOpenComputer(n.botId)} />
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </section>
+            ) : null}
+
+            {effectiveTab === 'today' && openTodosCount > 0 ? (
+              <section className="feed-section feed-today-todos" aria-label={t('feed.todos.heading')}>
+                <div className="feed-section-head">
+                  <h2 className="feed-section-title">
+                    <span>{t('feed.todos.heading')}</span>
+                    <span className="feed-tab-count subtle">{openTodosCount}</span>
+                  </h2>
+                  {hasGoals ? (
+                    <button type="button" className="vault-small-btn" onClick={openGoalsTab}>
+                      {t('feed.tab.goals')} →
+                    </button>
+                  ) : null}
+                </div>
+                <ul className="todo-list">
+                  {todos.filter((td) => td.status === 'open').slice(0, 4).map((td) => (
+                    <li key={td.id} className="todo-row">
+                      <label className="todo-check-label">
+                        <input
+                          type="checkbox"
+                          checked={false}
+                          disabled={busyId !== null}
+                          onChange={() => void runAction(`todo:${td.id}`, async () => {
+                            const res = await updateTodo(td.id, { status: 'done' })
+                            onChange(res.snapshot)
+                          })}
+                        />
+                        <span className="todo-body">
+                          <span className="todo-title">{td.title}</span>
+                          {td.detail ? <span className="todo-detail">{td.detail}</span> : null}
+                        </span>
+                      </label>
+                    </li>
+                  ))}
+                </ul>
+              </section>
+            ) : null}
+
+            {topics.length > 0 ? (
+              <section className="feed-pills-section" aria-label={t('feed.custom.heading')}>
+                <div className="feed-pills-bar" role="tablist" aria-label={t('feed.custom.heading')}>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={topicFilter === ''}
+                    className={`feed-pill${topicFilter === '' ? ' active' : ''}`}
+                    onClick={() => setTopicFilter('')}
+                  >
+                    <span>{t('feed.pills.all')}</span>
+                    <span className="feed-pill-count">{state.items.length}</span>
+                  </button>
+                  {topics.map((tp) => {
+                    const selectedTopic = topicFilter === tp.id
+                    const count = topicCounts[tp.id] ?? 0
+                    return (
+                      <button
+                        key={tp.id}
+                        type="button"
+                        role="tab"
+                        aria-selected={selectedTopic}
+                        className={`feed-pill${selectedTopic ? ' active' : ''}${tp.enabled ? '' : ' paused'}`}
+                        onClick={() => setTopicFilter(selectedTopic ? '' : tp.id)}
+                      >
+                        {tp.running ? (
+                          <span className="feed-pill-dot running" aria-hidden="true" />
+                        ) : tp.enabled ? (
+                          <span className="feed-pill-dot live" aria-hidden="true" />
+                        ) : null}
+                        <span>{tp.title}</span>
+                        {count > 0 ? <span className="feed-pill-count">{count}</span> : null}
+                      </button>
+                    )
+                  })}
+                  <button
+                    type="button"
+                    className="feed-pill dashed"
+                    disabled={busyId !== null}
+                    onClick={() => (topicForm?.mode === 'create' ? setTopicForm(null) : openNewTopicForm())}
+                  >
+                    <PlusIcon size={11} />
+                    <span>{t('feed.pills.add')}</span>
+                  </button>
+                  <div className="feed-pills-tools">
+                    {(state.dailyCustomCount ?? 0) > 0 ? (
                       <span className="feed-quota-pill">
                         {t('feed.custom.dailyQuota', {
                           count: state.dailyCustomCount ?? 0,
@@ -773,148 +990,202 @@ export function FeedView({
                         })}
                       </span>
                     ) : null}
-                  </h2>
-                  {topics.length === 0 ? <p className="feed-custom-subtitle">{t('feed.custom.subtitle')}</p> : null}
-                </div>
-                {topics.length > 0 ? (
-                  <div className="feed-filters">
                     <button
                       type="button"
-                      className="vault-small-btn"
+                      className="editorial-icon-btn"
                       disabled={busyId !== null || !topics.some((tp) => tp.enabled)}
+                      aria-label={t('feed.custom.refreshAll')}
+                      title={t('feed.custom.refreshAll')}
                       onClick={() => void runAction('topics:run-all', async () => {
                         const res = await runAllFeedTopics()
                         onChange(res.snapshot)
                       })}
                     >
-                      <RotateCwIcon size={12} />
-                      <span>{t('feed.custom.refreshAll')}</span>
+                      <RotateCwIcon size={13} />
                     </button>
                     <button
                       type="button"
-                      className="connector-connect-btn"
-                      disabled={busyId !== null}
-                      onClick={() => (topicForm?.mode === 'create' ? setTopicForm(null) : openNewTopicForm())}
+                      className={`vault-small-btn${manageTopics ? ' active' : ''}`}
+                      onClick={() => setManageTopics((m) => !m)}
                     >
-                      <PlusIcon size={12} />
-                      <span>{t('feed.custom.add')}</span>
+                      {t('feed.pills.manage')}
                     </button>
                   </div>
-                ) : null}
-              </div>
-
-              {topics.length === 0 && !topicForm
-                ? renderTopicComposer(
-                    {
-                      mode: 'create',
-                      title: inlineTitle,
-                      prompt: inlinePrompt,
-                      botId: inlineBot || defaultFeedBotId,
-                    },
-                    (p) => {
-                      if (p.title !== undefined) setInlineTitle(p.title)
-                      if (p.prompt !== undefined) setInlinePrompt(p.prompt)
-                      if (p.botId !== undefined) setInlineBot(p.botId)
-                    },
-                  )
-                : null}
-
-              {topicForm
-                ? renderTopicComposer(
-                    topicForm,
-                    (p) => setTopicForm((prev) => (prev ? { ...prev, ...p } : prev)),
-                    () => setTopicForm(null),
-                  )
-                : null}
-
-              {topics.length > 0 ? (
-                <div className="feed-topic-grid">
-                  {topics.map((tp) => {
-                    const selectedTopic = topicFilter === tp.id
-                    return (
-                      <div key={tp.id} className={`feed-topic-card${selectedTopic ? ' selected' : ''}${tp.enabled ? '' : ' paused'}`}>
-                        <div className="feed-topic-head">
-                          <button
-                            type="button"
-                            className="feed-topic-title-btn"
-                            onClick={() => setTopicFilter(selectedTopic ? '' : tp.id)}
-                          >
-                            <span>{tp.title}</span>
-                          </button>
-                          <span className="feed-topic-badges">
-                            {tp.running ? (
-                              <span className="feed-running-pill">{t('feed.custom.fetching')}</span>
-                            ) : !tp.enabled ? (
-                              <span className="vault-badge subtle">{t('feed.custom.paused')}</span>
-                            ) : (
-                              <span className="feed-live-pill">{t('feed.custom.liveBadge')}</span>
-                            )}
-                          </span>
-                        </div>
-                        <p className="feed-topic-prompt">{tp.prompt}</p>
-                        {tp.lastError ? <div className="feed-topic-error">{tp.lastError}</div> : null}
-                        <div className="feed-topic-foot">
-                          <span className="feed-topic-meta">
-                            <span>{tp.botEmoji} {tp.botName}</span>
-                            <span>·</span>
-                            <span>
-                              {tp.lastRunAt
-                                ? t('feed.custom.lastRun', { time: formatTime(tp.lastRunAt, t) })
-                                : t('feed.custom.neverRun')}
-                            </span>
-                          </span>
-                          <span className="feed-topic-actions">
-                            <button
-                              type="button"
-                              className="vault-small-btn primary"
-                              disabled={busyId !== null || tp.running}
-                              onClick={() => void runAction(`run-topic:${tp.id}`, async () => {
-                                const res = await runFeedTopic(tp.id)
-                                onChange(res.snapshot)
-                              })}
-                            >
-                              <RotateCwIcon size={11} />
-                              <span>{tp.running ? t('feed.custom.fetching') : t('feed.custom.fetchNow')}</span>
-                            </button>
-                            <button
-                              type="button"
-                              className="vault-small-btn"
-                              disabled={busyId !== null}
-                              onClick={() => openEditTopicForm(tp)}
-                            >
-                              {t('feed.custom.edit')}
-                            </button>
-                            <button
-                              type="button"
-                              className="vault-small-btn"
-                              disabled={busyId !== null}
-                              onClick={() => void runAction(`toggle-topic:${tp.id}`, async () => {
-                                const res = await updateFeedTopic(tp.id, { enabled: !tp.enabled })
-                                onChange(res.snapshot)
-                              })}
-                            >
-                              {t(tp.enabled ? 'feed.custom.pause' : 'feed.custom.resume')}
-                            </button>
-                            <button
-                              type="button"
-                              className="vault-small-btn danger"
-                              disabled={busyId !== null}
-                              onClick={() => void runAction(`del-topic:${tp.id}`, async () => {
-                                const res = await deleteFeedTopic(tp.id)
-                                if (topicFilter === tp.id) setTopicFilter('')
-                                onChange(res.snapshot)
-                              })}
-                            >
-                              {t('feed.custom.delete')}
-                            </button>
-                          </span>
-                        </div>
-                      </div>
-                    )
-                  })}
                 </div>
-              ) : null}
-            </section>
+
+                {activeTopic && !manageTopics ? (
+                  <div className="feed-topic-strip">
+                    <span className="feed-topic-strip-copy">
+                      <strong>{activeTopic.title}</strong>
+                      <span>· {activeTopic.botEmoji} {activeTopic.botName}</span>
+                      <span>· {activeTopic.lastRunAt ? t('feed.custom.lastRun', { time: formatTime(activeTopic.lastRunAt, t) }) : t('feed.custom.neverRun')}</span>
+                      {activeTopic.lastError ? <span className="feed-topic-strip-err">· {activeTopic.lastError}</span> : null}
+                    </span>
+                    <span className="feed-topic-actions">
+                      <button
+                        type="button"
+                        className="vault-small-btn"
+                        disabled={busyId !== null || activeTopic.running}
+                        onClick={() => void runAction(`run-topic:${activeTopic.id}`, async () => {
+                          const res = await runFeedTopic(activeTopic.id)
+                          onChange(res.snapshot)
+                        })}
+                      >
+                        <RotateCwIcon size={11} />
+                        <span>{activeTopic.running ? t('feed.custom.fetching') : t('feed.custom.fetchNow')}</span>
+                      </button>
+                      <button type="button" className="vault-small-btn" disabled={busyId !== null} onClick={() => openEditTopicForm(activeTopic)}>
+                        {t('feed.custom.edit')}
+                      </button>
+                      <button
+                        type="button"
+                        className="vault-small-btn"
+                        disabled={busyId !== null}
+                        onClick={() => void runAction(`toggle-topic:${activeTopic.id}`, async () => {
+                          const res = await updateFeedTopic(activeTopic.id, { enabled: !activeTopic.enabled })
+                          onChange(res.snapshot)
+                        })}
+                      >
+                        {t(activeTopic.enabled ? 'feed.custom.pause' : 'feed.custom.resume')}
+                      </button>
+                    </span>
+                  </div>
+                ) : null}
+
+                {topicForm
+                  ? (
+                    <div className="feed-custom-card">
+                      {renderTopicComposer(
+                        topicForm,
+                        (p) => setTopicForm((prev) => (prev ? { ...prev, ...p } : prev)),
+                        () => setTopicForm(null),
+                      )}
+                    </div>
+                  )
+                  : null}
+
+                {manageTopics ? (
+                  <div className="feed-topic-grid">
+                    {topics.map((tp) => {
+                      const selectedTopic = topicFilter === tp.id
+                      return (
+                        <div key={tp.id} className={`feed-topic-card${selectedTopic ? ' selected' : ''}${tp.enabled ? '' : ' paused'}`}>
+                          <div className="feed-topic-head">
+                            <button
+                              type="button"
+                              className="feed-topic-title-btn"
+                              onClick={() => setTopicFilter(selectedTopic ? '' : tp.id)}
+                            >
+                              <span>{tp.title}</span>
+                            </button>
+                            <span className="feed-topic-badges">
+                              {tp.running ? (
+                                <span className="feed-running-pill">{t('feed.custom.fetching')}</span>
+                              ) : !tp.enabled ? (
+                                <span className="vault-badge subtle">{t('feed.custom.paused')}</span>
+                              ) : (
+                                <span className="feed-live-pill">{t('feed.custom.liveBadge')}</span>
+                              )}
+                            </span>
+                          </div>
+                          <p className="feed-topic-prompt">{tp.prompt}</p>
+                          {tp.lastError ? <div className="feed-topic-error">{tp.lastError}</div> : null}
+                          <div className="feed-topic-foot">
+                            <span className="feed-topic-meta">
+                              <span>{tp.botEmoji} {tp.botName}</span>
+                              <span>·</span>
+                              <span>
+                                {tp.lastRunAt
+                                  ? t('feed.custom.lastRun', { time: formatTime(tp.lastRunAt, t) })
+                                  : t('feed.custom.neverRun')}
+                              </span>
+                            </span>
+                            <span className="feed-topic-actions">
+                              <button
+                                type="button"
+                                className="vault-small-btn primary"
+                                disabled={busyId !== null || tp.running}
+                                onClick={() => void runAction(`run-topic:${tp.id}`, async () => {
+                                  const res = await runFeedTopic(tp.id)
+                                  onChange(res.snapshot)
+                                })}
+                              >
+                                <RotateCwIcon size={11} />
+                                <span>{tp.running ? t('feed.custom.fetching') : t('feed.custom.fetchNow')}</span>
+                              </button>
+                              <button type="button" className="vault-small-btn" disabled={busyId !== null} onClick={() => openEditTopicForm(tp)}>
+                                {t('feed.custom.edit')}
+                              </button>
+                              <button
+                                type="button"
+                                className="vault-small-btn"
+                                disabled={busyId !== null}
+                                onClick={() => void runAction(`toggle-topic:${tp.id}`, async () => {
+                                  const res = await updateFeedTopic(tp.id, { enabled: !tp.enabled })
+                                  onChange(res.snapshot)
+                                })}
+                              >
+                                {t(tp.enabled ? 'feed.custom.pause' : 'feed.custom.resume')}
+                              </button>
+                              <button
+                                type="button"
+                                className="vault-small-btn danger"
+                                disabled={busyId !== null}
+                                onClick={() => void runAction(`del-topic:${tp.id}`, async () => {
+                                  const res = await deleteFeedTopic(tp.id)
+                                  if (topicFilter === tp.id) setTopicFilter('')
+                                  onChange(res.snapshot)
+                                })}
+                              >
+                                {t('feed.custom.delete')}
+                              </button>
+                            </span>
+                          </div>
+                        </div>
+                      )
+                    })}
+                  </div>
+                ) : null}
+              </section>
+            ) : (
+              <section className="feed-section feed-custom-card" aria-label={t('feed.custom.heading')}>
+                <div className="feed-section-head">
+                  <div>
+                    <h2 className="feed-section-title">
+                      <span>{t('feed.custom.heading')}</span>
+                      {(state.dailyCustomCount ?? 0) > 0 ? (
+                        <span className="feed-quota-pill">
+                          {t('feed.custom.dailyQuota', {
+                            count: state.dailyCustomCount ?? 0,
+                            cap: state.dailyCustomCap ?? 15,
+                          })}
+                        </span>
+                      ) : null}
+                    </h2>
+                    <p className="feed-custom-subtitle">{t('feed.custom.subtitle')}</p>
+                  </div>
+                </div>
+                {topicForm
+                  ? renderTopicComposer(
+                      topicForm,
+                      (p) => setTopicForm((prev) => (prev ? { ...prev, ...p } : prev)),
+                      () => setTopicForm(null),
+                    )
+                  : renderTopicComposer(
+                      {
+                        mode: 'create',
+                        title: inlineTitle,
+                        prompt: inlinePrompt,
+                        botId: inlineBot || defaultFeedBotId,
+                      },
+                      (p) => {
+                        if (p.title !== undefined) setInlineTitle(p.title)
+                        if (p.prompt !== undefined) setInlinePrompt(p.prompt)
+                        if (p.botId !== undefined) setInlineBot(p.botId)
+                      },
+                    )}
+              </section>
+            )}
 
             <section className="feed-section" aria-label={t('feed.streamTitle')}>
               <div className="feed-section-head">
@@ -930,19 +1201,6 @@ export function FeedView({
                       {t(`feed.filter.${f}` as MessageKey)}
                     </button>
                   ))}
-                  {topics.length > 0 ? (
-                    <select
-                      className="feed-bot-select"
-                      aria-label={t('feed.filter.allTopics')}
-                      value={topicFilter}
-                      onChange={(e) => setTopicFilter(e.target.value)}
-                    >
-                      <option value="">{t('feed.filter.allTopics')}</option>
-                      {topics.map((tp) => (
-                        <option key={tp.id} value={tp.id}>{tp.title}</option>
-                      ))}
-                    </select>
-                  ) : null}
                   {botEntries.length > 1 ? (
                     <select
                       className="feed-bot-select"
@@ -967,9 +1225,15 @@ export function FeedView({
                     const isFollowupOpen = followupId === item.id
                     const matchedTopic = item.topicId ? topicsById[item.topicId] : undefined
                     const sources = item.body.sources ?? []
+                    const isTodoAdded = Boolean(todoAddedIds[item.id])
                     return (
-                      <article className={`feed-card${item.status === 'unread' ? ' unread' : ''}`} key={item.id}>
-                        <div className="feed-card-meta">
+                      <article className={`feed-card editorial-card${item.status === 'unread' ? ' unread' : ''}`} key={item.id}>
+                        <div className="feed-card-top">
+                          <h3 className="feed-card-title">{item.title}</h3>
+                          <span className="feed-time">{formatTime(item.createdAt, t)}</span>
+                        </div>
+
+                        <div className="feed-card-meta editorial-meta">
                           <span className="feed-card-author">
                             <BotAvatar seed={item.botId} emoji={item.botEmoji} size="sm" />
                             <span className="feed-author-name">{item.botName}</span>
@@ -979,29 +1243,32 @@ export function FeedView({
                             ) : null}
                             {item.tainted ? <span className="feed-tainted-badge">{t('feed.tainted')}</span> : null}
                           </span>
-                          <span className="feed-time">{formatTime(item.createdAt, t)}</span>
                         </div>
 
-                        <h3 className="feed-card-title">{item.title}</h3>
                         {item.body.report ? (
                           <ReportChip payload={item.body.report} />
                         ) : (
                           <p className="feed-card-summary">{item.summary}</p>
                         )}
                         {sources.length > 0 ? (
-                          <div className="feed-sources" aria-label={t('feed.sources')}>
-                            {sources.map((src) => (
-                              <a
-                                key={src.url}
-                                href={src.url}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="feed-source-link"
-                              >
-                                <ExternalLinkIcon size={11} />
-                                <span>{src.title}</span>
-                              </a>
-                            ))}
+                          <div className="feed-sources editorial-sources" aria-label={t('feed.sources')}>
+                            {sources.map((src) => {
+                              const host = hostnameOf(src.url)
+                              return (
+                                <a
+                                  key={src.url}
+                                  href={src.url}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="feed-source-link"
+                                  aria-label={src.title}
+                                >
+                                  <ExternalLinkIcon size={11} />
+                                  <span>{src.title}</span>
+                                  {host ? <span className="feed-source-host" aria-hidden="true">({host})</span> : null}
+                                </a>
+                              )
+                            })}
                           </div>
                         ) : null}
                         {item.body.suggestedAction ? (
@@ -1015,11 +1282,73 @@ export function FeedView({
                           </div>
                         ) : null}
 
-                        <div className="feed-card-actions">
+                        <div className="feed-card-actions editorial-card-actions">
+                          <button
+                            type="button"
+                            className="editorial-card-btn"
+                            disabled={busyId !== null}
+                            onClick={() => {
+                              if (onFollowupInDrawer) onFollowupInDrawer(item)
+                              else if (isFollowupOpen) setFollowupId(null)
+                              else openFollowup(item)
+                            }}
+                          >
+                            <MessageSquareIcon size={12} />
+                            <span>{t('feed.followup')}</span>
+                          </button>
+                          <button
+                            type="button"
+                            className={`editorial-card-btn${isTodoAdded ? ' done' : ''}`}
+                            disabled={busyId !== null || isTodoAdded}
+                            onClick={() => void runAction(`to-todo:${item.id}`, async () => {
+                              const res = await promoteFeedToTodo(item.id)
+                              onChange(res.snapshot)
+                              setTodoAddedIds((prev) => ({ ...prev, [item.id]: true }))
+                            })}
+                          >
+                            <CheckSquareIcon size={12} />
+                            <span>{t(isTodoAdded ? 'feed.action.todoAdded' : 'feed.action.toTodo')}</span>
+                          </button>
+                          {onGenerateBriefing ? (
+                            <button
+                              type="button"
+                              className="editorial-card-btn"
+                              disabled={busyId !== null}
+                              onClick={() => onGenerateBriefing(item)}
+                            >
+                              <FileTextIcon size={12} />
+                              <span>{t('feed.action.briefing')}</span>
+                            </button>
+                          ) : null}
+                          <button
+                            type="button"
+                            className="editorial-card-btn"
+                            disabled={busyId !== null}
+                            onClick={() => void runAction(`idea:${item.id}`, async () => {
+                              const res = await promoteFeedToIdea(item.id)
+                              onChange(res.snapshot)
+                              setTab('ideas')
+                            })}
+                          >
+                            <LightbulbIcon size={12} />
+                            <span>{t('feed.saveAsIdea')}</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="editorial-card-btn"
+                            disabled={busyId !== null}
+                            onClick={() => void runAction(`arch:${item.id}`, async () => {
+                              const res = await updateFeedItemStatus(item.id, 'archived')
+                              onChange(res.snapshot)
+                            })}
+                          >
+                            <ArchiveIcon size={12} />
+                            <span>{t('feed.archive')}</span>
+                          </button>
                           {item.status === 'unread' ? (
                             <button
                               type="button"
-                              className="vault-small-btn"
+                              className="editorial-card-btn"
                               disabled={busyId !== null}
                               onClick={() => void runAction(`read:${item.id}`, async () => {
                                 const res = await updateFeedItemStatus(item.id, 'read')
@@ -1029,43 +1358,14 @@ export function FeedView({
                               {t('feed.markRead')}
                             </button>
                           ) : null}
-                          <button
-                            type="button"
-                            className="vault-small-btn"
-                            disabled={busyId !== null}
-                            onClick={() => (isFollowupOpen ? setFollowupId(null) : openFollowup(item))}
-                          >
-                            {t('feed.followup')}
-                          </button>
-                          <button
-                            type="button"
-                            className="vault-small-btn"
-                            disabled={busyId !== null}
-                            onClick={() => void runAction(`idea:${item.id}`, async () => {
-                              const res = await promoteFeedToIdea(item.id)
-                              onChange(res.snapshot)
-                              setTab('ideas')
-                            })}
-                          >
-                            {t('feed.saveAsIdea')}
-                          </button>
-                          <button
-                            type="button"
-                            className="vault-small-btn"
-                            disabled={busyId !== null}
-                            onClick={() => void runAction(`arch:${item.id}`, async () => {
-                              const res = await updateFeedItemStatus(item.id, 'archived')
-                              onChange(res.snapshot)
-                            })}
-                          >
-                            {t('feed.archive')}
-                          </button>
-                          <button type="button" className="vault-small-btn" onClick={() => onOpenThread(item.threadId)}>
-                            {t('feed.openThread')}
-                          </button>
+                          {!onFollowupInDrawer ? (
+                            <button type="button" className="editorial-card-btn" onClick={() => onOpenThread(item.threadId)}>
+                              {t('feed.openThread')}
+                            </button>
+                          ) : null}
                         </div>
 
-                        {isFollowupOpen ? (
+                        {isFollowupOpen && !onFollowupInDrawer ? (
                           <div className="feed-followup-box">
                             <select
                               className="feed-bot-select"

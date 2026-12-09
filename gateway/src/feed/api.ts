@@ -6,6 +6,7 @@ import {
   countRecentCustomFeedItems,
   createFeedTopic,
   createIdea,
+  createTodo,
   deleteFeedItem,
   deleteFeedTopic,
   deleteIdea,
@@ -179,6 +180,26 @@ export function mountFeed(app: Hono, deps: FeedApiDeps): { snapshot: () => FeedS
     if (item.status === 'unread') updateFeedItemStatus(db, id, 'read', now())
     hub.broadcast({ type: 'feed_changed' })
     return c.json({ idea, snapshot: snapshot() }, 201)
+  })
+
+  app.post('/api/feed/:id/todo', (c) => {
+    const id = c.req.param('id')
+    if (!isFeedItemId(id)) return c.json({ error: 'invalid feed item id' }, 400)
+    const item = getFeedItem(db, id)
+    if (!item) return c.json({ error: 'unknown feed item' }, 404)
+
+    const todo = createTodo(db, {
+      title: item.title,
+      detail: item.body.suggestedAction || item.summary,
+      ownerBotId: item.body.suggestedBotId && botById(item.body.suggestedBotId) ? item.body.suggestedBotId : item.botId,
+      sourceThreadId: item.threadId,
+      origin: 'operator',
+      tainted: item.tainted,
+      now: now(),
+    })
+    if (item.status === 'unread') updateFeedItemStatus(db, id, 'read', now())
+    hub.broadcast({ type: 'feed_changed' })
+    return c.json({ todo, snapshot: snapshot() }, 201)
   })
 
   app.post('/api/ideas', async (c) => {

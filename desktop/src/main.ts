@@ -268,7 +268,7 @@ function run() {
     }
     aboutWin = new BrowserWindow({
       width: 380, height: 320, resizable: false, minimizable: false, maximizable: false, fullscreenable: false,
-      title: texts(lang()).about, backgroundColor: '#0c0f19',
+      title: texts(lang()).about, backgroundColor: '#F5F4EE',
       ...(process.platform === 'darwin' ? { titleBarStyle: 'hiddenInset' as const } : {}),
       webPreferences: { ...SAFE_WEB_PREFERENCES },
     })
@@ -333,7 +333,7 @@ function run() {
 
   function createWindow() {
     win = new BrowserWindow({
-      width: 1200, height: 800, minWidth: 720, minHeight: 480, title: 'OpenSuperBot', backgroundColor: '#0c0f19',
+      width: 1280, height: 800, minWidth: 720, minHeight: 480, title: 'OpenSuperBot', backgroundColor: '#F5F4EE',
       ...(process.platform === 'darwin' ? { titleBarStyle: 'hiddenInset' as const, trafficLightPosition: { x: 14, y: 16 } } : {}),
       // 只有主窗口带 preload（window.opensuperbot）；App 里另开的窗口（屏幕、附件）不需要
       webPreferences: { ...SAFE_WEB_PREFERENCES, preload: fileURLToPath(new URL('./preload.cjs', import.meta.url)) },

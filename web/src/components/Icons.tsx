@@ -320,3 +320,74 @@ export function PencilIcon(props: IconProps) {
     </Svg>
   )
 }
+
+export function SearchIcon(props: IconProps) {
+  return (
+    <Svg size={14} {...props}>
+      <circle cx="11" cy="11" r="7" />
+      <path d="m20 20-3.5-3.5" />
+    </Svg>
+  )
+}
+
+export function CalendarIcon(props: IconProps) {
+  return (
+    <Svg size={15} {...props}>
+      <rect x="3" y="4.5" width="18" height="16.5" rx="2" />
+      <path d="M16 2.5v4M8 2.5v4M3 9.5h18" />
+    </Svg>
+  )
+}
+
+export function CheckSquareIcon(props: IconProps) {
+  return (
+    <Svg size={15} {...props}>
+      <rect x="3" y="3" width="18" height="18" rx="3" />
+      <path d="m8.5 12 2.5 2.5 5-5" />
+    </Svg>
+  )
+}
+
+export function PanelRightIcon(props: IconProps) {
+  return (
+    <Svg size={15} {...props}>
+      <rect x="3" y="3.5" width="18" height="17" rx="2.5" />
+      <path d="M15 3.5v17" />
+    </Svg>
+  )
+}
+
+export function HelpCircleIcon(props: IconProps) {
+  return (
+    <Svg size={15} {...props}>
+      <circle cx="12" cy="12" r="9.5" />
+      <path d="M9.5 9.5a2.5 2.5 0 0 1 4.9.8c0 1.6-2.4 2-2.4 3.4" />
+      <circle cx="12" cy="17.2" r="0.6" fill="currentColor" stroke="none" />
+    </Svg>
+  )
+}
+
+export function MaximizeIcon(props: IconProps) {
+  return (
+    <Svg size={14} {...props}>
+      <path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7" />
+    </Svg>
+  )
+}
+
+export function ArchiveIcon(props: IconProps) {
+  return (
+    <Svg size={13} {...props}>
+      <rect x="3" y="4" width="18" height="4" rx="1" />
+      <path d="M5 8v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8M10 12h4" />
+    </Svg>
+  )
+}
+
+export function MessageSquareIcon(props: IconProps) {
+  return (
+    <Svg size={13} {...props}>
+      <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2Z" />
+    </Svg>
+  )
+}

@@ -21,7 +21,7 @@ export type Settings = {
   vision: boolean
   /** 空 = 跟系统语言 */
   language: Language
-  /** 界面主题：默认深色，也支持浅色或跟随系统 */
+  /** 界面主题：默认温润纸质浅色，也支持深色或跟随系统 */
   theme: Theme
   computers: ComputerChoice
   browserMirror: string
@@ -41,7 +41,7 @@ export const SETTING_DEFAULTS: Settings = {
   model: 'grok-4.7',
   vision: false,
   language: '',
-  theme: 'dark',
+  theme: 'light',
   computers: 'auto',
   browserMirror: '',
   checkUpdates: true,

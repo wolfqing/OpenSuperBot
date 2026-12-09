@@ -5,18 +5,19 @@ import {
   runWorkflow, saveWorkflowDraft, setComputerShell, setComputerWindow, startDispatchPlan, startWorkflowRecording, steerBackgroundTask, stopThread, stopWorkflowRecording, stopWorkflowRun, updateComputerDesktopAx, updateRoutine, updateWorkflowDraft, uploadFile,
 } from './api'
 import { BotModelChip, BotModelPicker, botModel, botSeesImages } from './components/BotModelPicker'
+import { CommandPalette } from './components/CommandPalette'
 import { ConfirmDialog, useEscape } from './components/ConfirmDialog'
 import { ConnectorsDialog } from './components/ConnectorsDialog'
 import { DemoBanner } from './components/DemoBanner'
 import { ComputerPanel } from './components/ComputerPanel'
 import { FeedView, type TodayTab } from './components/FeedView'
-import { BookOpenIcon, SidebarIcon, XIcon } from './components/Icons'
+import { BookOpenIcon, PanelRightIcon, SidebarIcon, XIcon } from './components/Icons'
 import { MeetingNotesDialog } from './components/MeetingNotesDialog'
 import { ModelsDialog } from './components/ModelsDialog'
 import { NewBotForm } from './components/NewBotForm'
 import { SettingsDialog } from './components/SettingsDialog'
 import { SetupWizard, type LanguageSetting } from './components/SetupWizard'
-import { Sidebar } from './components/Sidebar'
+import { Sidebar, type PrimaryNavKey } from './components/Sidebar'
 import { TeamCharterDialog } from './components/TeamCharterDialog'
 import { Thread } from './components/Thread'
 import { VaultDialog } from './components/VaultDialog'
@@ -28,7 +29,7 @@ import { applyHello, applyStatus, clearDone } from './presence'
 import { applyTheme, hasStoredTheme, readStoredTheme, resolveTheme, systemTheme, writeStoredTheme } from './theme'
 import { createThreadCache } from './thread-cache'
 import type {
-  BackgroundTaskPayload, BackgroundTaskView, BotStatus, BrowserStatus, ComputerInfo, ConnectionsState, ConnectorsSnapshot, Conversation, DispatchPlanPayload, DispatchPlanView, FeedSnapshot, GoalsSnapshot, McpServersSnapshot, Message, ProviderPreset, ResolvedTheme, RoutineAction, RuleProposalPayload, SetupInfo, SpaceRole, SpacesSnapshot, ThemeSetting, VaultSnapshot, WorkflowTrace,
+  ApprovalEditInput, BackgroundTaskPayload, BackgroundTaskView, BotStatus, BrowserStatus, ComputerInfo, ConnectionsState, ConnectorsSnapshot, Conversation, DispatchPlanPayload, DispatchPlanView, FeedItem, FeedSnapshot, GoalsSnapshot, McpServersSnapshot, Message, ProviderPreset, ResolvedTheme, RoutineAction, RuleDuration, RuleProposalPayload, SetupInfo, SpaceRole, SpacesSnapshot, ThemeSetting, VaultSnapshot, WorkflowTrace,
 } from './types'
 
 const EMPTY_CONNECTORS: ConnectorsSnapshot = {
@@ -234,28 +235,62 @@ function Workspace({
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [setupBrowser, setSetupBrowser] = useState<BrowserStatus | null>(null)
   const [sidebarOpen, setSidebarOpen] = useState(false)
+  const [drawerOpen, setDrawerOpen] = useState<boolean>(() => {
+    try { return window.localStorage.getItem('osb_drawer_open') !== 'false' } catch { return true }
+  })
+  const [prefillDraft, setPrefillDraft] = useState<{ key: number; text: string } | null>(null)
+  const [cmdkOpen, setCmdkOpen] = useState(false)
+  const [topicFormTrigger, setTopicFormTrigger] = useState(0)
   const [confirmDialog, setConfirmDialog] = useState<{ message: string; confirmLabel: string; run: () => void } | null>(null)
+  const manualViewRef = useRef(
+    typeof window !== 'undefined' && (
+      window.location.hash.startsWith('#thread=')
+      || window.location.hash.startsWith('#space=')
+      || ['#today', '#feed', '#ideas', '#goals', '#tracking', '#spaces'].includes(window.location.hash)
+    ),
+  )
   useEscape(hiring ? () => setHiring(false) : undefined)
 
-  // #thread=<id>、#today（兼容 #feed）、#ideas、#goals、#spaces、#space=<id>：打开对应对话或今日工作台的指定二级标签
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault()
+        setCmdkOpen((o) => !o)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [])
+
+  // #thread=<id>、#today、#feed、#ideas、#goals、#spaces、#space=<id>：打开对应对话或工作台主视图
   useEffect(() => {
     const apply = () => {
-      if (window.location.hash === '#today' || window.location.hash === '#feed') {
+      if (window.location.hash === '#today') {
+        manualViewRef.current = true
+        setActiveView('feed')
+        setTodayTab('today')
+        return
+      }
+      if (window.location.hash === '#feed') {
+        manualViewRef.current = true
         setActiveView('feed')
         setTodayTab('briefings')
         return
       }
       if (window.location.hash === '#ideas') {
+        manualViewRef.current = true
         setActiveView('feed')
         setTodayTab('ideas')
         return
       }
       if (window.location.hash === '#goals' || window.location.hash === '#tracking') {
+        manualViewRef.current = true
         setActiveView('feed')
         setTodayTab('goals')
         return
       }
       if (window.location.hash === '#spaces') {
+        manualViewRef.current = true
         setActiveView('feed')
         setTodayTab('spaces')
         return
@@ -263,6 +298,7 @@ function Workspace({
       const sp = /^#space=(.+)$/.exec(window.location.hash)
       if (sp) {
         try {
+          manualViewRef.current = true
           setSelectedSpaceId(decodeURIComponent(sp[1]!))
           setActiveView('feed')
           setTodayTab('spaces')
@@ -272,6 +308,7 @@ function Workspace({
       const m = /^#thread=(.+)$/.exec(window.location.hash)
       if (!m) return
       try {
+        manualViewRef.current = true
         setSelectedId(decodeURIComponent(m[1]!))
         setActiveView('thread')
       } catch { /* 坏掉的百分号编码不炸页面 */ }
@@ -387,8 +424,14 @@ function Workspace({
     else console.error(err)
   }, [])
 
+  const conversationsRef = useRef<Conversation[]>([])
+  conversationsRef.current = conversations
+  const hasUserPickedThreadRef = useRef(
+    typeof window !== 'undefined' && window.location.hash.startsWith('#thread='),
+  )
   const refreshConversations = useCallback(async () => {
     const cs = await fetchConversations()
+    conversationsRef.current = cs
     setConversations(cs)
     setSelectedId((id) => id ?? cs[0]?.id ?? null)
   }, [])
@@ -440,7 +483,15 @@ function Workspace({
   /** 今日动态与灵感箱快照；老网关没有这个路由就返回 null */
   const loadFeed = useCallback(async () => {
     try {
-      setFeed(await fetchFeed())
+      const snap = await fetchFeed()
+      setFeed(snap)
+      if (snap && !manualViewRef.current && !window.location.hash.startsWith('#thread=')) {
+        setActiveView('feed')
+        if (!hasUserPickedThreadRef.current) {
+          const chief = conversationsRef.current.find((c) => c.id === 'dm:chief')
+          if (chief) setSelectedId(chief.id)
+        }
+      }
     } catch (err) {
       if (err instanceof SignedOut) throw err
     }
@@ -1142,7 +1193,16 @@ function Workspace({
       guard(err)
     }
   }
+  const toggleDrawer = useCallback((next?: boolean) => {
+    setDrawerOpen((prev) => {
+      const val = next ?? !prev
+      try { window.localStorage.setItem('osb_drawer_open', String(val)) } catch { /* ignore */ }
+      return val
+    })
+  }, [])
   const selectConversation = useCallback((id: string) => {
+    manualViewRef.current = true
+    hasUserPickedThreadRef.current = true
     setSelectedId(id)
     setActiveView('thread')
     // 清掉旧的 #thread= / #today / #feed / #ideas / #goals / #spaces / #space=，避免通知再次点击同一路径时不触发 hashchange
@@ -1154,14 +1214,18 @@ function Workspace({
       window.history.replaceState(null, '', window.location.pathname + window.location.search)
     }
   }, [])
-  const openFeed = useCallback(() => {
-    setActiveView('feed')
-    setTodayTab('briefings')
-    void loadFeed().catch(guard)
-    void loadGoals().catch(guard)
-    void loadSpaces().catch(guard)
-  }, [guard, loadFeed, loadGoals, loadSpaces])
+  const selectFromSidebar = useCallback((id: string) => {
+    hasUserPickedThreadRef.current = true
+    if (activeView === 'feed' && feed) {
+      setSelectedId(id)
+      showPanel(null)
+      toggleDrawer(true)
+      return
+    }
+    selectConversation(id)
+  }, [activeView, feed, selectConversation, showPanel, toggleDrawer])
   const changeTodayTab = useCallback((next: TodayTab) => {
+    manualViewRef.current = true
     setTodayTab(next)
     const nextHash =
       next === 'spaces'
@@ -1170,7 +1234,9 @@ function Workspace({
           ? '#goals'
           : next === 'ideas'
             ? '#ideas'
-            : '#today'
+            : next === 'today'
+              ? '#today'
+              : '#feed'
     if (window.location.hash !== nextHash) {
       window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}${nextHash}`)
     }
@@ -1178,8 +1244,19 @@ function Workspace({
     else if (next === 'goals') {
       void loadGoals().catch(guard)
       void loadFeed().catch(guard)
-    } else void loadFeed().catch(guard)
+    } else {
+      void loadFeed().catch(guard)
+      if (next === 'today') void loadGoals().catch(guard)
+    }
   }, [guard, loadFeed, loadGoals, loadSpaces, selectedSpaceId])
+  const selectNav = useCallback((nav: PrimaryNavKey) => {
+    manualViewRef.current = true
+    setActiveView('feed')
+    changeTodayTab(nav)
+  }, [changeTodayTab])
+  const openFeed = useCallback(() => {
+    selectNav('briefings')
+  }, [selectNav])
   const selectSpace = useCallback((spaceId: string | null) => {
     setSelectedSpaceId(spaceId)
     const nextHash = spaceId ? `#space=${encodeURIComponent(spaceId)}` : '#spaces'
@@ -1188,15 +1265,46 @@ function Workspace({
     }
   }, [])
   const openBotComputer = useCallback((botId: string) => {
-    selectConversation(`dm:${botId}`)
+    if (activeView === 'feed' && feed) {
+      setSelectedId(`dm:${botId}`)
+      toggleDrawer(true)
+    } else {
+      selectConversation(`dm:${botId}`)
+    }
     showPanel({ botId, info: panel?.botId === botId ? panel.info : null })
     void loadPanel(botId)
-  }, [loadPanel, panel, selectConversation, showPanel])
+  }, [activeView, feed, loadPanel, panel, selectConversation, showPanel, toggleDrawer])
+  const pickCompanionThread = useCallback((fallbackThreadId: string): string => {
+    const chiefThread = `dm:${setup?.chiefId ?? 'chief'}`
+    if (conversations.some((c) => c.id === chiefThread)) return chiefThread
+    return fallbackThreadId
+  }, [conversations, setup?.chiefId])
+  const followupInDrawer = useCallback((item: FeedItem) => {
+    const target = pickCompanionThread(item.threadId)
+    setSelectedId(target)
+    showPanel(null)
+    toggleDrawer(true)
+    setPrefillDraft({ key: Date.now() + Math.random(), text: t('feed.followupPrefill', { title: item.title }) })
+  }, [pickCompanionThread, showPanel, t, toggleDrawer])
+  const generateBriefingInDrawer = useCallback((item: FeedItem) => {
+    const target = pickCompanionThread(item.threadId)
+    setSelectedId(target)
+    showPanel(null)
+    toggleDrawer(true)
+    setPrefillDraft({
+      key: Date.now() + Math.random(),
+      text: t('feed.briefingPrompt', { title: item.title, summary: item.summary }),
+    })
+  }, [pickCompanionThread, showPanel, t, toggleDrawer])
   const toggleTheme = useCallback(() => {
     const next: ThemeSetting = resolvedTheme === 'dark' ? 'light' : 'dark'
     onTheme(next)
     void saveSettings({ theme: next }).catch(() => {})
   }, [onTheme, resolvedTheme])
+  const openTodosCount = useMemo(
+    () => (feed?.todos ?? []).filter((td) => td.status === 'open').length,
+    [feed?.todos],
+  )
   const hireScrimDown = useRef(false)
 
   if (signedOut) return <SignIn />
@@ -1272,14 +1380,54 @@ function Workspace({
     </button>
   ) : null
 
+  const commonThreadProps = selected ? {
+    conversation: selected,
+    messages,
+    thinking,
+    roster,
+    onSend: (text: string, mentions?: string[], attachments?: string[]) => (threadId
+      ? sendMessage(threadId, text, mentions, attachments).catch((err: unknown) => { guard(err); throw err })
+      : undefined),
+    files: {
+      upload: (file: File, mime: string, signal?: AbortSignal) => uploadFile(file, mime, signal).catch((err: unknown) => {
+        if (err instanceof SignedOut) setSignedOut(true)
+        throw err
+      }),
+      discard: (id: string) => { removeUpload(id).catch(guard) },
+      remove: (id: string) => { removeUpload(id).catch(guard) },
+      ...(seesImages === undefined ? {} : { seesImages }),
+    },
+    onDecide: (approvalId: number, decision: 'approve' | 'discard', remember?: RuleDuration, items?: number[], edit?: ApprovalEditInput) => (
+      resolveApproval(approvalId, decision, remember, items, edit).catch((err: unknown) => {
+        if (err instanceof SignedOut) { setSignedOut(true); return }
+        if (edit !== undefined) throw err
+        guard(err)
+      })
+    ),
+    onAnswer: (messageId: number, choices: string[]) => answerQuestion(messageId, choices).catch((err) => { guard(err); throw err }),
+    onResolveRuleProposal,
+    onSteerBackgroundTask,
+    onCancelBackgroundTask,
+    onStartDispatchPlan,
+    onCancelDispatchPlan,
+    onOpenScreen: openScreen,
+    onToggleScreen: toggleScreen,
+    panelOpen: Boolean(selected.kind === 'dm' && selected.members[0] && panel?.botId === selected.members[0]),
+    onStop: () => { if (threadId) stopThread(threadId).catch(guard) },
+    banner: demoBanner,
+    headerExtra: selected.kind === 'group' ? groupHeaderExtra : dmHeaderExtra,
+  } : null
+
   return (
     <div className="app">
       <Sidebar
         conversations={conversations}
         selectedId={activeView === 'thread' ? (selected?.id ?? null) : null}
+        drawerThreadId={activeView === 'feed' && drawerOpen ? (selected?.id ?? null) : null}
         statuses={statuses}
-        onSelect={selectConversation}
+        onSelect={selectFromSidebar}
         onNewBot={() => { setHireError(undefined); setHiring(true) }}
+        onSearch={() => setCmdkOpen(true)}
         open={sidebarOpen}
         onClose={() => setSidebarOpen(false)}
         resolvedTheme={resolvedTheme}
@@ -1287,96 +1435,157 @@ function Workspace({
         {...(feed ? {
           onFeed: openFeed,
           feedSelected: activeView === 'feed',
+          activeNav: activeView === 'feed' ? todayTab : null,
+          onSelectNav: selectNav,
           feedPending: feed.needsYou.length,
           feedUnread: feed.unreadCount,
+          ideasCount: feed.ideas.length,
+          goalsCount: openTodosCount + (goals?.activeCount ?? 0),
+          spacesCount: spaces?.spaces.length,
+          hasSpaces: Boolean(spaces),
         } : {})}
         {...(llms ? { onModels: () => setModelsOpen(true) } : {})}
         {...(hasConnectors ? { onConnectors: () => setConnectorsOpen(true), connectorsAttention } : {})}
         {...(vault ? { onVault: () => setVaultOpen(true) } : {})}
         onWiki={() => setWikiOpen(true)}
-        {...(setup ? { onSettings: () => setSettingsOpen(true) } : {})}
+        {...(setup ? { onSettings: () => setSettingsOpen(true), onHelp: () => void reopenWizard() } : {})}
       />
       {activeView === 'feed' && feed ? (
-        <FeedView
-          state={feed}
-          roster={roster}
-          tab={todayTab}
-          onTabChange={changeTodayTab}
-          goals={goals}
-          onGoalsChange={setGoals}
-          onRefreshGoals={loadGoals}
-          spaces={spaces}
-          onSpacesChange={applySpacesSnapshot}
-          selectedSpaceId={selectedSpaceId}
-          onSelectSpace={selectSpace}
-          onDesignSpaceWithBot={async (botId, prompt) => {
-            const threadId = `dm:${botId}`
-            selectConversation(threadId)
-            try {
-              await sendMessage(threadId, prompt)
-            } catch (err) {
-              guard(err)
-              throw err
-            }
-          }}
-          onChange={setFeed}
-          onOpenMeetingNotes={() => setMeetingNotesOpen(true)}
-          onOpenThread={selectConversation}
-          onOpenComputer={openBotComputer}
-          onDecide={(approvalId, decision, remember, items, edit) => (
-            resolveApproval(approvalId, decision, remember, items, edit).then(() => {
+        <>
+          <FeedView
+            state={feed}
+            roster={roster}
+            tab={todayTab}
+            hideTopTabs
+            externalTopicFormTrigger={topicFormTrigger}
+            onFollowupInDrawer={selected ? followupInDrawer : undefined}
+            onGenerateBriefing={selected ? generateBriefingInDrawer : undefined}
+            drawerCollapsed={!drawerOpen}
+            onOpenDrawer={selected ? () => toggleDrawer(true) : undefined}
+            onTabChange={changeTodayTab}
+            goals={goals}
+            onGoalsChange={setGoals}
+            onRefreshGoals={loadGoals}
+            spaces={spaces}
+            onSpacesChange={applySpacesSnapshot}
+            selectedSpaceId={selectedSpaceId}
+            onSelectSpace={selectSpace}
+            onDesignSpaceWithBot={async (botId, prompt) => {
+              const target = `dm:${botId}`
+              setSelectedId(target)
+              showPanel(null)
+              toggleDrawer(true)
+              try {
+                await sendMessage(target, prompt)
+              } catch (err) {
+                guard(err)
+                throw err
+              }
+            }}
+            onChange={setFeed}
+            onOpenMeetingNotes={() => setMeetingNotesOpen(true)}
+            onOpenThread={(tid) => {
+              setSelectedId(tid)
+              showPanel(null)
+              toggleDrawer(true)
+            }}
+            onOpenComputer={openBotComputer}
+            onDecide={(approvalId, decision, remember, items, edit) => (
+              resolveApproval(approvalId, decision, remember, items, edit).then(() => {
+                void loadFeed().catch(guard)
+              }).catch((err: unknown) => {
+                if (err instanceof SignedOut) { setSignedOut(true); return }
+                if (edit !== undefined) throw err
+                guard(err)
+              })
+            )}
+            onAnswer={(messageId, choices) => answerQuestion(messageId, choices).then(() => {
               void loadFeed().catch(guard)
-            }).catch((err: unknown) => {
-              if (err instanceof SignedOut) { setSignedOut(true); return }
-              if (edit !== undefined) throw err
-              guard(err)
-            })
-          )}
-          onAnswer={(messageId, choices) => answerQuestion(messageId, choices).then(() => {
-            void loadFeed().catch(guard)
-          }).catch((err) => { guard(err); throw err })}
-          onToggleSidebar={() => setSidebarOpen((o) => !o)}
-          onSignedOut={signOut}
-        />
-      ) : selected ? (
+            }).catch((err) => { guard(err); throw err })}
+            onToggleSidebar={() => setSidebarOpen((o) => !o)}
+            onSignedOut={signOut}
+          />
+          {drawerOpen && selected && commonThreadProps ? (
+            <>
+              <div className="drawer-scrim" onClick={() => toggleDrawer(false)} aria-hidden="true" />
+              {panel && selected.kind === 'dm' && selected.members[0] === panel.botId ? (
+                <aside className="right-drawer-shell" aria-label={selected.title}>
+                  <div className="right-drawer-bar">
+                    <div className="right-drawer-tabs" role="tablist">
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={false}
+                        className="right-drawer-tab"
+                        onClick={() => showPanel(null)}
+                      >
+                        {t('drawer.tabChat')}
+                      </button>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected
+                        className="right-drawer-tab active"
+                      >
+                        {t('drawer.tabComputer')}
+                      </button>
+                    </div>
+                    <button
+                      type="button"
+                      className="editorial-icon-btn"
+                      onClick={() => toggleDrawer(false)}
+                      aria-label={t('drawer.collapse')}
+                      title={t('drawer.collapse')}
+                    >
+                      <PanelRightIcon size={15} />
+                    </button>
+                  </div>
+                  <ComputerPanel
+                    info={panel.info}
+                    botName={selected.title}
+                    onClose={() => showPanel(null)}
+                    onRoutine={onRoutine}
+                    onRevokeRule={(id) => { void onRevokeRule(id) }}
+                    onForgetRule={onForgetRule}
+                    onWindowDone={onWindowDone}
+                    onShell={onShell}
+                    onDesktopAx={onDesktopAx}
+                    onListDesktopAxApps={onListDesktopAxApps}
+                    onWorkflowStartRecording={onWorkflowStartRecording}
+                    onWorkflowStopRecording={onWorkflowStopRecording}
+                    onWorkflowCancelRecording={onWorkflowCancelRecording}
+                    onWorkflowUpdateDraft={onWorkflowUpdateDraft}
+                    onWorkflowSaveDraft={onWorkflowSaveDraft}
+                    onWorkflowDiscardDraft={onWorkflowDiscardDraft}
+                    onWorkflowDelete={onWorkflowDelete}
+                    onWorkflowRun={onWorkflowRun}
+                    onWorkflowStopRun={onWorkflowStopRun}
+                    onToggleConnector={onToggleConnector}
+                    onToggleMcpServer={onToggleMcpServer}
+                    onToggleVaultItem={onToggleVaultItem}
+                    onSetSpaceRole={onSetSpaceRole}
+                    onSteerBackgroundTask={onSteerBackgroundTask}
+                    onCancelBackgroundTask={onCancelBackgroundTask}
+                  />
+                </aside>
+              ) : (
+                <Thread
+                  {...commonThreadProps}
+                  variant="drawer"
+                  prefillDraft={prefillDraft}
+                  onCollapseDrawer={() => toggleDrawer(false)}
+                  onExpandToFull={() => selectConversation(selected.id)}
+                />
+              )}
+            </>
+          ) : null}
+        </>
+      ) : selected && commonThreadProps ? (
         <Thread
-          conversation={selected}
-          messages={messages}
-          thinking={thinking}
-          roster={roster}
-          // 没发出去要让输入框知道（它会把字和文件放回来、说明原因），所以登记完错误再抛回去
-          onSend={(text, mentions, attachments) => (threadId
-            ? sendMessage(threadId, text, mentions, attachments).catch((err: unknown) => { guard(err); throw err })
-            : undefined)}
-          files={{
-            upload: (file, mime, signal) => uploadFile(file, mime, signal).catch((err: unknown) => {
-              if (err instanceof SignedOut) setSignedOut(true)
-              throw err
-            }),
-            discard: (id) => { removeUpload(id).catch(guard) },
-            remove: (id) => { removeUpload(id).catch(guard) },
-            ...(seesImages === undefined ? {} : { seesImages }),
-          }}
-          onDecide={(approvalId, decision, remember, items, edit) => (
-            resolveApproval(approvalId, decision, remember, items, edit).catch((err: unknown) => {
-              if (err instanceof SignedOut) { setSignedOut(true); return }
-              if (edit !== undefined) throw err
-              guard(err)
-            })
-          )}
-          onAnswer={(messageId, choices) => answerQuestion(messageId, choices).catch((err) => { guard(err); throw err })}
-          onResolveRuleProposal={onResolveRuleProposal}
-          onSteerBackgroundTask={onSteerBackgroundTask}
-          onCancelBackgroundTask={onCancelBackgroundTask}
-          onStartDispatchPlan={onStartDispatchPlan}
-          onCancelDispatchPlan={onCancelDispatchPlan}
-          onOpenScreen={openScreen}
-          onToggleScreen={toggleScreen}
-          panelOpen={Boolean(selected.kind === 'dm' && selected.members[0] && panel?.botId === selected.members[0])}
+          {...commonThreadProps}
+          variant="full"
+          prefillDraft={prefillDraft}
           onToggleSidebar={() => setSidebarOpen((o) => !o)}
-          onStop={() => { if (threadId) stopThread(threadId).catch(guard) }}
-          banner={demoBanner}
-          headerExtra={selected.kind === 'group' ? groupHeaderExtra : dmHeaderExtra}
         />
       ) : (
         <main className="thread thread-empty">
@@ -1420,6 +1629,26 @@ function Workspace({
           onSetSpaceRole={onSetSpaceRole}
           onSteerBackgroundTask={onSteerBackgroundTask}
           onCancelBackgroundTask={onCancelBackgroundTask}
+        />
+      ) : null}
+      {cmdkOpen ? (
+        <CommandPalette
+          conversations={conversations}
+          feed={feed}
+          goals={goals}
+          spaces={spaces}
+          onSelectNav={feed ? selectNav : undefined}
+          onSelectConversation={selectFromSidebar}
+          onSelectSpace={(id) => selectSpace(id)}
+          onNewTopic={feed ? () => {
+            selectNav('briefings')
+            setTopicFormTrigger((n) => n + 1)
+          } : undefined}
+          onOpenMeetingNotes={() => setMeetingNotesOpen(true)}
+          onOpenSettings={setup ? () => setSettingsOpen(true) : undefined}
+          onOpenModels={llms ? () => setModelsOpen(true) : undefined}
+          onToggleTheme={toggleTheme}
+          onClose={() => setCmdkOpen(false)}
         />
       ) : null}
       {settingsOpen && !modelsOpen && !connectorsOpen && !vaultOpen && !wikiOpen && !meetingNotesOpen ? (

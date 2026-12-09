@@ -17,7 +17,7 @@ import { XIcon } from './Icons'
 
 type Computers = SettingsView['values']['computers']
 const COMPUTERS: Computers[] = ['auto', 'local', 'docker']
-const THEMES: ThemeSetting[] = ['dark', 'light', 'system']
+const THEMES: ThemeSetting[] = ['light', 'dark', 'system']
 const LOCAL_LLM_PRESETS = [1, 2, 4, 8] as const
 const DEFAULT_PROFILE_MAX_CHARS = 4_000
 
@@ -701,7 +701,7 @@ export function SettingsDialog({ llms, providers, browser, language, onLanguage,
                 {THEMES.map((mode) => (
                   <label key={mode} className="setup-radio">
                     <input
-                      type="radio" name="settings-theme" checked={(theme ?? settings.values.theme ?? 'dark') === mode}
+                      type="radio" name="settings-theme" checked={(theme ?? settings.values.theme ?? 'light') === mode}
                       onChange={() => { onTheme?.(mode); void save({ theme: mode }) }}
                     />
                     {t(`settings.theme.${mode}` as MessageKey)}

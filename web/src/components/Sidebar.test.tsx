@@ -445,4 +445,41 @@ describe('Sidebar', () => {
     expect(screen.getByText('🔀 Pipeline: Q3 pricing rollout')).toBeInTheDocument()
     expect(screen.getByText('🔀 Dispatch pipeline')).toBeInTheDocument()
   })
+
+  it('renders 5-item primary navigation, triggers Cmd+K search, and marks drawer-active teammate', async () => {
+    const onSelectNav = vi.fn()
+    const onSearch = vi.fn()
+    const { container } = render(
+      <Sidebar
+        conversations={[conversation()]}
+        selectedId={null}
+        drawerThreadId="dm:researcher"
+        statuses={{}}
+        activeNav="briefings"
+        onSelectNav={onSelectNav}
+        onSearch={onSearch}
+        hasSpaces
+        feedUnread={3}
+        ideasCount={2}
+        goalsCount={1}
+        spacesCount={4}
+        onSelect={() => {}}
+        onNewBot={() => {}}
+      />,
+    )
+
+    expect(screen.getByRole('button', { name: 'Search workspace' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /^Today$/ })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /^Feed/ })).toHaveAttribute('aria-current', 'page')
+    expect(screen.getByRole('button', { name: /^Ideas/ })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /^Todos & Goals/ })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /^Spaces/ })).toBeInTheDocument()
+    expect(container.querySelector('.sidebar-item.drawer-active')).not.toBeNull()
+
+    await userEvent.click(screen.getByRole('button', { name: 'Search workspace' }))
+    expect(onSearch).toHaveBeenCalledTimes(1)
+
+    await userEvent.click(screen.getByRole('button', { name: /^Ideas/ }))
+    expect(onSelectNav).toHaveBeenCalledWith('ideas')
+  })
 })

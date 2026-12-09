@@ -752,25 +752,28 @@ describe('App', () => {
     render(<App />)
     await ready()
 
-    // Only Today sits in the top sidebar nav; no separate Goals or Spaces sidebar button
+    // 5-item primary navigation renders cleanly in the left sidebar alongside the companion drawer
     expect(screen.getByRole('button', { name: /^Today$/ })).toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: /^Goals$/ })).not.toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: /^Spaces$/ })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /^Feed/ })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /^Ideas$/ })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /^Todos & Goals/ })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /^Spaces/ })).toBeInTheDocument()
+    expect(document.querySelector('aside.thread.thread-drawer')).not.toBeNull()
 
-    // #goals opens directly on the Tracking & Goals secondary tab inside Today (both Needs You and Goals live here)
+    // #goals opens directly on Todos & Goals in center stage (both Needs You and Goals live here)
     expect(await screen.findByText('Ship unified Today hub')).toBeInTheDocument()
     expect(screen.getByText(/Nothing is waiting on your decision right now\./)).toBeInTheDocument()
 
-    // #space=<id> opens directly on the Spaces secondary tab with that space active
+    // #space=<id> opens directly on Spaces in center stage with that space active
     await act(async () => {
       window.location.hash = '#space=space-aaaaaaaa'
       window.dispatchEvent(new HashChangeEvent('hashchange'))
     })
     expect(await screen.findByText('Space notes live here')).toBeInTheDocument()
 
-    // Switching hash to #today lands on the default Feed tab with Custom Feed prompt composer
+    // Switching hash to #feed lands on Feed with Custom Feed prompt composer
     await act(async () => {
-      window.location.hash = '#today'
+      window.location.hash = '#feed'
       window.dispatchEvent(new HashChangeEvent('hashchange'))
     })
     expect(await screen.findByText('Custom Feed')).toBeInTheDocument()
@@ -1874,5 +1877,70 @@ describe('App', () => {
     expect(await screen.findByText('Launch pricing pipeline')).toBeInTheDocument()
     expect((await screen.findAllByText('Running')).length).toBeGreaterThanOrEqual(2)
     expect(screen.queryByRole('button', { name: 'Start pipeline' })).toBeNull()
+  })
+
+  it('links Feed card Follow up to the right chat drawer, toggles drawer collapse, and opens Cmd+K palette', async () => {
+    window.localStorage.removeItem('osb_drawer_open')
+    mockGateway({
+      conversations: [
+        conversation({ id: 'dm:chief', title: 'Chief', emoji: '🧭', members: ['chief'] }),
+        conversation({ id: 'dm:researcher', title: 'Scout', emoji: '🔎', members: ['researcher'] }),
+      ],
+      bots: [
+        { id: 'chief', name: 'Chief', role: 'Coordinator', emoji: '🧭', thread_id: 'dm:chief', last_message: null },
+        { id: 'researcher', name: 'Scout', role: 'Research', emoji: '🔎', thread_id: 'dm:researcher', last_message: null },
+      ],
+      feed: {
+        needsYou: [],
+        ideas: [],
+        todos: [],
+        topics: [],
+        unreadCount: 1,
+        items: [
+          {
+            id: 'feed-11112222',
+            kind: 'digest',
+            botId: 'researcher',
+            botName: 'Scout',
+            botEmoji: '🔎',
+            threadId: 'dm:researcher',
+            sourceMessageId: null,
+            topicId: null,
+            title: 'Anneal Lean 4 Verifier',
+            summary: 'Google open-sourced formal verification for Rust.',
+            body: {},
+            tags: ['rust'],
+            tainted: false,
+            sourceLabel: 'watch',
+            status: 'unread',
+            createdAt: 1_700_000_000_000,
+            updatedAt: 1_700_000_000_000,
+          },
+        ],
+      },
+    })
+
+    const user = userEvent.setup()
+    render(<App />)
+    await screen.findByText('Anneal Lean 4 Verifier')
+
+    // Right drawer defaults open on Chief in 3-column mode
+    expect(document.querySelector('aside.thread.thread-drawer')).not.toBeNull()
+
+    // Collapse drawer -> expand button appears in center editorial header
+    await user.click(screen.getByRole('button', { name: 'Collapse chat drawer' }))
+    expect(document.querySelector('aside.thread.thread-drawer')).toBeNull()
+    expect(screen.getByRole('button', { name: 'Open chat drawer' })).toBeInTheDocument()
+
+    // Cross-column Follow up re-opens right drawer and prefills context into Chief's composer
+    await user.click(screen.getByRole('button', { name: 'Follow up' }))
+    const drawer = document.querySelector('aside.thread.thread-drawer')
+    expect(drawer).not.toBeNull()
+    const composer = drawer!.querySelector('textarea') as HTMLTextAreaElement
+    expect(composer.value).toContain('Anneal Lean 4 Verifier')
+
+    // Cmd+K opens the quick search palette
+    await user.keyboard('{Meta>}k{/Meta}')
+    expect(await screen.findByRole('dialog', { name: 'Search workspace' })).toBeInTheDocument()
   })
 })

@@ -446,6 +446,11 @@ export async function promoteFeedToIdea(id: string): Promise<{ idea: IdeaItem; s
   return res.json() as Promise<{ idea: IdeaItem; snapshot: FeedSnapshot }>
 }
 
+export async function promoteFeedToTodo(id: string): Promise<{ todo: TodoItem; snapshot: FeedSnapshot }> {
+  const res = await send('POST', `/api/feed/${encodeURIComponent(id)}/todo`, {}, { strict: true })
+  return res.json() as Promise<{ todo: TodoItem; snapshot: FeedSnapshot }>
+}
+
 export async function createIdea(input: {
   title: string
   notes?: string

@@ -17,9 +17,9 @@ export function hasStoredTheme(): boolean {
 export function readStoredTheme(): ThemeSetting {
   try {
     const raw = window.localStorage.getItem(THEME_STORAGE_KEY)
-    return isThemeSetting(raw) ? raw : 'dark'
+    return isThemeSetting(raw) ? raw : 'light'
   } catch {
-    return 'dark'
+    return 'light'
   }
 }
 
@@ -45,5 +45,5 @@ export function applyTheme(resolved: ResolvedTheme): void {
   if (typeof document === 'undefined') return
   document.documentElement.dataset.theme = resolved
   const meta = document.querySelector('meta[name="theme-color"]')
-  if (meta) meta.setAttribute('content', resolved === 'light' ? '#f6f7f9' : '#0c0f19')
+  if (meta) meta.setAttribute('content', resolved === 'light' ? '#F5F4EE' : '#0c0f19')
 }

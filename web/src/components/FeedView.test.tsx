@@ -238,7 +238,7 @@ describe('FeedView', () => {
     })
     expect(onChange).toHaveBeenCalledWith(afterCreate)
 
-    // Active continuous topic shows Live pill and daily quota
+    // Active continuous topic shows capsule in pill bar, daily quota, and Live pill in Manage drawer
     rerender(
       <FeedView
         state={afterCreate}
@@ -250,8 +250,10 @@ describe('FeedView', () => {
         onAnswer={() => {}}
       />,
     )
-    expect(screen.getByText('Live')).toBeInTheDocument()
+    expect(screen.getByRole('tab', { name: /AI Agent Radar/ })).toBeInTheDocument()
     expect(screen.getByText('2 / 15 today')).toBeInTheDocument()
+    await userEvent.click(screen.getByRole('button', { name: 'Manage' }))
+    expect(screen.getByText('Live')).toBeInTheDocument()
     createTopicSpy.mockRestore()
   })
 
@@ -604,5 +606,95 @@ describe('FeedView', () => {
     const btn = screen.getByRole('button', { name: 'Meeting notes' })
     await userEvent.click(btn)
     expect(onOpenMeetingNotes).toHaveBeenCalledTimes(1)
+  })
+
+  it('filters by subscription capsule, promotes feed items to To-do, and triggers drawer follow-up/briefing callbacks', async () => {
+    const todoSpy = vi.spyOn(api, 'promoteFeedToTodo').mockResolvedValue({
+      todo: {
+        id: 'todo-11111111',
+        title: 'GPU spot prices dropped 15%',
+        detail: 'Spin up weekly watch routine',
+        status: 'open',
+        ownerBotId: 'scout',
+        sourceThreadId: 'dm:scout',
+        origin: 'operator',
+        tainted: true,
+        createdAt: 1_700_000_000_000,
+        updatedAt: 1_700_000_000_000,
+      },
+      snapshot: { ...SNAPSHOT, unreadCount: 0 },
+    })
+    const onChange = vi.fn()
+    const onFollowupInDrawer = vi.fn()
+    const onGenerateBriefing = vi.fn()
+    const topicState: FeedSnapshot = {
+      ...SNAPSHOT,
+      topics: [
+        {
+          id: 'topic-11111111',
+          title: 'Cloud Infra',
+          prompt: 'Track GPU price changes',
+          botId: 'scout',
+          botName: 'Scout',
+          botEmoji: '🔎',
+          cron: '',
+          human: 'Continuous',
+          enabled: true,
+          running: false,
+          lastRunAt: 1_700_000_000_000,
+          lastError: '',
+          createdAt: 1_700_000_000_000,
+          updatedAt: 1_700_000_000_000,
+        },
+      ],
+      items: [
+        { ...SNAPSHOT.items[0]!, topicId: 'topic-11111111' },
+        {
+          ...SNAPSHOT.items[0]!,
+          id: 'feed-22222222',
+          topicId: null,
+          title: 'General Security Digest',
+        },
+      ],
+    }
+
+    render(
+      <FeedView
+        state={topicState}
+        roster={ROSTER}
+        hideTopTabs
+        onChange={onChange}
+        onOpenThread={() => {}}
+        onOpenComputer={() => {}}
+        onFollowupInDrawer={onFollowupInDrawer}
+        onGenerateBriefing={onGenerateBriefing}
+        onDecide={() => {}}
+        onAnswer={() => {}}
+      />,
+    )
+
+    // Both cards visible initially, top redundant tabs hidden
+    expect(screen.queryByRole('tab', { name: 'Tracking & Goals' })).toBeNull()
+    expect(screen.getByText('General Security Digest')).toBeInTheDocument()
+
+    // Click subscription capsule -> filters stream
+    await userEvent.click(screen.getByRole('tab', { name: /Cloud Infra/ }))
+    expect(screen.queryByText('General Security Digest')).toBeNull()
+    expect(screen.getByText('GPU spot prices dropped 15%')).toBeInTheDocument()
+
+    // Promote to To-do
+    await userEvent.click(screen.getByRole('button', { name: 'To-do' }))
+    expect(todoSpy).toHaveBeenCalledWith('feed-11111111')
+    expect(onChange).toHaveBeenCalledWith(expect.objectContaining({ unreadCount: 0 }))
+    expect(screen.getByRole('button', { name: 'Added to to-dos' })).toBeDisabled()
+
+    // Drawer follow-up & briefing callbacks
+    await userEvent.click(screen.getByRole('button', { name: 'Follow up' }))
+    expect(onFollowupInDrawer).toHaveBeenCalledWith(expect.objectContaining({ id: 'feed-11111111' }))
+
+    await userEvent.click(screen.getByRole('button', { name: 'Briefing' }))
+    expect(onGenerateBriefing).toHaveBeenCalledWith(expect.objectContaining({ id: 'feed-11111111' }))
+
+    todoSpy.mockRestore()
   })
 })

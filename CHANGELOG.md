@@ -7,6 +7,21 @@ names.
 
 ## [Unreleased]
 
+### Added
+
+- **Swiss-minimalist warm-paper three-column workbench & `⌘K` command palette.** Promoted `Today`, `Feed`, `Ideas`,
+  `Todos & Goals`, and `Spaces` to a `240px` left sidebar with a `⌘K` instant workspace search modal, added a
+  collapsible `320px` right companion chat drawer (`Thread` drawer mode with unified `Chat | Computer` switching),
+  cross-column **Follow up** and **Briefing** drill-down from feed cards into the companion drawer, and
+  `POST /api/feed/:id/todo` for one-click feed-to-todo promotion.
+
+### Changed
+
+- **Warm-paper light theme default & magazine editorial feed.** Upgraded the light theme to a warm-paper palette
+  (`#F5F4EE` sidebar, `#FFFFFF` editorial stage, `#FAF9F5` companion drawer, `#E6E4DD` hairlines) and made it the
+  default for new installations while preserving `Midnight Indigo` dark mode, widened the default desktop window to
+  `1280×800`, and condensed multi-topic feed management into a single-row horizontal subscription capsule bar.
+
 ## [0.9.2] - 2026-12-06
 
 Workflow automation, docs cleanup, and dependency security patch release: completes the Teach Mode roadmap with routine-triggered saved workflows (schema v30, #42), fixes leaked local paths, README links, and zh-CN glossary consistency, and resolves transitive `tar`, `cross-spawn`, and `minimatch` advisories.

@@ -7,17 +7,17 @@ afterEach(() => {
 })
 
 describe('theme helpers', () => {
-  it('defaults to dark and persists valid theme choices in localStorage', () => {
+  it('defaults to light and persists valid theme choices in localStorage', () => {
     expect(hasStoredTheme()).toBe(false)
-    expect(readStoredTheme()).toBe('dark')
-    writeStoredTheme('light')
-    expect(hasStoredTheme()).toBe(true)
     expect(readStoredTheme()).toBe('light')
+    writeStoredTheme('dark')
+    expect(hasStoredTheme()).toBe(true)
+    expect(readStoredTheme()).toBe('dark')
     writeStoredTheme('system')
     expect(readStoredTheme()).toBe('system')
     window.localStorage.setItem(THEME_STORAGE_KEY, 'unknown')
     expect(hasStoredTheme()).toBe(false)
-    expect(readStoredTheme()).toBe('dark')
+    expect(readStoredTheme()).toBe('light')
   })
 
   it('resolves system theme and applies data-theme on documentElement', () => {
@@ -32,7 +32,7 @@ describe('theme helpers', () => {
     try {
       applyTheme('light')
       expect(document.documentElement.dataset.theme).toBe('light')
-      expect(meta.getAttribute('content')).toBe('#f6f7f9')
+      expect(meta.getAttribute('content')).toBe('#F5F4EE')
       applyTheme('dark')
       expect(document.documentElement.dataset.theme).toBe('dark')
       expect(meta.getAttribute('content')).toBe('#0c0f19')

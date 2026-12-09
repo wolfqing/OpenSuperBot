@@ -18,7 +18,7 @@ import { PendingFiles, usePendingFiles, type FilesIO } from './ComposerFiles'
 import { ConfirmDialog } from './ConfirmDialog'
 import { DispatchPlanChip } from './DispatchPlanChip'
 import { GoalChip } from './GoalChip'
-import { ArrowDownIcon, ArrowUpIcon, AtSignIcon, MonitorIcon, PaperclipIcon, SidebarIcon, StopSquareIcon } from './Icons'
+import { ArrowDownIcon, ArrowUpIcon, AtSignIcon, MaximizeIcon, MonitorIcon, PanelRightIcon, PaperclipIcon, SidebarIcon, StopSquareIcon } from './Icons'
 import { Lightbox, type LightboxImage } from './Lightbox'
 import { LoginChip } from './LoginChip'
 import { Markdown } from './Markdown'
@@ -215,7 +215,8 @@ const carriesFiles = (e: DragEvent) => Array.from(e.dataTransfer?.types ?? []).i
 export function Thread({
   conversation, messages, thinking, onSend, onDecide, onAnswer, onResolveRuleProposal,
   onSteerBackgroundTask, onCancelBackgroundTask, onStartDispatchPlan, onCancelDispatchPlan, roster,
-  onOpenScreen, onToggleScreen, panelOpen, onStop, headerExtra, banner, files, onToggleSidebar,
+  onOpenScreen, onToggleScreen, panelOpen, onStop, headerExtra, banner, files,
+  variant = 'full', prefillDraft, onCollapseDrawer, onExpandToFull, onToggleSidebar,
 }: {
   conversation: Conversation
   messages: Message[]
@@ -249,6 +250,14 @@ export function Thread({
   banner?: ReactNode
   /** 发文件：给了才有回形针、粘贴和拖放 */
   files?: FilesIO
+  /** 渲染模式：'full' 为全宽独立对话页，'drawer' 为三栏右侧伴随对话抽屉 */
+  variant?: 'full' | 'drawer'
+  /** 跨栏追问 / 简报联动：注入预设草稿并自动聚焦输入框 */
+  prefillDraft?: { key: number; text: string } | null
+  /** 抽屉模式：收起右侧对话抽屉 */
+  onCollapseDrawer?: () => void
+  /** 抽屉模式：展开为全宽对话视图 */
+  onExpandToFull?: () => void
   /** 窄窗口下展开侧栏抽屉 */
   onToggleSidebar?: () => void
 }) {
@@ -305,6 +314,19 @@ export function Thread({
     scrollingToBottom.current = false
     prevMsgCount.current = 0
   }, [conversation.id])
+
+  const lastPrefillKeyRef = useRef<number | null>(null)
+  useEffect(() => {
+    if (!prefillDraft || prefillDraft.key === lastPrefillKeyRef.current) return
+    lastPrefillKeyRef.current = prefillDraft.key
+    setDraft(prefillDraft.text)
+    setPicked([])
+    setCaret(prefillDraft.text.length)
+    caretAfterPick.current = prefillDraft.text.length
+    setActive(0)
+    setDismissedAt(null)
+    boxRef.current?.focus()
+  }, [prefillDraft])
 
   // 拖文件按了 Esc 或移出窗口之外时不会冒 main 的 dragleave：全局兜底清掉遮罩
   useEffect(() => {
@@ -553,9 +575,13 @@ export function Thread({
     })
   }
 
+  const isDrawer = variant === 'drawer'
+  const RootTag = isDrawer ? 'aside' : 'main'
+  const rootClass = `thread${isDrawer ? ' thread-drawer' : ''}${dropping ? ' thread-dropping' : ''}`
+
   return (
-    <main
-      className={dropping ? 'thread thread-dropping' : 'thread'}
+    <RootTag
+      className={rootClass}
       onDragEnter={onDrag}
       onDragOver={onDrag}
       onDragLeave={onDrag}
@@ -563,7 +589,7 @@ export function Thread({
     >
       {dropping ? <div className="drop-hint" role="status">{t('thread.dropHere', { name: conversation.title })}</div> : null}
       <header className="thread-header">
-        {onToggleSidebar ? (
+        {!isDrawer && onToggleSidebar ? (
           <button
             type="button"
             className="mobile-menu-btn"
@@ -574,7 +600,7 @@ export function Thread({
             <SidebarIcon size={15} />
           </button>
         ) : null}
-        <BotAvatar seed={conversationSeed(conversation)} emoji={conversation.emoji} />
+        <BotAvatar seed={conversationSeed(conversation)} emoji={conversation.emoji} size={isDrawer ? 'sm' : 'md'} />
         <div className="thread-heading">
           <span className="thread-name">{conversation.title}</span>
           {conversation.subtitle ? <span className="thread-role">{conversation.subtitle}</span> : null}
@@ -591,6 +617,28 @@ export function Thread({
             title={panelOpen ? t('thread.closeComputer') : t('thread.openComputer')}
           >
             <MonitorIcon size={15} />
+          </button>
+        ) : null}
+        {isDrawer && onExpandToFull ? (
+          <button
+            type="button"
+            className="screen-button"
+            onClick={onExpandToFull}
+            aria-label={t('drawer.focusFull')}
+            title={t('drawer.focusFull')}
+          >
+            <MaximizeIcon size={14} />
+          </button>
+        ) : null}
+        {isDrawer && onCollapseDrawer ? (
+          <button
+            type="button"
+            className="screen-button"
+            onClick={onCollapseDrawer}
+            aria-label={t('drawer.collapse')}
+            title={t('drawer.collapse')}
+          >
+            <PanelRightIcon size={15} />
           </button>
         ) : null}
       </header>
@@ -811,6 +859,6 @@ export function Thread({
           onCancel={() => setConfirmFile(null)}
         />
       ) : null}
-    </main>
+    </RootTag>
   )
 }

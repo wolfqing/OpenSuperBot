@@ -218,4 +218,36 @@ describe('feed store, Needs You aggregation, and HTTP API', () => {
     const afterDel = (await delRes.json()) as { snapshot: { topics: unknown[] } }
     expect(afterDel.snapshot.topics).toHaveLength(0)
   })
+
+  it('promotes a feed item to an operator todo with POST /api/feed/:id/todo and marks it read', async () => {
+    const { db, gw } = setup()
+    const item = createFeedItem(db, {
+      kind: 'proposal',
+      botId: 'scout',
+      threadId: 'dm:scout',
+      title: 'Benchmark Lean 4 verifier',
+      summary: 'Run Anneal on the Rust sandbox crate.',
+      body: { suggestedAction: 'Schedule benchmark run', suggestedBotId: 'scout' },
+      tags: ['rust'],
+      tainted: true,
+      sourceLabel: 'watch',
+      now: 2000,
+    })
+
+    const res = await gw.app.request(`/api/feed/${item.id}/todo`, { method: 'POST' })
+    expect(res.status).toBe(201)
+    const body = (await res.json()) as {
+      todo: { id: string; title: string; detail: string; origin: string; tainted: boolean; ownerBotId: string | null }
+      snapshot: { unreadCount: number; todos: Array<{ id: string }> }
+    }
+    expect(body.todo).toMatchObject({
+      title: 'Benchmark Lean 4 verifier',
+      detail: 'Schedule benchmark run',
+      origin: 'operator',
+      tainted: true,
+      ownerBotId: 'scout',
+    })
+    expect(body.snapshot.unreadCount).toBe(0)
+    expect(body.snapshot.todos.some((td) => td.id === body.todo.id)).toBe(true)
+  })
 })

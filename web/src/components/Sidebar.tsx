@@ -6,7 +6,12 @@ import { useT, type MessageKey, type T } from '../i18n'
 import { isNotice, noticeText } from '../i18n/describe'
 import { BotAvatar, conversationSeed } from './BotAvatar'
 import { useEscape } from './ConfirmDialog'
-import { BookOpenIcon, CpuSparkleIcon, InboxIcon, KeyIcon, MoonIcon, PlugIcon, PlusIcon, SettingsIcon, SunIcon } from './Icons'
+import {
+  BookOpenIcon, CalendarIcon, CheckSquareIcon, CpuSparkleIcon, HelpCircleIcon, InboxIcon, KeyIcon,
+  LayoutGridIcon, LightbulbIcon, MoonIcon, NewspaperIcon, PlugIcon, PlusIcon, SearchIcon, SettingsIcon, SunIcon,
+} from './Icons'
+
+export type PrimaryNavKey = 'today' | 'briefings' | 'ideas' | 'goals' | 'spaces'
 
 /**
  * 单聊就是那位同事的状态。群只说「有人在干活」：等你、卡住、刚干完说的是某一位同事，
@@ -115,19 +120,28 @@ function preview(c: Conversation, t: T): string {
 export function Sidebar({
   conversations,
   selectedId,
+  drawerThreadId,
   statuses,
   onSelect,
   onNewBot,
   onFeed,
   feedSelected,
+  activeNav,
+  onSelectNav,
   feedPending,
   feedUnread,
+  ideasCount,
+  goalsCount,
+  spacesCount,
+  hasSpaces,
+  onSearch,
   onModels,
   onConnectors,
   connectorsAttention,
   onVault,
   onWiki,
   onSettings,
+  onHelp,
   resolvedTheme,
   onToggleTheme,
   open,
@@ -135,14 +149,25 @@ export function Sidebar({
 }: {
   conversations: Conversation[]
   selectedId: string | null
+  /** 三栏模式下右侧伴随抽屉当前正在对话的 threadId，用于给出温和激活提示 */
+  drawerThreadId?: string | null
   statuses: Record<string, BotStatus>
   onSelect: (id: string) => void
   onNewBot: () => void
-  /** 打开顶部唯一的「今日（Today）」一级入口（内含动态与待办 / 灵感 / 目标等二级标签） */
+  /** 打开顶部「今日（Today）」工作台（向后兼容旧签名） */
   onFeed?: () => void
   feedSelected?: boolean
+  /** 5 项一级导航激活项与切换回调（今日 / 动态 / 灵感 / 待办与目标 / 空间） */
+  activeNav?: PrimaryNavKey | null
+  onSelectNav?: (nav: PrimaryNavKey) => void
   feedPending?: number
   feedUnread?: number
+  ideasCount?: number
+  goalsCount?: number
+  spacesCount?: number
+  hasSpaces?: boolean
+  /** ⌘K 快捷搜索触发器 */
+  onSearch?: () => void
   /** 打开「AI 模型」；老网关没有这块就不传，按钮也不出现 */
   onModels?: () => void
   /** 打开「连接器」；老网关没有这块就不传，按钮也不出现 */
@@ -155,6 +180,8 @@ export function Sidebar({
   onWiki?: () => void
   /** 打开设置页；老网关没有设置路由就不传 */
   onSettings?: () => void
+  /** 帮助 / 重新打开上手向导 */
+  onHelp?: () => void
   /** 当前生效的主题（深色 / 浅色）与快捷切换回调 */
   resolvedTheme?: ResolvedTheme
   onToggleTheme?: () => void
@@ -176,11 +203,13 @@ export function Sidebar({
       ? stateText(state)
       : undefined
     const stamp = sidebarTime(c.last_message?.created_at, t.locale, now)
+    const isSelected = c.id === selectedId
+    const isDrawerActive = !isSelected && c.id === drawerThreadId
     return (
       <button
         key={c.id}
         type="button"
-        className={`sidebar-item${c.id === selectedId ? ' selected' : ''}`}
+        className={`sidebar-item${isSelected ? ' selected' : ''}${isDrawerActive ? ' drawer-active' : ''}`}
         onClick={() => { onSelect(c.id); onClose?.() }}
       >
         <BotAvatar seed={conversationSeed(c)} emoji={c.emoji} size="lg" state={state} title={stateText(state)} />
@@ -200,6 +229,23 @@ export function Sidebar({
       </button>
     )
   }
+
+  const navItems: Array<{
+    key: PrimaryNavKey
+    label: string
+    icon: typeof CalendarIcon
+    pending?: number
+    count?: number
+    liveDot?: boolean
+  }> = [
+    { key: 'today', label: t('sidebar.nav.today'), icon: CalendarIcon, pending: feedPending },
+    { key: 'briefings', label: t('sidebar.nav.feed'), icon: NewspaperIcon, count: feedUnread, liveDot: activeNav === 'briefings' || (feedUnread ?? 0) > 0 },
+    { key: 'ideas', label: t('sidebar.nav.ideas'), icon: LightbulbIcon, count: ideasCount },
+    { key: 'goals', label: t('sidebar.nav.goals'), icon: CheckSquareIcon, count: goalsCount },
+    ...(hasSpaces ? [{ key: 'spaces' as const, label: t('sidebar.nav.spaces'), icon: LayoutGridIcon, count: spacesCount }] : []),
+  ]
+
+  const hasFooter = Boolean(onModels || onConnectors || onVault || onWiki || onSettings || onHelp)
 
   return (
     <>
@@ -222,8 +268,54 @@ export function Sidebar({
           ) : null}
         </div>
 
+        {onSearch ? (
+          <div className="sidebar-search-wrap">
+            <button
+              type="button"
+              className="sidebar-search-btn"
+              onClick={() => { onClose?.(); onSearch() }}
+              aria-label={t('sidebar.searchAria')}
+              title={`${t('sidebar.searchAria')} (⌘K)`}
+            >
+              <SearchIcon size={13} />
+              <span className="sidebar-search-placeholder">{t('sidebar.search')}</span>
+              <kbd className="sidebar-search-kbd">⌘K</kbd>
+            </button>
+          </div>
+        ) : null}
+
         <div className="sidebar-list">
-          {onFeed ? (
+          {onSelectNav ? (
+            <nav className="sidebar-nav" aria-label={t('cmdk.group.nav')}>
+              {navItems.map((item) => {
+                const Icon = item.icon
+                const selected = activeNav === item.key
+                return (
+                  <button
+                    key={item.key}
+                    type="button"
+                    className={`sidebar-nav-item${selected ? ' selected' : ''}`}
+                    aria-current={selected ? 'page' : undefined}
+                    onClick={() => { onSelectNav(item.key); onClose?.() }}
+                  >
+                    <Icon size={15} />
+                    <span className="sidebar-nav-label">{item.label}</span>
+                    {item.liveDot ? <span className="sidebar-nav-live-dot" aria-hidden="true" /> : null}
+                    {(item.pending ?? 0) > 0 ? (
+                      <span className="sidebar-badge" aria-label={t('sidebar.waitingOnYou', { count: item.pending! })}>{item.pending}</span>
+                    ) : (item.count ?? 0) > 0 ? (
+                      <span
+                        className="sidebar-unread-pill"
+                        aria-label={item.key === 'briefings' ? t('sidebar.feedUnread', { count: item.count! }) : undefined}
+                      >
+                        {item.count}
+                      </span>
+                    ) : null}
+                  </button>
+                )
+              })}
+            </nav>
+          ) : onFeed ? (
             <div className="sidebar-nav">
               <button
                 type="button"
@@ -266,34 +358,31 @@ export function Sidebar({
           ) : null}
         </div>
 
-        {onModels || onConnectors || onVault || onWiki || onSettings ? (
-          <div className="sidebar-footer">
-            {onModels ? (
+        {hasFooter ? (
+          <div className="sidebar-footer sidebar-footer-dock">
+            {onSettings ? (
               <button
                 type="button"
-                className="sidebar-foot-btn sidebar-models"
-                onClick={() => { onClose?.(); onModels() }}
-                aria-label={t('sidebar.models')}
-                title={t('sidebar.models')}
+                className="sidebar-foot-icon"
+                onClick={() => { onClose?.(); onSettings() }}
+                aria-label={t('sidebar.settings')}
+                title={t('sidebar.settings')}
               >
-                <CpuSparkleIcon size={14} />
-                <span>{t('sidebar.models')}</span>
+                <SettingsIcon size={15} />
               </button>
             ) : null}
             {onConnectors ? (
               <button
                 type="button"
-                className="sidebar-foot-btn sidebar-connectors"
+                className="sidebar-foot-icon sidebar-connectors"
                 onClick={() => { onClose?.(); onConnectors() }}
                 aria-label={t(connectorsAttention ? 'sidebar.connectorsAttention' : 'sidebar.connectors')}
                 title={t(connectorsAttention ? 'sidebar.connectorsAttention' : 'sidebar.connectors')}
               >
-                <PlugIcon size={14} />
-                <span>{t('sidebar.connectors')}</span>
+                <PlugIcon size={15} />
                 {connectorsAttention ? <span className="sidebar-foot-dot" aria-hidden="true" /> : null}
               </button>
             ) : null}
-            {!onModels && !onConnectors ? <span className="spacer" /> : null}
             {onVault ? (
               <button
                 type="button"
@@ -316,15 +405,26 @@ export function Sidebar({
                 <BookOpenIcon size={15} />
               </button>
             ) : null}
-            {onSettings ? (
+            {onModels ? (
+              <button
+                type="button"
+                className="sidebar-foot-icon sidebar-models"
+                onClick={() => { onClose?.(); onModels() }}
+                aria-label={t('sidebar.models')}
+                title={t('sidebar.models')}
+              >
+                <CpuSparkleIcon size={15} />
+              </button>
+            ) : null}
+            {onHelp ? (
               <button
                 type="button"
                 className="sidebar-foot-icon"
-                onClick={() => { onClose?.(); onSettings() }}
-                aria-label={t('sidebar.settings')}
-                title={t('sidebar.settings')}
+                onClick={() => { onClose?.(); onHelp() }}
+                aria-label={t('sidebar.help')}
+                title={t('sidebar.help')}
               >
-                <SettingsIcon size={15} />
+                <HelpCircleIcon size={15} />
               </button>
             ) : null}
           </div>
