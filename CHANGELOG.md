@@ -7,6 +7,10 @@ names.
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-09
+
+Swiss-minimalist warm-paper desktop workbench release: introduces a three-column layout (240px primary sidebar, magazine editorial center, and collapsible 320px right companion chat drawer), switches the default theme to warm-paper light while preserving Midnight Indigo dark mode, adds a `⌘K` workspace command palette, cross-column follow-up & briefing drill-down, and `POST /api/feed/:id/todo`.
+
 ### Added
 
 - **Swiss-minimalist warm-paper three-column workbench & `⌘K` command palette.** Promoted `Today`, `Feed`, `Ideas`,
@@ -1028,7 +1032,8 @@ A self-hosted Grok Bot alternative assembled from OpenClaw: three preconfigured 
 Ticker) with strict boundaries, agent-to-agent handoffs, any model provider, a one-command setup that never
 overwrites an existing OpenClaw config, a Docker/VPS path and an honest comparison with Grok Bot.
 
-[Unreleased]: https://github.com/wolfqing/OpenSuperBot/compare/v0.9.2...HEAD
+[Unreleased]: https://github.com/wolfqing/OpenSuperBot/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/wolfqing/OpenSuperBot/compare/v0.9.2...v0.10.0
 [0.9.2]: https://github.com/wolfqing/OpenSuperBot/compare/v0.9.1...v0.9.2
 [0.9.1]: https://github.com/wolfqing/OpenSuperBot/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/wolfqing/OpenSuperBot/compare/v0.8.2...v0.9.0
