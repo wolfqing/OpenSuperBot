@@ -24,10 +24,10 @@
     "package:linux:arm64": "electron-builder --config electron-builder.config.cjs --linux AppImage deb --arm64"
   },
   "devDependencies": {
-    "@types/node": "^26.6.11",
-    "electron": "45.6.1",
+    "@types/node": "^26.6.12",
+    "electron": "45.8.2",
     "electron-builder": "26.18.0",
-    "typescript": "^7.0.2",
+    "typescript": "^7.1.2",
     "vitest": "^5.1.2"
   },
   "homepage": "https://github.com/wolfqing/OpenSuperBot",
