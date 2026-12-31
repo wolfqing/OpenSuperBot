@@ -6,7 +6,7 @@ import { useT, type MessageKey, type T } from '../i18n'
 import { isNotice, noticeText } from '../i18n/describe'
 import { BotAvatar, conversationSeed } from './BotAvatar'
 import { useEscape } from './ConfirmDialog'
-import { BookOpenIcon, CpuSparkleIcon, InboxIcon, KeyIcon, MoonIcon, PlugIcon, PlusIcon, SettingsIcon, SunIcon } from './Icons'
+import { BookOpenIcon, CpuSparkleIcon, InboxIcon, KeyIcon, MoonIcon, PlugIcon, PlusIcon, SearchIcon, SettingsIcon, SunIcon } from './Icons'
 
 /**
  * 单聊就是那位同事的状态。群只说「有人在干活」：等你、卡住、刚干完说的是某一位同事，
@@ -119,6 +119,7 @@ export function Sidebar({
   onSelect,
   onNewBot,
   onFeed,
+  onQuickOpen,
   feedSelected,
   feedPending,
   feedUnread,
@@ -140,6 +141,7 @@ export function Sidebar({
   onNewBot: () => void
   /** 打开顶部唯一的「今日（Today）」一级入口（内含动态与待办 / 灵感 / 目标等二级标签） */
   onFeed?: () => void
+  onQuickOpen?: () => void
   feedSelected?: boolean
   feedPending?: number
   feedUnread?: number
@@ -225,6 +227,13 @@ export function Sidebar({
         <div className="sidebar-list">
           {onFeed ? (
             <div className="sidebar-nav">
+              {onQuickOpen ? (
+                <button type="button" className="sidebar-nav-item quick-trigger" onClick={() => { onClose?.(); onQuickOpen() }}>
+                  <SearchIcon size={15} />
+                  <span className="sidebar-nav-label">{t('work.quick')}</span>
+                  <kbd>{/Mac|iPhone|iPad/.test(navigator.platform) ? '⌘ K' : 'Ctrl K'}</kbd>
+                </button>
+              ) : null}
               <button
                 type="button"
                 className={`sidebar-nav-item${feedSelected ? ' selected' : ''}`}

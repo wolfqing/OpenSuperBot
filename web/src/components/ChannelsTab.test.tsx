@@ -6,22 +6,9 @@ import type { ChannelsSnapshot } from '../types'
 import { ChannelsTab } from './ChannelsTab'
 import { ConnectorsDialog } from './ConnectorsDialog'
 
-vi.mock('../api', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../api')>()
-  return {
-    ...actual,
-    createChannel: vi.fn(),
-    updateChannel: vi.fn(),
-    deleteChannel: vi.fn(),
-    testChannel: vi.fn(),
-    discoverChannelChats: vi.fn(),
-    openMacOsChannelSettings: vi.fn(),
-  }
-})
-
 afterEach(() => {
   cleanup()
-  vi.clearAllMocks()
+  vi.restoreAllMocks()
 })
 
 const roster = {
@@ -61,19 +48,19 @@ const configuredMacState: ChannelsSnapshot = {
 describe('ChannelsTab & ConnectorsDialog Channels tab', () => {
   it('enables macOS iMessage and lets operator manage allowlist, recent chat picker, permissions, and teammate grants', async () => {
     const onChange = vi.fn()
-    vi.mocked(api.createChannel).mockResolvedValue({ id: 'ch-imessage-1', state: configuredMacState })
-    vi.mocked(api.updateChannel).mockResolvedValue({
+    vi.spyOn(api, 'createChannel').mockResolvedValue({ id: 'ch-imessage-1', state: configuredMacState })
+    vi.spyOn(api, 'updateChannel').mockResolvedValue({
       ...configuredMacState,
       channels: [{ ...configuredMacState.channels[0]!, allowlist: ['+14155550101', 'alice@icloud.com'] }],
     })
-    vi.mocked(api.testChannel).mockResolvedValue({ ok: true, state: configuredMacState })
-    vi.mocked(api.discoverChannelChats).mockResolvedValue({
+    vi.spyOn(api, 'testChannel').mockResolvedValue({ ok: true, state: configuredMacState })
+    vi.spyOn(api, 'discoverChannelChats').mockResolvedValue({
       chats: [
         { chatId: 'iMessage;-;+14155550101', handle: '+14155550101', displayName: 'Alice', isGroup: false, lastMessageAt: 1000 },
         { chatId: 'iMessage;-;bob@icloud.com', handle: 'bob@icloud.com', displayName: 'Bob', isGroup: false, lastMessageAt: 2000 },
       ],
     })
-    vi.mocked(api.openMacOsChannelSettings).mockResolvedValue()
+    vi.spyOn(api, 'openMacOsChannelSettings').mockResolvedValue()
 
     const { rerender } = render(
       <I18nProvider lang="en">

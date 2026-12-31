@@ -39,7 +39,7 @@ import type {
 import { ApprovalChip } from './ApprovalChip'
 import { BotAvatar } from './BotAvatar'
 import type { Roster } from './ConnectorsDialog'
-import { GoalsView } from './GoalsView'
+import { deferredView } from './DeferredView'
 import {
   ClockIcon,
   CpuSparkleIcon,
@@ -58,7 +58,10 @@ import {
 import { LoginChip } from './LoginChip'
 import { QuestionChip } from './QuestionChip'
 import { ReportChip } from './ReportChip'
-import { SpacesView } from './SpacesView'
+import { TodayWorkspace, type WorkspaceControls } from './TodayWorkspace'
+
+const GoalsView = deferredView('GoalsView', () => import('./GoalsView'))
+const SpacesView = deferredView('SpacesView', () => import('./SpacesView'))
 
 function formatTime(ts: number, t: T, now = new Date()): string {
   if (!ts || ts < 86_400_000) return ''
@@ -69,7 +72,7 @@ function formatTime(ts: number, t: T, now = new Date()): string {
     : `${at.toLocaleDateString(t.locale, { month: 'short', day: 'numeric' })} ${time}`
 }
 
-export type TodayTab = 'briefings' | 'ideas' | 'goals' | 'spaces'
+export type TodayTab = 'overview' | 'briefings' | 'ideas' | 'goals' | 'spaces'
 
 type FeedFilter = 'all' | 'unread' | 'proposal'
 
@@ -93,6 +96,7 @@ export function FeedView({
   onChange,
   onOpenThread,
   onOpenComputer,
+  workspace,
   tab: controlledTab,
   onTabChange,
   goals,
@@ -117,6 +121,7 @@ export function FeedView({
   onOpenThread: (threadId: string) => void
   onOpenComputer: (botId: string) => void
   /** 可选受控二级标签（默认落于 briefings「动态」） */
+  workspace?: WorkspaceControls
   tab?: TodayTab
   onTabChange?: (next: TodayTab) => void
   /** 嵌入在今日顶栏「待办与目标」二级标签下的快照与回调 */
@@ -458,6 +463,45 @@ export function FeedView({
     )
   }
 
+  const renderNeed = (n: FeedSnapshot['needsYou'][number]) => (
+    n.kind === 'approval' ? <ApprovalChip payload={n.payload} onDecide={onDecide} />
+      : n.kind === 'question' ? <QuestionChip payload={n.payload} onAnswer={(choices) => onAnswer(n.messageId, choices)} />
+        : <LoginChip payload={n.payload} onOpenScreen={() => onOpenComputer(n.botId)} />
+  )
+  const renderFollowup = (item: FeedItem) => (
+    <div className="feed-followup-box">
+      <select
+        className="feed-bot-select"
+        aria-label={t('feed.custom.curator')}
+        value={followupBot}
+        onChange={(e) => setFollowupBot(e.target.value)}
+        disabled={busyId !== null}
+      >
+        {botEntries.map(([id, b]) => (
+          <option key={id} value={id}>{b.name}</option>
+        ))}
+      </select>
+      <input
+        type="text"
+        className="feed-followup-input"
+        maxLength={1000}
+        aria-label={t('feed.followupPlaceholder')}
+        value={followupNote}
+        onChange={(e) => setFollowupNote(e.target.value)}
+        placeholder={t('feed.followupPlaceholder')}
+        disabled={busyId !== null}
+      />
+      <button
+        type="button"
+        className="vault-small-btn primary"
+        disabled={busyId !== null}
+        onClick={() => void submitFollowup(item)}
+      >
+        {t('feed.followupSend')}
+      </button>
+    </div>
+  )
+
   return (
     <main className="thread feed-view">
       <header className="thread-header feed-header">
@@ -477,6 +521,13 @@ export function FeedView({
           <span>{t('feed.title')}</span>
         </div>
         <div className="today-tabs" role="tablist">
+          {workspace ? (
+            <button type="button" role="tab" aria-selected={effectiveTab === 'overview'}
+              className={`today-tab${effectiveTab === 'overview' ? ' active' : ''}`} onClick={() => setTab('overview')}>
+              <span>{t('work.overview')}</span>
+              {state.needsYou.length ? <span className="feed-tab-count">{state.needsYou.length}</span> : null}
+            </button>
+          ) : null}
           <button
             type="button"
             role="tab"
@@ -510,9 +561,7 @@ export function FeedView({
           >
             <TargetIcon size={14} className="today-tab-icon" />
             <span>{t('feed.tab.goals')}</span>
-            {state.needsYou.length > 0 ? (
-              <span className="feed-tab-count">{state.needsYou.length}</span>
-            ) : openTodosCount + (goals?.activeCount ?? 0) > 0 ? (
+            {openTodosCount + (goals?.activeCount ?? 0) > 0 ? (
               <span className="feed-tab-count subtle">{openTodosCount + (goals?.activeCount ?? 0)}</span>
             ) : null}
           </button>
@@ -556,10 +605,29 @@ export function FeedView({
         ) : null}
       </header>
 
-      <div className="feed-body">
+      <div className={effectiveTab === 'overview' ? 'work-body' : 'feed-body'}>
         {error ? <div className="form-error" role="alert">{error}</div> : null}
 
-        {effectiveTab === 'spaces' && spaces ? (
+        {effectiveTab === 'overview' && workspace ? (
+          <TodayWorkspace
+            controls={workspace}
+            roster={roster}
+            onOpenThread={onOpenThread}
+            onOpenComputer={onOpenComputer}
+            renderNeed={renderNeed}
+            renderFollowup={(item) => followupId === item.id ? renderFollowup(item) : (
+              <div className="work-actions">
+                <button className="vault-small-btn primary" onClick={() => openFollowup(item)}>{t('feed.followup')}</button>
+                <button className="vault-small-btn" onClick={() => {
+                  openFollowup(item)
+                  setFollowupNote(t('work.briefPrompt'))
+                }}>{t('work.brief')}</button>
+              </div>
+            )}
+            onBrowse={() => setTab('briefings')}
+            formatTime={(at) => formatTime(at, t)}
+          />
+        ) : effectiveTab === 'spaces' && spaces ? (
           <SpacesView
             embedded
             state={spaces}
@@ -604,22 +672,7 @@ export function FeedView({
                           </button>
                         </span>
                       </div>
-                      {n.kind === 'approval' ? (
-                        <ApprovalChip
-                          payload={n.payload}
-                          onDecide={onDecide}
-                        />
-                      ) : n.kind === 'question' ? (
-                        <QuestionChip
-                          payload={n.payload}
-                          onAnswer={(choices) => onAnswer(n.messageId, choices)}
-                        />
-                      ) : (
-                        <LoginChip
-                          payload={n.payload}
-                          onOpenScreen={() => onOpenComputer(n.botId)}
-                        />
-                      )}
+                      {renderNeed(n)}
                     </div>
                   ))}
                 </div>
@@ -1065,36 +1118,7 @@ export function FeedView({
                           </button>
                         </div>
 
-                        {isFollowupOpen ? (
-                          <div className="feed-followup-box">
-                            <select
-                              className="feed-bot-select"
-                              value={followupBot}
-                              onChange={(e) => setFollowupBot(e.target.value)}
-                              disabled={busyId !== null}
-                            >
-                              {botEntries.map(([id, b]) => (
-                                <option key={id} value={id}>{b.name}</option>
-                              ))}
-                            </select>
-                            <input
-                              type="text"
-                              className="feed-followup-input"
-                              value={followupNote}
-                              onChange={(e) => setFollowupNote(e.target.value)}
-                              placeholder={t('feed.followupPlaceholder')}
-                              disabled={busyId !== null}
-                            />
-                            <button
-                              type="button"
-                              className="vault-small-btn primary"
-                              disabled={busyId !== null}
-                              onClick={() => void submitFollowup(item)}
-                            >
-                              {t('feed.followupSend')}
-                            </button>
-                          </div>
-                        ) : null}
+                        {isFollowupOpen ? renderFollowup(item) : null}
                       </article>
                     )
                   })}

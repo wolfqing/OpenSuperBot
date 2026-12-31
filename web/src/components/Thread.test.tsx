@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/react'
+import { act, fireEvent, render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
 import type { Conversation, Message } from '../types'
@@ -400,6 +400,25 @@ describe('Thread', () => {
     await userEvent.click(screen.getByRole('button', { name: /Show all/ }))
     expect(container.querySelector('.webhook-body')!.textContent).toBe(body)
     expect(container.querySelector('.row.from-user')).toBeNull()
+  })
+
+  it.each(['', 'new notes'])('restores a late send failure after remount without overwriting "%s"', async (newDraft) => {
+    let reject!: (error: Error) => void
+    const onSend = () => new Promise<void>((_, fail) => { reject = fail })
+    const drafts = { saved: new Map() }
+    const thread = <Thread drafts={drafts} conversation={dm} roster={roster} messages={[]} thinking={false} onSend={onSend} onDecide={() => {}} />
+    const view = render(thread)
+    await userEvent.type(screen.getByPlaceholderText('Message Scout'), 'unsent notes{Enter}')
+    view.unmount()
+    const reopened = render(thread)
+    const box = screen.getByPlaceholderText('Message Scout')
+    if (newDraft) await userEvent.type(box, newDraft)
+    await act(async () => reject(new Error('offline')))
+    expect(box).toHaveValue(newDraft || 'unsent notes')
+    expect(screen.getByText(/offline/)).toBeVisible()
+    reopened.unmount()
+    render(thread)
+    expect(screen.getByPlaceholderText('Message Scout')).toHaveValue(newDraft || 'unsent notes')
   })
 
   it('isolates drafts per conversation and restores yours when switching back', async () => {

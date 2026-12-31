@@ -1,4 +1,4 @@
-import { act, cleanup, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import App from './App'
@@ -37,6 +37,7 @@ function mockGateway(opts: {
   mcpServers?: unknown | (() => unknown)
   /** /api/feed 的回答；不给 = 老网关 */
   feed?: unknown
+  markAllRead?: () => Promise<unknown>
   /** /api/goals 的回答；不给 = 老网关 */
   goals?: unknown
   /** /api/spaces 的回答；不给 = 老网关 */
@@ -103,6 +104,7 @@ function mockGateway(opts: {
       return json(typeof opts.mcpServers === 'function' ? opts.mcpServers() : opts.mcpServers)
     }
     if (url === '/api/feed' && opts.feed) return json(opts.feed)
+    if (url === '/api/feed/read-all' && opts.markAllRead) return json(await opts.markAllRead())
     if (url === '/api/goals' && opts.goals) return json(opts.goals)
     if (url === '/api/spaces' && opts.spaces) return json(typeof opts.spaces === 'function' ? await opts.spaces() : opts.spaces)
     if (url.endsWith('/mcp') && init?.method === 'PUT') {
@@ -332,7 +334,7 @@ describe('App', () => {
     render(<App />)
     await ready()
     await act(async () => { screen.getByRole('button', { name: 'Open its computer' }).click() })
-    expect(await screen.findByRole('status')).toHaveTextContent("Starting Scout's computer…")
+    await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent("Starting Scout's computer…"))
     await act(async () => { wake() })
     expect(await screen.findByText('Docker is not running.')).toBeInTheDocument()
     expect(screen.queryByRole('status')).toBeNull()
@@ -698,6 +700,110 @@ describe('App', () => {
     await waitFor(() => expect(calls.filter((u) => u === '/api/bots/researcher/computer').length).toBeGreaterThan(computerCallsBefore))
   })
 
+  it('opens a specific wait with the keyboard, switches computers in one click and keeps conversation drafts', async () => {
+    const user = userEvent.setup()
+    const calls = mockGateway({
+      conversations: [conversation({ id: 'dm:chief', title: 'Chief', members: ['chief'] }), conversation({})],
+      computer: { botId: 'researcher', running: false, vncUrl: null, routines: [], error: 'Scout computer selected' },
+      feed: {
+        items: [], ideas: [], unreadCount: 0,
+        needsYou: [
+          { kind: 'question', id: 'question:5', messageId: 5, botId: 'chief', botName: 'Chief', threadId: 'dm:chief',
+            createdAt: 5, payload: { question: 'Which day?', options: ['Monday', 'Tuesday'], status: 'open' } },
+          { kind: 'login', id: 'login:4', messageId: 4, botId: 'researcher', botName: 'Scout', threadId: 'dm:researcher',
+            createdAt: 4, payload: { site: 'Helpdesk', why: 'Read a ticket' } },
+        ],
+      },
+    })
+    render(<App />)
+    await ready()
+    expect(screen.getByRole('tab', { name: /Overview/, selected: true })).toBeVisible()
+    expect(screen.getByText('Monday')).toBeInTheDocument()
+    await user.keyboard('{Control>}k{/Control}')
+    const search = screen.getByRole('combobox')
+    expect(search).toHaveFocus()
+    await user.type(search, 'helpdesk{Enter}')
+    expect(await screen.findByText('Read a ticket')).toBeVisible()
+    expect(calls.some((url) => url.endsWith('/computer'))).toBe(false)
+    await user.click(screen.getByRole('button', { name: 'Open the computer panel' }))
+    expect(await screen.findByText('Scout computer selected')).toBeVisible()
+    expect(calls.filter((url) => url === '/api/bots/researcher/computer')).toHaveLength(1)
+    const box = document.querySelector<HTMLTextAreaElement>('.composer textarea')!
+    await user.type(box, 'Unsent notes')
+    await user.click(screen.getByRole('button', { name: /^Today/ }))
+    const sidebar = within(document.querySelector<HTMLElement>('.sidebar')!)
+    await user.click(sidebar.getByRole('button', { name: /^Chief/ }))
+    expect(document.querySelector('.composer textarea')).toHaveValue('')
+    await user.click(sidebar.getByRole('button', { name: /^Scout/ }))
+    expect(document.querySelector('.composer textarea')).toHaveValue('Unsent notes')
+    window.history.replaceState(null, '', window.location.pathname)
+  })
+
+  it('moves live background work to delivered and keeps its detail selected without polling', async () => {
+    const calls = mockGateway({ feed: { needsYou: [], items: [], ideas: [], work: [], unreadCount: 0 } })
+    render(<App />)
+    const socket = await ready()
+    const task: BackgroundTaskView = {
+      id: 'bg-1111aaaa', botId: 'researcher', threadId: 'dm:researcher', title: 'Collect notes', status: 'running',
+      stepCount: 1, lastStep: 'Reading', steps: [], summary: '', instructions: '', error: '', usesBrowser: false,
+      messageId: 55, createdAt: 10, startedAt: 12, finishedAt: null,
+    }
+    await act(async () => socket.emit({ type: 'background_task_changed', botId: task.botId, task }))
+    await userEvent.click(screen.getByRole('button', { name: /Collect notes/ }))
+    expect(screen.getByRole('region', { name: 'In progress' })).toBeInTheDocument()
+    await act(async () => socket.emit({
+      type: 'background_task_changed', botId: task.botId,
+      task: { ...task, status: 'completed', finishedAt: 20, summary: 'Three reports delivered.' },
+    }))
+    expect(screen.getByRole('region', { name: 'Recently delivered' })).toBeInTheDocument()
+    expect(screen.getByText('Three reports delivered.')).toBeVisible()
+    expect(calls.filter((url) => url === '/api/feed')).toHaveLength(1)
+  })
+
+  it('keeps live tasks and decisions when a late feed response arrives', async () => {
+    const user = userEvent.setup()
+    const login = { kind: 'login', id: 'login:4', messageId: 4, botId: 'researcher', botName: 'Scout',
+      threadId: 'dm:researcher', createdAt: 4, payload: { site: 'Helpdesk', why: 'Read a ticket' } }
+    const feed = { needsYou: [login], items: [], ideas: [], work: [], unreadCount: 1 }
+    let finish!: () => void
+    const markAllRead = vi.fn(() => new Promise<void>((resolve) => { finish = resolve })
+      .then(() => ({ snapshot: { ...feed, unreadCount: 0, needsYou: [login] } })))
+    mockGateway({ feed, markAllRead })
+    render(<App />)
+    const socket = await ready()
+    await user.click(await screen.findByRole('tab', { name: /Feed/ }))
+    await user.click(await screen.findByRole('button', { name: 'Mark all read' }))
+    expect(markAllRead).toHaveBeenCalledOnce()
+    feed.needsYou = []
+    await user.click(screen.getByRole('tab', { name: /Overview/ }))
+    await waitFor(() => expect(screen.queryByText('Read a ticket')).toBeNull())
+    const task: BackgroundTaskView = {
+      id: 'bg-1111aaaa', botId: 'researcher', threadId: 'dm:researcher', title: 'Collect notes', status: 'completed',
+      stepCount: 1, lastStep: 'Reading', steps: [], summary: 'Three reports delivered.', instructions: '', error: '',
+      usesBrowser: false, messageId: 55, createdAt: 10, startedAt: 12, finishedAt: 20,
+    }
+    await act(async () => socket.emit({ type: 'background_task_changed', botId: task.botId, task }))
+    expect(await screen.findByText('Three reports delivered.')).toBeVisible()
+    await act(async () => finish())
+    expect(screen.getByText('Three reports delivered.')).toBeVisible()
+    expect(screen.queryByRole('button', { name: /Helpdesk/ })).toBeNull()
+    window.history.replaceState(null, '', window.location.pathname)
+  })
+
+  it('offers a private message instead of an original thread for activity with no thread ID', async () => {
+    mockGateway({
+      conversations: [conversation({}), conversation({ id: 'group:offsite', kind: 'group', title: 'Offsite' })],
+      bots: [{ id: 'researcher', name: 'Scout', role: 'research', emoji: '🔎', thread_id: 'dm:researcher', last_message: null }],
+      feed: { needsYou: [], items: [], ideas: [], work: [], unreadCount: 0 },
+    })
+    render(<App />)
+    const socket = await ready()
+    await act(async () => socket.emit({ type: 'status', botId: 'researcher', state: 'thinking' }))
+    await userEvent.click(await screen.findByRole('button', { name: 'Message Scout privately' }))
+    expect(await screen.findByPlaceholderText('Message Scout')).toBeVisible()
+    window.history.replaceState(null, '', window.location.pathname)
+  })
+
   it('keeps Today as the sole top sidebar entry and routes #today, #goals, and #space=<id> to Today tabs', async () => {
     window.history.replaceState(null, '', '#goals')
     mockGateway({
@@ -768,9 +874,14 @@ describe('App', () => {
     })
     expect(await screen.findByText('Space notes live here')).toBeInTheDocument()
 
-    // Switching hash to #today lands on the default Feed tab with Custom Feed prompt composer
+    // Today opens the work queue. #feed still links directly to the subscription composer.
     await act(async () => {
       window.location.hash = '#today'
+      window.dispatchEvent(new HashChangeEvent('hashchange'))
+    })
+    expect(await screen.findByRole('tab', { name: 'Overview', selected: true })).toBeInTheDocument()
+    await act(async () => {
+      window.location.hash = '#feed'
       window.dispatchEvent(new HashChangeEvent('hashchange'))
     })
     expect(await screen.findByText('Custom Feed')).toBeInTheDocument()

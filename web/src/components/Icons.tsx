@@ -21,6 +21,15 @@ function Svg({ size = 15, children, ...rest }: IconProps) {
   )
 }
 
+export function SearchIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <circle cx="10.5" cy="10.5" r="6.75" />
+      <path d="M16 16l5 5" />
+    </Svg>
+  )
+}
+
 export function MonitorIcon(props: IconProps) {
   return (
     <Svg {...props}>
