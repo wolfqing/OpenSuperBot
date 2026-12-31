@@ -158,6 +158,8 @@ export type AgentDeps = {
   /** 电脑是什么做的、有没有命令行；不传 = 容器电脑，有 shell */
   computer?: { kind?: 'docker' | 'local'; shell?: boolean }
   browserOnly?: boolean
+  /** 单次无交互编程任务：使用调用方给的完整提示词，只允许本轮列出的文件和命令工具。 */
+  codingTask?: boolean
   redactOutput?: (value: string) => string
   saveShot?: (botId: string, shot: Shot) => Promise<{ url: string; width: number; height: number }>
   memory?: string
@@ -522,6 +524,7 @@ export async function runTurn(
     const hasSkills = Boolean(deps.skills?.length && deps.onReadSkill)
     const builtTools = buildTools({
       hasComputer,
+      codingTask: deps.codingTask,
       hasWiki,
       canRelay,
       hasSkills,
@@ -549,7 +552,7 @@ export async function runTurn(
       hasWebResearch: Boolean(deps.onWebSearch || deps.onWebFetch),
     })
     const desktopAxEnabledForTurn = Boolean(
-      deps.desktopAx?.enabled && deps.desktopAx.available && deps.origin !== 'webhook',
+      !deps.codingTask && deps.desktopAx?.enabled && deps.desktopAx.available && deps.origin !== 'webhook',
     )
     const desktopAxWriteForTurn = Boolean(
       desktopAxEnabledForTurn &&
@@ -568,7 +571,7 @@ export async function runTurn(
       : [...builtTools, ...desktopAxTools]
     const systemMessage: ChatMsg = {
       role: 'system',
-      content: buildSystemPrompt(bot, soul, {
+      content: deps.codingTask ? soul : buildSystemPrompt(bot, soul, {
         hasComputer,
         hasWiki,
         canBackgroundTasks:
@@ -784,6 +787,7 @@ export async function runTurn(
       if (signal?.aborted) return stopped(notify, silentStop)
       const limit = step >= maxSteps ? stepLimit(maxSteps)
         : turnMs > 0 && Date.now() - startedAt >= turnMs ? timeLimit(turnMs) : null
+      if (limit && deps.codingTask) return 'limit'
       if (limit) return await closeOut(deps, messages, activeTools, limit, priority, say, notify)
       const overBudget = deps.checkBudget?.()
       if (overBudget) {
@@ -960,7 +964,7 @@ export async function runTurn(
       if (!text && !botPostedVisible && effectiveMode === 'act' && !llm.isStub) {
         if (emptyRetries < MAX_EMPTY_RESPONSE_RETRIES) {
           emptyRetries++
-          step--
+          if (!deps.codingTask) step--
           continue
         }
         throw new Error('LLM API returned an empty reply.')
@@ -1232,6 +1236,9 @@ async function execToolCall(
   const safeArgs = deps.redactOutput ? redactAgentValue(args, redactOutput) as Record<string, unknown> : args
   if (deps.browserOnly && !BROWSER_HANDOFF_TOOL_NAMES.has(call.name)) {
     return { text: `${call.name} is unavailable during workflow browser handoff.` }
+  }
+  if (deps.codingTask && !deps.activeTools.some((t) => t.function.name === call.name)) {
+    return { text: `${call.name} is unavailable in this coding task.` }
   }
   const started = Date.now()
   const log = (ok: boolean, extra?: string | { summary?: string; goalId?: string }) => {

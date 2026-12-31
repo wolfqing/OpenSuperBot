@@ -7,6 +7,13 @@ names.
 
 ## [Unreleased]
 
+### Added
+
+- **[Headless coding CLI](docs/evaluation-cli.md).** Run one task against an OpenAI-compatible endpoint with
+  configurable model limits, a step budget, a timeout and optional JSON results. File tools work by default.
+  Enable Bash with `--container-shell` only inside an isolated Linux task container. Actions requiring approval
+  are blocked immediately so the run never waits for human input.
+
 ## [0.10.0] - 2026-12-09
 
 Swiss-minimalist warm-paper desktop workbench release: introduces a three-column layout (240px primary sidebar, magazine editorial center, and collapsible 320px right companion chat drawer), switches the default theme to warm-paper light while preserving Midnight Indigo dark mode, adds a `⌘K` workspace command palette, cross-column follow-up & briefing drill-down, and `POST /api/feed/:id/todo`.

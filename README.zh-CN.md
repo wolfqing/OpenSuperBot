@@ -251,6 +251,11 @@ Linux 用 bubblewrap），只能写这位同事自己的文件夹。Windows 没�
 `mirrors.huaweicloud.com` 或 `mirrors.tuna.tsinghua.edu.cn`；apt 会自动重试，单个包最多等 5 分钟）；本机电脑需要
 下载浏览器的话，设 `OPENSUPERBOT_BROWSER_MIRROR=https://cdn.npmmirror.com/binaries/playwright`。
 
+### 无人值守编程评测
+
+[评测 CLI](docs/evaluation-cli.md) 可使用 OpenAI 兼容模型端点执行单个任务，直接读写工作区文件。
+命令行默认关闭，仅在已隔离的 Linux 评测容器内使用 `--container-shell` 开启 Bash。
+
 ## 安全不是脚注，是全部理由
 
 对「托管式常驻 agent」最响的反对声：一个永不休眠、手握你全部凭证的 agent，跑在别人的基础设施上，还暴露在提示词

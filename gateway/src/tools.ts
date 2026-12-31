@@ -609,6 +609,7 @@ export const BACKGROUND_TOOLS: ToolDef[] = [
 
 export function buildTools(opts: {
   hasComputer: boolean
+  codingTask?: boolean
   canRelay?: boolean
   hasSkills?: boolean
   hasWiki?: boolean
@@ -662,12 +663,14 @@ export function buildTools(opts: {
     && effectiveMode === 'act'
   const computerTools = COMPUTER_TOOLS
     .filter((t) => opts.shell !== false || t.function.name !== 'shell')
-    .map((t) => (t.function.name === 'shell' && opts.kind === 'local'
+    .map((t) => (t.function.name === 'shell' && (opts.kind === 'local' || opts.codingTask)
       ? {
         ...t,
         function: {
           ...t.function,
-          description: SHELL_DESCRIPTION.local,
+          description: opts.codingTask
+            ? 'Run bash in the task directory inside the evaluation container. Each command starts a new shell.'
+            : SHELL_DESCRIPTION.local,
           parameters: {
             type: 'object',
             properties: {
@@ -679,6 +682,10 @@ export function buildTools(opts: {
         },
       }
       : t))
+  if (opts.codingTask) {
+    if (!opts.hasComputer) return []
+    return computerTools.filter((t) => ['read_file', 'write_file', 'shell'].includes(t.function.name))
+  }
   const tools = [
     MESSAGE_USER_TOOL,
     ...(opts.hasFeed ? [PUBLISH_FEED_TOOL] : []),

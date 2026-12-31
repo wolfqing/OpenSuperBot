@@ -304,6 +304,11 @@ Every other setting — listen address, idle stop, per-computer limits, timeouts
 
 In a slow-network region: for Docker, build with a mirror — `docker build --build-arg APT_MIRROR=mirrors.aliyun.com …` (or `mirrors.huaweicloud.com`, `mirrors.tuna.tsinghua.edu.cn`); for a local computer that has to download its browser, set `OPENSUPERBOT_BROWSER_MIRROR=https://cdn.npmmirror.com/binaries/playwright`.
 
+### Run a headless coding task
+
+The [evaluation CLI](docs/evaluation-cli.md) runs one task against an OpenAI-compatible model endpoint.
+It can read and write workspace files. Enable Bash only inside an isolated Linux task container.
+
 ## Security is the point, not a footnote
 
 The loudest objection to hosted always-on agents: an agent that never sleeps, holding all your credentials, on

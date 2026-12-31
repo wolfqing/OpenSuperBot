@@ -257,11 +257,41 @@ export function runSandboxed(cmd: string, opts: {
   spawnImpl?: typeof spawn
 }): Promise<ShellResult> {
   const { file, args } = sandboxedCommand(opts.sandbox, opts.confinement, cmd)
+  return runShellProcess(file, args, {
+    cwd: real(opts.confinement.workspace),
+    env: sandboxEnv(opts.confinement),
+    kind: opts.sandbox.kind,
+    signal: opts.signal,
+    timeoutMs: opts.timeoutMs,
+    spawnImpl: opts.spawnImpl,
+  })
+}
+
+/** 仅供 CLI 显式选择的、已由评测方隔离的临时 Linux 容器。不能用作本机沙箱的回退。 */
+export function runInTaskContainer(workspace: string, cmd: string, timeoutMs?: number, signal?: AbortSignal): Promise<ShellResult> {
+  if (process.platform !== 'linux') throw new Error('Container shell requires Linux.')
+  return runShellProcess('/bin/bash', ['--noprofile', '--norc', '-c', cmd], {
+    cwd: workspace,
+    env: { PATH: process.env.PATH, HOME: workspace, LANG: 'C.UTF-8', TERM: 'dumb', TMPDIR: '/tmp' },
+    timeoutMs,
+    signal,
+  })
+}
+
+function runShellProcess(file: string, args: string[], opts: {
+  cwd: string
+  env: NodeJS.ProcessEnv
+  kind?: SandboxKind
+  timeoutMs?: number
+  signal?: AbortSignal
+  spawnImpl?: typeof spawn
+}): Promise<ShellResult> {
+  opts.signal?.throwIfAborted()
   const spawnImpl = opts.spawnImpl ?? spawn
   return new Promise((resolveShell) => {
     const child = spawnImpl(file, args, {
-      cwd: real(opts.confinement.workspace),
-      env: sandboxEnv(opts.confinement),
+      cwd: opts.cwd,
+      env: opts.env,
       detached: true,
       stdio: ['ignore', 'pipe', 'pipe'],
     })
@@ -301,7 +331,7 @@ export function runSandboxed(cmd: string, opts: {
       }
       const stderr = Buffer.concat(errOut).toString('utf8')
       const exitCode = typeof code === 'number' ? code : 1
-      const sandboxOutcome = classifySandboxOutcome(opts.sandbox.kind, exitCode, stderr, timedOut)
+      const sandboxOutcome = opts.kind && classifySandboxOutcome(opts.kind, exitCode, stderr, timedOut)
       resolveShell({
         stdout: Buffer.concat(out).toString('utf8'),
         stderr: stderr || (timedOut ? 'command timed out' : ''),
