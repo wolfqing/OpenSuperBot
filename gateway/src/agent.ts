@@ -68,6 +68,7 @@ import {
   pruneOldToolResults,
 } from './context-budget.js'
 import {
+  hasOutsideData,
   insertMessage,
   latestCheckpoint,
   listMessagesAfter,
@@ -483,9 +484,13 @@ export async function runTurn(
   const persistUserMessage = opts.persistUserMessage !== false && !alreadyStored
   const now = (deps.now ?? (() => new Date()))()
   let botPostedVisible = false
+  let pipelineWaiting = false
   let turnBypassedPacing = false
   const turnEvents: AgentEvents = {
     onMessage(m) {
+      if (deps.isPipelineStep && (m.kind === 'approval_request' || m.kind === 'question')) {
+        pipelineWaiting = true
+      }
       if (m.sender === bot.id && m.kind !== 'activity') botPostedVisible = true
       if (
         m.sender === bot.id &&
@@ -701,9 +706,7 @@ export async function runTurn(
     }
 
     // 模型眼前还摆着 webhook / 受污染转交载荷（含刚压缩进检查点的）或本回合读过外部数据时，就算是操作者开的头也不认规则
-    const hasOutsideDataHistory = Boolean(checkpoint?.had_webhook) || rows.some(
-      (m) => m.kind === 'webhook' || (m.kind === 'bot_ref' && (m.payload as { tainted?: unknown } | null)?.tainted === true),
-    )
+    const hasOutsideDataHistory = Boolean(checkpoint?.had_webhook) || rows.some(hasOutsideData)
     let taintedByOutsideData = deps.tainted === true || deps.origin === 'webhook'
     const computeRuleBlock = (): RuleBlock | null => {
       const block = deps.origin !== 'operator'
@@ -822,7 +825,7 @@ export async function runTurn(
           meter.resetAnchor()
         }
       }
-      const useNoTools = forceNoToolsNextStep
+      const useNoTools = forceNoToolsNextStep || pipelineWaiting
       forceNoToolsNextStep = false
       const stepToolChoice = useNoTools ? { toolChoice: 'none' as const } : {}
       let turn
@@ -864,6 +867,9 @@ export async function runTurn(
       }
       if (signal?.aborted) return stopped(notify, silentStop)
       if (turn.toolCalls.length > 0) {
+        // A pipeline can wait on one decision at a time. Even a model ignoring tool_choice
+        // must not execute another action while the operator is deciding.
+        if (pipelineWaiting) return 'replied'
         ranToolCall = true
         emptyRetries = 0
         messages.push(deps.redactOutput ? redactToolCallMessage(turn.raw, deps.redactOutput) : turn.raw)
@@ -878,6 +884,12 @@ export async function runTurn(
         const batches = partitionToolBatches(turn.toolCalls, isParallelSafe)
         for (const batch of batches) {
           if (signal?.aborted) return stopped(notify, silentStop)
+          if (pipelineWaiting) {
+            for (const call of batch.items) {
+              messages.push({ role: 'tool', tool_call_id: call.id, content: 'Skipped while awaiting operator decision.' })
+            }
+            continue
+          }
           if (batch.parallel) {
             const batchResults = await runWithConcurrency(
               batch.items,

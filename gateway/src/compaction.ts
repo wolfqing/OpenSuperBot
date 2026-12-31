@@ -1,5 +1,5 @@
 import { estimateMessagesTokens, estimateTextTokens } from './context-budget.js'
-import { insertCheckpoint, type Db, type MessageRow, type ThreadCheckpointRow } from './db.js'
+import { hasOutsideData, insertCheckpoint, type Db, type MessageRow, type ThreadCheckpointRow } from './db.js'
 import type { ChatMsg, LLM, ToolDef, Usage } from './llm.js'
 
 export const COMPACT_TRIGGER_MESSAGES = 40
@@ -134,7 +134,7 @@ export async function compactThreadHistory(input: CompactThreadInput): Promise<T
 
   const throughMessageId = input.rowsToCompact[input.rowsToCompact.length - 1]!.id
   const hadWebhook = Boolean(input.priorCheckpoint?.had_webhook)
-    || input.rowsToCompact.some((r) => r.kind === 'webhook')
+    || input.rowsToCompact.some(hasOutsideData)
 
   return insertCheckpoint(input.db, {
     threadId: input.threadId,

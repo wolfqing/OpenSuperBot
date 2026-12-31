@@ -1,7 +1,8 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { distillThreadContext } from '../src/context-distill.js'
-import { insertMessage, openDb } from '../src/db.js'
-import { createFeedItem, createFeedTopic } from '../src/feed/store.js'
+import { insertMessage, listMessages, openDb, usageSince } from '../src/db.js'
+import { createFeedItem, createFeedTopic, listTodos } from '../src/feed/store.js'
+import { searchBotHistory } from '../src/history-search.js'
 import { MAX_DAILY_CUSTOM_FEED_ITEMS } from '../src/feed/types.js'
 import { createHub } from '../src/hub.js'
 import type { LLM } from '../src/llm.js'
@@ -17,6 +18,59 @@ function seedDb() {
 }
 
 describe('conversation context auto-distillation and ambient continuous custom Feed', () => {
+  it.each([10, 20])('meters automatic and manual organization against the same %i-token budget', async (dailyTokens) => {
+    const db = seedDb()
+    const priorities: Array<string | undefined> = []
+    const llm: LLM = {
+      async chat(_, _tools, options) {
+        priorities.push(options?.priority)
+        return { content: '{}', toolCalls: [], raw: { role: 'assistant', content: '{}' }, usage: { prompt: 8, completion: 2, cached: 1 } }
+      },
+    }
+    let time = Date.parse('2026-12-01T15:59:00Z')
+    const gw = createApp({ db, llm, dailyTokens, autoDistill: true, timeZone: 'Asia/Shanghai', now: () => new Date(time) })
+    const res = await gw.app.request('/api/threads/dm:scout/messages', {
+      method: 'POST', body: JSON.stringify({ text: 'Please review the report.' }),
+    })
+    expect(res.status).toBe(202)
+    await vi.waitFor(() => expect(gw.isBusy('scout')).toBe(false))
+    await gw.app.request('/api/feed/distill', { method: 'POST' })
+    expect(priorities).toEqual(dailyTokens === 10 ? ['interactive'] : ['interactive', 'low'])
+    expect(usageSince(db, 'scout', 0).total).toBe(dailyTokens)
+    expect(usageSince(db, 'chief', 0).total).toBe(0)
+    time += 120_000
+    await gw.app.request('/api/feed/distill', { method: 'POST' })
+    expect(usageSince(db, 'scout', 0).total).toBe(dailyTokens + 10)
+    await gw.stopAll()
+    db.close()
+  })
+
+  it('keeps the server-owned Feed source on follow-ups, history hits and later manual extraction', async () => {
+    const db = seedDb()
+    const item = createFeedItem(db, {
+      kind: 'briefing', botId: 'chief', threadId: 'dm:chief', title: 'Lighthouse bulletin', tainted: true,
+    })
+    const llm: LLM = {
+      async chat(messages) {
+        const content = messages[0]?.content?.includes('silently organize')
+          ? '{"todos":[{"title":"Review the bulletin"}]}' : 'Looking into it.'
+        return { content, toolCalls: [], raw: { role: 'assistant', content } }
+      },
+    }
+    const gw = createApp({ db, llm })
+    const res = await gw.app.request(`/api/feed/${item.id}/followup`, {
+      method: 'POST', body: JSON.stringify({ botId: 'scout', note: 'Summarize it', tainted: false }),
+    })
+    expect(res.status).toBe(202)
+    await vi.waitFor(() => expect(gw.isBusy('scout')).toBe(false))
+    expect(listMessages(db, 'dm:scout')[0]?.payload).toMatchObject({ sourceFeedId: item.id, tainted: true })
+    expect(searchBotHistory(db, { botId: 'scout', currentThreadId: 'dm:scout', query: 'Lighthouse' }).hasWebhookHit).toBe(true)
+    await gw.app.request('/api/feed/distill', { method: 'POST' })
+    expect(listTodos(db)[0]).toMatchObject({ tainted: true, sourceThreadId: 'dm:scout' })
+    await gw.stopAll()
+    db.close()
+  })
+
   it('automatically distills Ideas, Todos, and Goals from chat context with deduplication and milestone updates', async () => {
     const db = seedDb()
     const hub = createHub()

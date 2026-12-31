@@ -358,8 +358,20 @@ describe('schema migrations', () => {
     upgraded.close()
   })
 
-  it('migrates v30 databases to v31 with local messaging channel tables', () => {
-    expect(SCHEMA_VERSION).toBe(31)
+  it('adds durable webhook receipts to a v31 database', () => {
+    const path = tempDb()
+    const initial = openDb(path)
+    initial.exec('DROP TABLE webhook_inbox')
+    initial.pragma('user_version = 31')
+    initial.close()
+    const db = openDb(path)
+    expect(schemaVersion(db)).toBe(SCHEMA_VERSION)
+    expect(db.prepare('SELECT id FROM webhook_inbox').all()).toEqual([])
+    db.close()
+  })
+
+  it('migrates v30 databases with local messaging channel tables', () => {
+    expect(SCHEMA_VERSION).toBeGreaterThanOrEqual(31)
     const path = tempDb()
     const initial = openDb(path)
     initial.exec('DROP TABLE IF EXISTS channel_dedup; DROP TABLE IF EXISTS bot_channels; DROP TABLE IF EXISTS channel_accounts;')
@@ -368,8 +380,8 @@ describe('schema migrations', () => {
 
     const migrated: [number, number][] = []
     const upgraded = openDb(path, { onMigrate: (from, to) => migrated.push([from, to]) })
-    expect(migrated).toEqual([[30, 31]])
-    expect(schemaVersion(upgraded)).toBe(31)
+    expect(migrated).toEqual([[30, SCHEMA_VERSION]])
+    expect(schemaVersion(upgraded)).toBe(SCHEMA_VERSION)
 
     upgraded
       .prepare(
@@ -410,7 +422,7 @@ describe('the per-teammate shell switch (schema v4)', () => {
 describe('schema v29 and v30 migrations', () => {
   it('migrates v28 databases to v29 and persists enabled + allowedApps safely', async () => {
     const { openDb, getBotDesktopAx, setBotDesktopAx, upsertBot, SCHEMA_VERSION, schemaVersion } = await import('../src/db.js')
-    expect(SCHEMA_VERSION).toBe(31)
+    expect(SCHEMA_VERSION).toBeGreaterThanOrEqual(29)
 
     const path = join(mkdtempSync(join(tmpdir(), 'osb-v29-')), 'opensuperbot.db')
     const initial = openDb(path)
@@ -421,7 +433,7 @@ describe('schema v29 and v30 migrations', () => {
 
     const migrated: [number, number][] = []
     const db = openDb(path, { onMigrate: (from, to) => migrated.push([from, to]) })
-    expect(migrated).toEqual([[28, 31]])
+    expect(migrated).toEqual([[28, SCHEMA_VERSION]])
     expect(schemaVersion(db)).toBe(SCHEMA_VERSION)
 
     upsertBot(db, { id: 'alice', name: 'Alice', role: '', emoji: '', soul_path: '' })
@@ -459,8 +471,8 @@ describe('routine workflow reference (schema v30)', () => {
 
     const migrated: [number, number][] = []
     const db = openDb(path, { onMigrate: (from, to) => migrated.push([from, to]) })
-    expect(migrated).toEqual([[29, 31]])
-    expect(schemaVersion(db)).toBe(31)
+    expect(migrated).toEqual([[29, SCHEMA_VERSION]])
+    expect(schemaVersion(db)).toBe(SCHEMA_VERSION)
     expect(db.prepare('SELECT name, cron, instructions, enabled, webhook_key, workflow_id FROM routines WHERE id = ?').get(routine.id))
       .toMatchObject({
         name: 'Issue intake', cron: '', instructions: 'summarize new issues', enabled: 1,
