@@ -9,6 +9,30 @@ import { ApprovalChip } from './ApprovalChip'
 const pending = { approvalId: 7, action: 'send the 4 queued drafts', detail: 'to the Globex thread', status: 'pending' as const }
 
 describe('ApprovalChip', () => {
+  it('shows the entire channel message and only sends the edited text for the fixed recipient', async () => {
+    const onDecide = vi.fn()
+    const payload: ApprovalPayload = {
+      ...pending, action: 'Send a message', detail: 'First line…', canRemember: true,
+      editable: { kind: 'channel_send', channelKind: 'imessage', channelLabel: 'Personal',
+        to: 'test@example.org', text: 'First line\nComplete second line' },
+    }
+    render(<ApprovalChip payload={payload} onDecide={onDecide} />)
+    expect(screen.getByText(/Complete second line/)).toBeVisible()
+    expect(screen.queryByRole('button', { name: /Always allow/ })).toBeNull()
+    await userEvent.click(screen.getByRole('button', { name: 'Edit' }))
+    expect(screen.getByText(/test@example.org/)).toBeVisible()
+    const message = screen.getByRole('textbox', { name: 'Message' })
+    fireEvent.change(message, { target: { value: ' ' } })
+    const submit = screen.getByRole('button', { name: 'Approve edited' })
+    expect(submit).toBeDisabled()
+    fireEvent.change(message, { target: { value: 'x'.repeat(8_001) } })
+    expect(screen.getByRole('alert')).toHaveTextContent('8,000')
+    expect(submit).toBeDisabled()
+    fireEvent.change(message, { target: { value: '  Edited reply  ' } })
+    await userEvent.click(submit)
+    expect(onDecide).toHaveBeenCalledWith(7, 'approve', undefined, undefined, { kind: 'channel_send', text: 'Edited reply' })
+  })
+
   it('shows the action, its detail and both buttons while pending', () => {
     render(<ApprovalChip payload={pending} onDecide={() => {}} />)
     expect(screen.getByText('send the 4 queued drafts')).toBeInTheDocument()

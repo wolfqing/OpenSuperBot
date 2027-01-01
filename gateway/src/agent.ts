@@ -15,6 +15,7 @@ import {
 import type { BackgroundTaskView } from './background-tasks.js'
 import { BROWSER_LEASE_TOOL_NAMES } from './browser-lease.js'
 import { checkBrowserUrl } from './browser-page.js'
+import { CHANNEL_READ_TOOL_NAMES, isChannelTool } from './channels/tools.js'
 import type { BotComputer, Shot } from './computer.js'
 import { CONNECTOR_READ_TOOL_NAMES, isConnectorTool } from './connectors/tools.js'
 import {
@@ -80,6 +81,7 @@ import type { ChatMsg, LLM, LlmPriority, ToolCall, ToolDef, Usage } from './llm.
 import {
   buildSystemPrompt,
   withStableTimeNotes,
+  type PromptChannel,
   type PromptConnector,
   type PromptGoal,
   type PromptMcpServer,
@@ -290,6 +292,14 @@ export type AgentDeps = {
     ruleBlock: RuleBlock | null
     events: AgentEvents
   }) => Promise<{ text: string; ok: boolean; tainted?: boolean }>
+  /** 这位同事已获授权的本机通讯渠道列表（进系统提示词）与动态工具清单 */
+  channels?: PromptChannel[]
+  channelTools?: ToolDef[]
+  onChannelTool?: (input: {
+    name: string
+    args: Record<string, unknown>
+    events: AgentEvents
+  }) => Promise<{ text: string; ok: boolean; tainted?: boolean }>
   /** 这位同事已获授权的 MCP 服务列表（进系统提示词）与动态工具清单 */
   mcpServers?: PromptMcpServer[]
   mcpTools?: ToolDef[]
@@ -476,8 +486,15 @@ export async function runTurn(
   let botPostedVisible = false
   let pipelineWaiting = false
   let turnBypassedPacing = false
+  let readChannelData = false
   const turnEvents: AgentEvents = {
     onMessage(m) {
+      // Keep provenance on derived history without storing the raw channel tool response.
+      if (readChannelData && m.sender === bot.id && m.kind !== 'activity') {
+        const payload = { ...(m.payload as Record<string, unknown> | null), channelData: true }
+        updateMessagePayload(db, m.id, payload)
+        m = { ...m, payload }
+      }
       if (deps.isPipelineStep && (m.kind === 'approval_request' || m.kind === 'question')) {
         pipelineWaiting = true
       }
@@ -541,6 +558,7 @@ export async function runTurn(
       kind: deps.computer?.kind,
       operatorTurn: deps.origin === 'operator',
       connectorTools: deps.connectorTools,
+      channelTools: deps.channelTools,
       mcpTools: deps.mcpTools,
       mcpReadToolNames: deps.mcpReadToolNames,
       hasVaultItems: Boolean(deps.vaultItems?.length && deps.onVaultFill),
@@ -605,6 +623,7 @@ export async function runTurn(
         goals: deps.goals,
         spaces: deps.spaces,
         connectors: deps.connectors,
+        channels: deps.channels,
         mcpServers: deps.mcpServers,
         vaultItems: deps.vaultItems,
         skills: deps.onReadSkill ? deps.skills : undefined,
@@ -895,6 +914,7 @@ export async function runTurn(
             for (const entry of batchResults) {
               if (!entry) continue
               if (entry.readOutside) {
+                if (CHANNEL_READ_TOOL_NAMES.has(entry.call.name)) readChannelData = true
                 taintedByOutsideData = true
                 ctx.turnTainted = true
                 ctx.ruleBlock = computeRuleBlock()
@@ -909,6 +929,7 @@ export async function runTurn(
             for (const call of batch.items) {
               if (signal?.aborted) return stopped(notify, silentStop)
               const outcome = await execToolCall(ctx, call, turnEvents, activity, () => {
+                if (CHANNEL_READ_TOOL_NAMES.has(call.name)) readChannelData = true
                 taintedByOutsideData = true
                 ctx.turnTainted = true
                 ctx.ruleBlock = computeRuleBlock()
@@ -1564,6 +1585,22 @@ async function execToolCall(
         })
         return { text: spilled.text }
       }
+      return { text: res.text }
+    } catch (err) {
+      return failed(err)
+    }
+  }
+  if (isChannelTool(call.name)) {
+    if (CHANNEL_READ_TOOL_NAMES.has(call.name)) onOutsideDataRead?.()
+    if (!deps.onChannelTool) {
+      log(false)
+      return { text: 'Local messaging channels are not available on this gateway.' }
+    }
+    try {
+      const res = await deps.onChannelTool({ name: call.name, args, events })
+      if (res.tainted) onOutsideDataRead?.()
+      log(res.ok)
+      // Channel reads are already bounded. Never spill private conversations to workspace files.
       return { text: res.text }
     } catch (err) {
       return failed(err)
@@ -2297,6 +2334,12 @@ function summarize(tool: string, args: Record<string, unknown>): string {
       return `channel ${pick('channelId')}${pick('threadTs') ? ` (${pick('threadTs')})` : ''}`
     case 'slack_send_message':
       return `to ${pick('channelId')}`
+    case 'channel_list_chats':
+      return 'List allowlisted chats'
+    case 'channel_read_messages':
+      return 'Read allowlisted messages'
+    case 'channel_send_message':
+      return 'Request approval to send a message'
     case 'wiki_search': {
       const qs = Array.isArray(args.queries)
         ? args.queries

@@ -7,6 +7,13 @@ names.
 
 ## [Unreleased]
 
+### Added
+
+- **Local iMessage on macOS.** Configure a contact allowlist and grant individual teammates read or read-and-send
+  access under Connectors → Channels. Review and edit each one-to-one message before sending. The gateway checks
+  the approved conversation and grants again before dispatch and never automatically retries an uncertain send.
+  Schema v33 adds channel accounts, grants and deduplication records.
+
 ## [0.10.0] - 2026-12-09
 
 Swiss-minimalist warm-paper desktop workbench release: introduces a three-column layout (240px primary sidebar, magazine editorial center, and collapsible 320px right companion chat drawer), switches the default theme to warm-paper light while preserving Midnight Indigo dark mode, adds a `⌘K` workspace command palette, cross-column follow-up & briefing drill-down, and `POST /api/feed/:id/todo`.

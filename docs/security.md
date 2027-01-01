@@ -194,6 +194,27 @@ A local computer is weaker than a container in ways you should know before you g
 
 If a job needs a Linux of its own, software installed, or stronger isolation, give that teammate a Docker computer.
 
+## Local messaging channels
+
+On macOS, enable iMessage under Connectors → Channels. The gateway reads the local Messages database in read-only
+mode. Full Disk Access is a broad macOS permission. Testing Automation explicitly contacts Messages, and sending
+requires Automation permission. No inbound listener for remote commands or approvals is enabled.
+
+- **Access.** Start with an empty contact list and no teammate grants. The operator can browse recent conversation
+  handles to configure access. A teammate needs both an account grant and an allowlisted conversation. Group reads
+  require a separate opt-in and the full group conversation ID. A member's phone number cannot authorize a group.
+- **Model context.** Reading a chat exposes selected messages to the teammate's configured model, which may be
+  hosted externally. Chat data is untrusted. The gateway attempts to mask common verification codes and account
+  recovery links. Unrecognized formats can still reach the model. Only allowlist conversations you can share.
+- **Sending.** Each draft requires its own approval card. You can edit the text, but the recipient is fixed. The
+  gateway rechecks the teammate's grant, allowlist, service and one-to-one chat before using Messages via AppleScript.
+  A successful handoff means Messages accepted the request. If the outcome is uncertain, check Messages before
+  trying again. The gateway does not retry automatically.
+- **Retention.** The gateway stores account settings, synchronization cursors and recent deduplication IDs locally.
+  Channel reads do not mirror chat histories or write tool output to workspace files. Teammate replies, summaries
+  and approval cards can contain contact details and message content. Revoking access stops new reads and sends.
+  It does not erase those records or retract messages already handed to Messages.
+
 ## What self-hosting buys you
 
 | Risk | Hosted (Grok Bot) | Self-hosted (this repo) |

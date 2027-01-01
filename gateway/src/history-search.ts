@@ -201,16 +201,13 @@ export function searchBotHistory(
   let hasWebhookHit = false
   const hits: HistoryHit[] = rows.map((m) => {
     let snippet: string
+    if (hasOutsideData(m)) hasWebhookHit = true
     if (m.kind === 'webhook') {
-      hasWebhookHit = true
       const rawBody = extractSearchableText(m.kind, m.content, m.payload)
       snippet = formatWebhookSnippet(formatSnippet(rawBody, terms))
     } else if (m.kind === 'approval_request') {
       snippet = `[held for approval] ${formatSnippet(safeApprovalSummary(m.payload), terms)}`
     } else {
-      if (hasOutsideData(m)) {
-        hasWebhookHit = true
-      }
       const text = extractSearchableText(m.kind, m.content, m.payload)
       snippet = formatSnippet(text, terms)
     }
@@ -366,16 +363,13 @@ export function searchAccessibleHistoryRrf(
   let hasUntrustedHit = false
   const hits: HistoryHit[] = scored.slice(0, limit).map(({ row: m }) => {
     let snippet: string
+    if (hasOutsideData(m)) hasUntrustedHit = true
     if (m.kind === 'webhook') {
-      hasUntrustedHit = true
       const rawBody = extractSearchableText(m.kind, m.content, m.payload)
       snippet = formatWebhookSnippet(formatSnippet(rawBody, allTerms))
     } else if (m.kind === 'approval_request') {
       snippet = `[held for approval] ${formatSnippet(safeApprovalSummary(m.payload), allTerms)}`
     } else {
-      if (hasOutsideData(m)) {
-        hasUntrustedHit = true
-      }
       const text = extractSearchableText(m.kind, m.content, m.payload)
       snippet = formatSnippet(text, allTerms)
     }

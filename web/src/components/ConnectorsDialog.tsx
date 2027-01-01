@@ -13,7 +13,8 @@ import {
 import { useT, type MessageKey, type T } from '../i18n'
 import { en } from '../i18n/en'
 import { errorText } from '../i18n/describe'
-import type { AppGroupId, AppKey, ConnectorAccountView, ConnectorsSnapshot, McpServersSnapshot } from '../types'
+import type { AppGroupId, AppKey, ChannelsSnapshot, ConnectorAccountView, ConnectorsSnapshot, McpServersSnapshot } from '../types'
+import { ChannelsTab } from './ChannelsTab'
 import { ConfirmDialog, useEscape } from './ConfirmDialog'
 import { PlusIcon, XIcon } from './Icons'
 import { McpTab } from './McpTab'
@@ -72,6 +73,8 @@ export function ConnectorsDialog({
   onChange,
   mcpState,
   onMcpChange,
+  channelsState,
+  onChannelsChange,
   initialTab = 'apps',
   onSignedOut,
   onClose,
@@ -81,14 +84,22 @@ export function ConnectorsDialog({
   onChange: (next: ConnectorsSnapshot) => void
   mcpState?: McpServersSnapshot | null
   onMcpChange?: (next: McpServersSnapshot) => void
-  initialTab?: 'apps' | 'mcp'
+  channelsState?: ChannelsSnapshot | null
+  onChannelsChange?: (next: ChannelsSnapshot) => void
+  initialTab?: 'apps' | 'mcp' | 'channels'
   onSignedOut?: () => void
   onClose: () => void
 }) {
   const t = useT()
   const hasMcp = mcpState != null
-  const [tab, setTab] = useState<'apps' | 'mcp'>(initialTab)
-  const activeTab: 'apps' | 'mcp' = hasMcp ? tab : 'apps'
+  const hasChannels = channelsState != null
+  const [tab, setTab] = useState<'apps' | 'mcp' | 'channels'>(initialTab)
+  const activeTab: 'apps' | 'mcp' | 'channels' =
+    tab === 'mcp' && hasMcp
+      ? 'mcp'
+      : tab === 'channels' && hasChannels
+        ? 'channels'
+        : 'apps'
 
   const [changingKey, setChangingKey] = useState(false)
   const [keyDraft, setKeyDraft] = useState('')
@@ -342,7 +353,7 @@ export function ConnectorsDialog({
           </button>
         </div>
 
-        {hasMcp ? (
+        {hasMcp || hasChannels ? (
           <div className="connectors-tabs" role="tablist">
             <button
               type="button"
@@ -354,16 +365,30 @@ export function ConnectorsDialog({
               <span>{t('connectors.tab.apps')}</span>
               <span className="connectors-tab-count" aria-hidden="true">{state.accounts.length}</span>
             </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === 'mcp'}
-              className={`connectors-tab${activeTab === 'mcp' ? ' active' : ''}`}
-              onClick={() => setTab('mcp')}
-            >
-              <span>{t('connectors.tab.mcp')}</span>
-              <span className="connectors-tab-count" aria-hidden="true">{mcpState.servers.length}</span>
-            </button>
+            {hasMcp ? (
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'mcp'}
+                className={`connectors-tab${activeTab === 'mcp' ? ' active' : ''}`}
+                onClick={() => setTab('mcp')}
+              >
+                <span>{t('connectors.tab.mcp')}</span>
+                <span className="connectors-tab-count" aria-hidden="true">{mcpState.servers.length}</span>
+              </button>
+            ) : null}
+            {hasChannels ? (
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'channels'}
+                className={`connectors-tab${activeTab === 'channels' ? ' active' : ''}`}
+                onClick={() => setTab('channels')}
+              >
+                <span>{t('connectors.tab.channels')}</span>
+                <span className="connectors-tab-count" aria-hidden="true">{channelsState.channels.length}</span>
+              </button>
+            ) : null}
           </div>
         ) : null}
 
@@ -372,6 +397,13 @@ export function ConnectorsDialog({
             state={mcpState}
             roster={roster}
             onChange={(next) => onMcpChange?.(next)}
+            onSignedOut={onSignedOut}
+          />
+        ) : activeTab === 'channels' && channelsState ? (
+          <ChannelsTab
+            state={channelsState}
+            roster={roster}
+            onChange={(next) => onChannelsChange?.(next)}
             onSignedOut={onSignedOut}
           />
         ) : (

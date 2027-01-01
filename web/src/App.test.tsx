@@ -100,6 +100,11 @@ function mockGateway(opts: {
       const botId = decodeURIComponent(url.split('/')[3] ?? '')
       return json({ botId, connectorIds: sent.connectorIds })
     }
+    if (url.endsWith('/channels') && init?.method === 'PUT') {
+      const { grants } = JSON.parse(String(init.body))
+      const botId = decodeURIComponent(url.split('/')[3] ?? '')
+      return json({ botId, grants, state: { platform: 'darwin', channels: [], botGrants: { [botId]: grants } } })
+    }
     if (url === '/api/mcp/servers' && opts.mcpServers) {
       return json(typeof opts.mcpServers === 'function' ? opts.mcpServers() : opts.mcpServers)
     }
@@ -338,6 +343,29 @@ describe('App', () => {
     await act(async () => { wake() })
     expect(await screen.findByText('Docker is not running.')).toBeInTheDocument()
     expect(screen.queryByRole('status')).toBeNull()
+  })
+
+  it.each(['drawer', 'full'])('can revoke channel access from the %s computer panel', async (variant) => {
+    const user = userEvent.setup()
+    const calls = mockGateway({
+      ...(variant === 'drawer' ? { feed: { items: [], ideas: [], unreadCount: 0, needsYou: [
+        { kind: 'login', id: 'login:4', messageId: 4, botId: 'researcher', botName: 'Scout',
+          threadId: 'dm:researcher', createdAt: 4, payload: { site: 'Helpdesk', why: 'Read a ticket' } },
+      ] } } : {}),
+      computer: {
+        botId: 'researcher', running: false, vncUrl: null, routines: [],
+        channels: [{ id: 'test', kind: 'imessage', label: 'iMessage', status: 'connected',
+          allowlistCount: 1, canRead: true, canSend: true }],
+      },
+    })
+    render(<App />)
+    await ready()
+    const name = variant === 'drawer' ? 'Open the computer panel' : 'Open its computer'
+    await user.click(await screen.findByRole('button', { name }))
+    const access = await screen.findByRole('combobox', { name: 'iMessage' })
+    expect(access).toHaveValue('send')
+    await user.selectOptions(access, 'none')
+    await waitFor(() => expect(calls).toContain('PUT /api/bots/researcher/channels {"grants":[]}'))
   })
 
   it('lets the gateway open and restore a hidden local browser for recording', async () => {
