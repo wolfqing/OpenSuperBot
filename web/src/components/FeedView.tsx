@@ -40,7 +40,7 @@ import type {
 import { ApprovalChip } from './ApprovalChip'
 import { BotAvatar } from './BotAvatar'
 import type { Roster } from './ConnectorsDialog'
-import { GoalsView } from './GoalsView'
+import { deferredView } from './DeferredView'
 import {
   ArchiveIcon,
   CheckSquareIcon,
@@ -64,7 +64,10 @@ import {
 import { LoginChip } from './LoginChip'
 import { QuestionChip } from './QuestionChip'
 import { ReportChip } from './ReportChip'
-import { SpacesView } from './SpacesView'
+import { TodayWorkspace, type WorkspaceControls } from './TodayWorkspace'
+
+const GoalsView = deferredView('GoalsView', () => import('./GoalsView'))
+const SpacesView = deferredView('SpacesView', () => import('./SpacesView'))
 
 function formatTime(ts: number, t: T, now = new Date()): string {
   if (!ts || ts < 86_400_000) return ''
@@ -111,6 +114,7 @@ export function FeedView({
   onChange,
   onOpenThread,
   onOpenComputer,
+  workspace,
   tab: controlledTab,
   onTabChange,
   hideTopTabs,
@@ -141,6 +145,7 @@ export function FeedView({
   onOpenThread: (threadId: string) => void
   onOpenComputer: (botId: string) => void
   /** 可选受控二级标签（默认落于 briefings「动态」） */
+  workspace?: WorkspaceControls
   tab?: TodayTab
   onTabChange?: (next: TodayTab) => void
   /** 三栏模式下由左栏承担一级导航时，隐藏顶部重复的 Tabs 条 */
@@ -521,8 +526,89 @@ export function FeedView({
     : t('feed.header.updatedJustNow')
   const headerSubtitle = `${formatHeaderDate(t.locale)} · ${updatedText}`
 
+  const todayWorkspace = effectiveTab === 'today' ? workspace : undefined
   const isBriefingStream = effectiveTab === 'briefings' || effectiveTab === 'today'
+  const todoPreview = effectiveTab === 'today' && openTodosCount > 0 ? (
+    <section className="feed-section feed-today-todos" aria-label={t('feed.todos.heading')}>
+      <div className="feed-section-head">
+        <h2 className="feed-section-title">
+          <span>{t('feed.todos.heading')}</span>
+          <span className="feed-tab-count subtle">{openTodosCount}</span>
+        </h2>
+        {hasGoals ? (
+          <button type="button" className="vault-small-btn" onClick={openGoalsTab}>
+            {t('feed.tab.goals')} →
+          </button>
+        ) : null}
+      </div>
+      <ul className="todo-list">
+        {todos.filter((td) => td.status === 'open').slice(0, 4).map((td) => (
+          <li key={td.id} className="todo-row">
+            <label className="todo-check-label">
+              <input
+                type="checkbox"
+                checked={false}
+                disabled={busyId !== null}
+                onChange={() => void runAction(`todo:${td.id}`, async () => {
+                  const res = await updateTodo(td.id, { status: 'done' })
+                  onChange(res.snapshot)
+                })}
+              />
+              <span className="todo-body">
+                <span className="todo-title">{td.title}</span>
+                {td.detail ? <span className="todo-detail">{td.detail}</span> : null}
+              </span>
+            </label>
+          </li>
+        ))}
+      </ul>
+    </section>
+  ) : null
+  const addToTodo = (item: FeedItem) => runAction(`to-todo:${item.id}`, async () => {
+    const res = await promoteFeedToTodo(item.id)
+    onChange(res.snapshot)
+    setTodoAddedIds((prev) => ({ ...prev, [item.id]: true }))
+  })
   const activeTopic = topicFilter ? topicsById[topicFilter] : undefined
+
+  const renderNeed = (n: FeedSnapshot['needsYou'][number]) => (
+    n.kind === 'approval' ? <ApprovalChip payload={n.payload} onDecide={onDecide} />
+      : n.kind === 'question' ? <QuestionChip payload={n.payload} onAnswer={(choices) => onAnswer(n.messageId, choices)} />
+        : <LoginChip payload={n.payload} onOpenScreen={() => onOpenComputer(n.botId)} />
+  )
+  const renderFollowup = (item: FeedItem) => (
+    <div className="feed-followup-box">
+      <select
+        className="feed-bot-select"
+        aria-label={t('feed.custom.curator')}
+        value={followupBot}
+        onChange={(e) => setFollowupBot(e.target.value)}
+        disabled={busyId !== null}
+      >
+        {botEntries.map(([id, b]) => (
+          <option key={id} value={id}>{b.name}</option>
+        ))}
+      </select>
+      <input
+        type="text"
+        className="feed-followup-input"
+        maxLength={1000}
+        aria-label={t('feed.followupPlaceholder')}
+        value={followupNote}
+        onChange={(e) => setFollowupNote(e.target.value)}
+        placeholder={t('feed.followupPlaceholder')}
+        disabled={busyId !== null}
+      />
+      <button
+        type="button"
+        className="vault-small-btn primary"
+        disabled={busyId !== null}
+        onClick={() => void submitFollowup(item)}
+      >
+        {t('feed.followupSend')}
+      </button>
+    </div>
+  )
 
   return (
     <main className="thread feed-view">
@@ -612,7 +698,11 @@ export function FeedView({
               type="button"
               className="editorial-outline-btn"
               disabled={busyId !== null}
-              onClick={() => (topicForm?.mode === 'create' ? setTopicForm(null) : openNewTopicForm())}
+              onClick={() => {
+                if (todayWorkspace) setTab('briefings')
+                if (!todayWorkspace && topicForm?.mode === 'create') setTopicForm(null)
+                else openNewTopicForm()
+              }}
             >
               <PlusIcon size={12} />
               <span>{t('feed.header.newTopic')}</span>
@@ -655,10 +745,36 @@ export function FeedView({
         </div>
       </header>
 
-      <div className="feed-body">
+      <div className={todayWorkspace ? 'work-body' : 'feed-body'}>
         {error ? <div className="form-error" role="alert">{error}</div> : null}
 
-        {effectiveTab === 'spaces' && spaces ? (
+        {todayWorkspace ? (
+          <TodayWorkspace
+            controls={todayWorkspace}
+            todoPreview={todoPreview}
+            roster={roster}
+            onOpenThread={onOpenThread}
+            onOpenComputer={onOpenComputer}
+            renderNeed={renderNeed}
+            renderFollowup={(item) => !onFollowupInDrawer && followupId === item.id ? renderFollowup(item) : (
+              <div className="work-actions">
+                <button className="vault-small-btn primary" onClick={() => {
+                  if (onFollowupInDrawer) onFollowupInDrawer(item)
+                  else openFollowup(item)
+                }}>{t('feed.followup')}</button>
+                {onGenerateBriefing ? (
+                  <button className="vault-small-btn" onClick={() => onGenerateBriefing(item)}>{t('feed.action.briefing')}</button>
+                ) : null}
+                <button className="vault-small-btn" disabled={busyId !== null || !!todoAddedIds[item.id]}
+                  onClick={() => void addToTodo(item)}>
+                  {t(todoAddedIds[item.id] ? 'feed.action.todoAdded' : 'feed.action.toTodo')}
+                </button>
+              </div>
+            )}
+            onBrowse={() => setTab('briefings')}
+            formatTime={(at) => formatTime(at, t)}
+          />
+        ) : effectiveTab === 'spaces' && spaces ? (
           <SpacesView
             embedded
             state={spaces}
@@ -703,22 +819,7 @@ export function FeedView({
                           </button>
                         </span>
                       </div>
-                      {n.kind === 'approval' ? (
-                        <ApprovalChip
-                          payload={n.payload}
-                          onDecide={onDecide}
-                        />
-                      ) : n.kind === 'question' ? (
-                        <QuestionChip
-                          payload={n.payload}
-                          onAnswer={(choices) => onAnswer(n.messageId, choices)}
-                        />
-                      ) : (
-                        <LoginChip
-                          payload={n.payload}
-                          onOpenScreen={() => onOpenComputer(n.botId)}
-                        />
-                      )}
+                      {renderNeed(n)}
                     </div>
                   ))}
                 </div>
@@ -887,55 +988,14 @@ export function FeedView({
                           </button>
                         </span>
                       </div>
-                      {n.kind === 'approval' ? (
-                        <ApprovalChip payload={n.payload} onDecide={onDecide} />
-                      ) : n.kind === 'question' ? (
-                        <QuestionChip payload={n.payload} onAnswer={(choices) => onAnswer(n.messageId, choices)} />
-                      ) : (
-                        <LoginChip payload={n.payload} onOpenScreen={() => onOpenComputer(n.botId)} />
-                      )}
+                      {renderNeed(n)}
                     </div>
                   ))}
                 </div>
               </section>
             ) : null}
 
-            {effectiveTab === 'today' && openTodosCount > 0 ? (
-              <section className="feed-section feed-today-todos" aria-label={t('feed.todos.heading')}>
-                <div className="feed-section-head">
-                  <h2 className="feed-section-title">
-                    <span>{t('feed.todos.heading')}</span>
-                    <span className="feed-tab-count subtle">{openTodosCount}</span>
-                  </h2>
-                  {hasGoals ? (
-                    <button type="button" className="vault-small-btn" onClick={openGoalsTab}>
-                      {t('feed.tab.goals')} →
-                    </button>
-                  ) : null}
-                </div>
-                <ul className="todo-list">
-                  {todos.filter((td) => td.status === 'open').slice(0, 4).map((td) => (
-                    <li key={td.id} className="todo-row">
-                      <label className="todo-check-label">
-                        <input
-                          type="checkbox"
-                          checked={false}
-                          disabled={busyId !== null}
-                          onChange={() => void runAction(`todo:${td.id}`, async () => {
-                            const res = await updateTodo(td.id, { status: 'done' })
-                            onChange(res.snapshot)
-                          })}
-                        />
-                        <span className="todo-body">
-                          <span className="todo-title">{td.title}</span>
-                          {td.detail ? <span className="todo-detail">{td.detail}</span> : null}
-                        </span>
-                      </label>
-                    </li>
-                  ))}
-                </ul>
-              </section>
-            ) : null}
+            {todoPreview}
 
             {topics.length > 0 ? (
               <section className="feed-pills-section" aria-label={t('feed.custom.heading')}>
@@ -1300,11 +1360,7 @@ export function FeedView({
                             type="button"
                             className={`editorial-card-btn${isTodoAdded ? ' done' : ''}`}
                             disabled={busyId !== null || isTodoAdded}
-                            onClick={() => void runAction(`to-todo:${item.id}`, async () => {
-                              const res = await promoteFeedToTodo(item.id)
-                              onChange(res.snapshot)
-                              setTodoAddedIds((prev) => ({ ...prev, [item.id]: true }))
-                            })}
+                            onClick={() => void addToTodo(item)}
                           >
                             <CheckSquareIcon size={12} />
                             <span>{t(isTodoAdded ? 'feed.action.todoAdded' : 'feed.action.toTodo')}</span>
@@ -1365,36 +1421,7 @@ export function FeedView({
                           ) : null}
                         </div>
 
-                        {isFollowupOpen && !onFollowupInDrawer ? (
-                          <div className="feed-followup-box">
-                            <select
-                              className="feed-bot-select"
-                              value={followupBot}
-                              onChange={(e) => setFollowupBot(e.target.value)}
-                              disabled={busyId !== null}
-                            >
-                              {botEntries.map(([id, b]) => (
-                                <option key={id} value={id}>{b.name}</option>
-                              ))}
-                            </select>
-                            <input
-                              type="text"
-                              className="feed-followup-input"
-                              value={followupNote}
-                              onChange={(e) => setFollowupNote(e.target.value)}
-                              placeholder={t('feed.followupPlaceholder')}
-                              disabled={busyId !== null}
-                            />
-                            <button
-                              type="button"
-                              className="vault-small-btn primary"
-                              disabled={busyId !== null}
-                              onClick={() => void submitFollowup(item)}
-                            >
-                              {t('feed.followupSend')}
-                            </button>
-                          </div>
-                        ) : null}
+                        {isFollowupOpen && !onFollowupInDrawer ? renderFollowup(item) : null}
                       </article>
                     )
                   })}

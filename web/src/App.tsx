@@ -7,21 +7,16 @@ import {
 import { BotModelChip, BotModelPicker, botModel, botSeesImages } from './components/BotModelPicker'
 import { CommandPalette } from './components/CommandPalette'
 import { ConfirmDialog, useEscape } from './components/ConfirmDialog'
-import { ConnectorsDialog } from './components/ConnectorsDialog'
+import { deferredView } from './components/DeferredView'
 import { DemoBanner } from './components/DemoBanner'
-import { ComputerPanel } from './components/ComputerPanel'
 import { FeedView, type TodayTab } from './components/FeedView'
 import { BookOpenIcon, PanelRightIcon, SidebarIcon, XIcon } from './components/Icons'
-import { MeetingNotesDialog } from './components/MeetingNotesDialog'
 import { ModelsDialog } from './components/ModelsDialog'
 import { NewBotForm } from './components/NewBotForm'
-import { SettingsDialog } from './components/SettingsDialog'
 import { SetupWizard, type LanguageSetting } from './components/SetupWizard'
 import { Sidebar, type PrimaryNavKey } from './components/Sidebar'
-import { TeamCharterDialog } from './components/TeamCharterDialog'
-import { Thread } from './components/Thread'
-import { VaultDialog } from './components/VaultDialog'
-import { WikiDialog } from './components/WikiDialog'
+import { Thread, type ThreadDrafts, type ThreadPrefill } from './components/Thread'
+import { workItems } from './components/TodayWorkspace'
 import { desktopApi } from './desktop'
 import { I18nProvider, browserLanguages, pickLang, useT, type Lang } from './i18n'
 import { errorText } from './i18n/describe'
@@ -29,8 +24,19 @@ import { applyHello, applyStatus, clearDone } from './presence'
 import { applyTheme, hasStoredTheme, readStoredTheme, resolveTheme, systemTheme, writeStoredTheme } from './theme'
 import { createThreadCache } from './thread-cache'
 import type {
-  ApprovalEditInput, BackgroundTaskPayload, BackgroundTaskView, BotStatus, BrowserStatus, ComputerInfo, ConnectionsState, ConnectorsSnapshot, Conversation, DispatchPlanPayload, DispatchPlanView, FeedItem, FeedSnapshot, GoalsSnapshot, McpServersSnapshot, Message, ProviderPreset, ResolvedTheme, RoutineAction, RuleDuration, RuleProposalPayload, SetupInfo, SpaceRole, SpacesSnapshot, ThemeSetting, VaultSnapshot, WorkflowTrace,
+  ApprovalEditInput, BackgroundTaskPayload, BackgroundTaskView, BotStatus, BrowserStatus, ComputerInfo, ConnectionsState, ConnectorsSnapshot, Conversation, DispatchPlanPayload, DispatchPlanView, FeedItem, FeedSnapshot, GoalsSnapshot, McpServersSnapshot, Message, ProviderPreset, ResolvedTheme, RoutineAction, RuleDuration, RuleProposalPayload, SetupInfo, SpaceRole, SpacesSnapshot, ThemeSetting, VaultSnapshot, WorkflowTrace, WorkCard,
 } from './types'
+
+const ConnectorsDialog = deferredView('ConnectorsDialog', async () => {
+  const { ConnectorsDialog } = await import('./components/ConnectorsDialog')
+  return { ConnectorsDialog }
+})
+const ComputerPanel = deferredView('ComputerPanel', () => import('./components/ComputerPanel'))
+const MeetingNotesDialog = deferredView('MeetingNotesDialog', () => import('./components/MeetingNotesDialog'))
+const SettingsDialog = deferredView('SettingsDialog', () => import('./components/SettingsDialog'))
+const TeamCharterDialog = deferredView('TeamCharterDialog', () => import('./components/TeamCharterDialog'))
+const VaultDialog = deferredView('VaultDialog', () => import('./components/VaultDialog'))
+const WikiDialog = deferredView('WikiDialog', () => import('./components/WikiDialog'))
 
 const EMPTY_CONNECTORS: ConnectorsSnapshot = {
   key: { set: false, masked: '', source: 'none', locked: false },
@@ -41,6 +47,21 @@ const EMPTY_CONNECTORS: ConnectorsSnapshot = {
 
 const isActiveBgTask = (task: BackgroundTaskView): boolean =>
   task.status === 'queued' || task.status === 'running'
+
+// Keep all actionable items and the same recent-result window as the gateway.
+function mergeWork(cards: WorkCard[] = [], updates: WorkCard[]): WorkCard[] {
+  const byId = new Map(cards.map((card) => [card.messageId, card]))
+  for (const card of updates) byId.set(card.messageId, card)
+  const open: WorkCard[] = []
+  const recent: WorkCard[] = []
+  for (const card of byId.values()) {
+    const { status } = card.payload
+    if (status === 'completed' || status === 'failed') recent.push(card)
+    else if (status !== 'cancelled') open.push(card)
+  }
+  recent.sort((a, b) => (b.payload.finishedAt ?? 0) - (a.payload.finishedAt ?? 0) || b.messageId - a.messageId)
+  return [...open, ...recent.slice(0, 12)]
+}
 
 function upsertBackgroundTaskList(list: BackgroundTaskView[] | undefined, task: BackgroundTaskView): BackgroundTaskView[] {
   const next = (list ?? []).filter((item) => item.id !== task.id)
@@ -213,8 +234,12 @@ function Workspace({
   /** 声明式空间快照；作为「今日」顶栏第四个二级标签展示 */
   const [spaces, setSpaces] = useState<SpacesSnapshot | null>(null)
   const [selectedSpaceId, setSelectedSpaceId] = useState<string | null>(null)
-  const [activeView, setActiveView] = useState<'thread' | 'feed'>('thread')
-  const [todayTab, setTodayTab] = useState<TodayTab>('briefings')
+  const [activeView, setActiveView] = useState<'thread' | 'feed'>('feed')
+  const [todayTab, setTodayTab] = useState<TodayTab>('today')
+  const [workId, setWorkId] = useState<string | null>(null)
+  const drafts = useRef<ThreadDrafts>({ saved: new Map() })
+  const viewingFeed = activeView === 'feed' && Boolean(feed)
+  const rows = useMemo(() => feed ? workItems(feed, roster, statuses, t) : [], [feed, roster, statuses, t])
   /** 开着的是哪个窗口：「AI 模型」总表、「连接器」总表、「凭证库」、「团队知识库」，或给某位同事选模型 */
   const [modelsOpen, setModelsOpen] = useState(false)
   const [connectorsOpen, setConnectorsOpen] = useState(false)
@@ -236,9 +261,14 @@ function Workspace({
   const [setupBrowser, setSetupBrowser] = useState<BrowserStatus | null>(null)
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const [drawerOpen, setDrawerOpen] = useState<boolean>(() => {
-    try { return window.localStorage.getItem('osb_drawer_open') !== 'false' } catch { return true }
+    if (window.matchMedia?.('(max-width: 1120px)').matches) return false
+    const defaultOpen = Boolean(window.location.hash && window.location.hash !== '#today')
+    try {
+      const saved = window.localStorage.getItem('osb_drawer_open')
+      return saved === null ? defaultOpen : saved === 'true'
+    } catch { return defaultOpen }
   })
-  const [prefillDraft, setPrefillDraft] = useState<{ key: number; text: string } | null>(null)
+  const [prefillDraft, setPrefillDraft] = useState<ThreadPrefill | null>(null)
   const [cmdkOpen, setCmdkOpen] = useState(false)
   const [topicFormTrigger, setTopicFormTrigger] = useState(0)
   const [confirmDialog, setConfirmDialog] = useState<{ message: string; confirmLabel: string; run: () => void } | null>(null)
@@ -253,8 +283,11 @@ function Workspace({
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.altKey || e.shiftKey || e.defaultPrevented) return
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        if (document.querySelector('[role="dialog"]:not(.cmdk-dialog), [role="alertdialog"]')) return
         e.preventDefault()
+        setSidebarOpen(false)
         setCmdkOpen((o) => !o)
       }
     }
@@ -275,6 +308,7 @@ function Workspace({
         manualViewRef.current = true
         setActiveView('feed')
         setTodayTab('briefings')
+        setWorkId(null)
         return
       }
       if (window.location.hash === '#ideas') {
@@ -324,17 +358,18 @@ function Workspace({
     () => conversations.find((c) => c.id === selectedId) ?? conversations[0] ?? null,
     [conversations, selectedId],
   )
-  const threadId = selected?.id ?? null
+  const threadVisible = !viewingFeed || drawerOpen
+  const threadId = threadVisible ? selected?.id ?? null : null
   const threadIdRef = useRef<string | null>(null)
   threadIdRef.current = threadId
-  const selectedDmBotId = selected?.kind === 'dm' ? (selected.members[0] ?? null) : null
+  const selectedDmBotId = threadVisible && selected?.kind === 'dm' ? (selected.members[0] ?? null) : null
   const selectedDmBotIdRef = useRef<string | null>(null)
   selectedDmBotIdRef.current = selectedDmBotId
   // 正看着的单聊里有谁：他们干完了你自己看得见，不用再标「done」；点开单聊的那一刻把已有的「done」消掉（打开群聊不清个人单聊的 done）
   const watchingRef = useRef<string[]>([])
   /** 这一轮忙碌里真往线程说过话的同事：只有它们收工时才标「done」 */
   const postedRef = useRef(new Set<string>())
-  const watchedDm = selected?.kind === 'dm' ? selected.members.join(',') : ''
+  const watchedDm = selectedDmBotId ?? ''
   useEffect(() => {
     const ids = watchedDm ? watchedDm.split(',') : []
     watchingRef.current = ids
@@ -348,9 +383,9 @@ function Workspace({
   }, [])
   // 面板属于某一位同事、团队章程属于某个群聊：换了线程就收起
   useEffect(() => {
-    showPanel(null)
+    if (panelFor.current !== selectedDmBotId) showPanel(null)
     setCharterOpen(false)
-  }, [selected?.id, showPanel])
+  }, [selected?.id, selectedDmBotId, showPanel])
 
   /** 拉消息期间经 WS 到达的更新先记下来，拉回来后叠在快照上；重叠拉取按序号只认最新那次，绝不让慢快照抹掉刚收到的实时消息 */
   const liveDuringFetch = useRef(new Map<number, Message>())
@@ -481,10 +516,24 @@ function Workspace({
   }, [])
 
   /** 今日动态与灵感箱快照；老网关没有这个路由就返回 null */
+  const feedSeq = useRef(0)
+  const liveWork = useRef<Map<number, WorkCard> | null>(null)
+  const applyWork = useCallback((card: WorkCard) => {
+    liveWork.current?.set(card.messageId, card)
+    setFeed((prev) => prev ? { ...prev, work: mergeWork(prev.work, [card]) } : null)
+  }, [])
+  const applyFeedChange = useCallback((next: FeedSnapshot) => {
+    // 动态操作的响应可能晚于实时事件。任务与待处理项由事件和 loadFeed 维护。
+    setFeed((current) => current ? { ...next, needsYou: current.needsYou, work: current.work ?? [] } : next)
+  }, [])
   const loadFeed = useCallback(async () => {
+    const seq = ++feedSeq.current
+    const updates = new Map<number, WorkCard>()
+    liveWork.current = updates
     try {
       const snap = await fetchFeed()
-      setFeed(snap)
+      if (seq !== feedSeq.current) return
+      setFeed(snap && updates.size ? { ...snap, work: mergeWork(snap.work, [...updates.values()]) } : snap)
       if (snap && !manualViewRef.current && !window.location.hash.startsWith('#thread=')) {
         setActiveView('feed')
         if (!hasUserPickedThreadRef.current) {
@@ -494,6 +543,8 @@ function Workspace({
       }
     } catch (err) {
       if (err instanceof SignedOut) throw err
+    } finally {
+      if (liveWork.current === updates) liveWork.current = null
     }
   }, [])
 
@@ -565,6 +616,9 @@ function Workspace({
     task: BackgroundTaskView,
     opts?: { patchMessage?: boolean },
   ) => {
+    if (task.messageId != null) applyWork({
+      kind: 'background_task', botId, messageId: task.messageId, threadId: task.threadId, payload: bgTaskViewToPayload(task),
+    })
     if ((bgInFlightRef.current.get(botId) ?? 0) > 0) {
       let botLive = liveBgDuringFetchRef.current.get(botId)
       if (!botLive) {
@@ -602,7 +656,7 @@ function Workspace({
         return changed ? next : ms
       })
     }
-  }, [])
+  }, [applyWork])
 
   const applyDispatchPlanUpdate = useCallback((threadId: string, plan: DispatchPlanView) => {
     if (inFlightFetches.current > 0) {
@@ -614,6 +668,9 @@ function Workspace({
       threadPlans.set(plan.id, plan)
     }
     const nextPayload = planToPayload(plan)
+    if (plan.messageId != null) applyWork({
+      kind: 'dispatch_plan', botId: plan.createdBy, messageId: plan.messageId, threadId, payload: nextPayload,
+    })
     setMessages((ms) => {
       let changed = false
       const next = ms.map((m) => {
@@ -627,18 +684,17 @@ function Workspace({
       })
       return changed ? next : ms
     })
-  }, [])
+  }, [applyWork])
 
   /** 首次加载和每次重连都走这里：断线期间错过的消息、审批数、名册一次补齐。 */
   const resync = useCallback(async () => {
     try {
       // 重连后清空后台线程的旧缓存，避免切回时看到断线期间漏掉消息的过期快照
       threadCacheRef.current.clear(threadIdRef.current ?? undefined)
-      await Promise.all([refreshConversations(), loadRoster(), loadLlms(), loadConnectors(), loadMcpServers(), loadVault(), loadFeed(), loadGoals(), loadSpaces()])
       const current = threadIdRef.current
-      if (current) await loadMessages(current)
       const currentBot = selectedDmBotIdRef.current
-      if (currentBot) void loadBackgroundTasks(currentBot)
+      await Promise.all([refreshConversations(), loadRoster(), loadLlms(), loadConnectors(), loadMcpServers(), loadVault(), loadFeed(), loadGoals(), loadSpaces(),
+        current && loadMessages(current), currentBot && loadBackgroundTasks(currentBot)])
     } catch (err) {
       guard(err)
     }
@@ -649,7 +705,6 @@ function Workspace({
       .then((ok) => {
         setSignedOut(!ok)
         if (!ok) return
-        void resync()
         // 拿不到（老网关、网关出错）就不出向导：向导是锦上添花，不能把界面挡住
         void fetchSetup().then((s) => {
           setSetup(s)
@@ -657,7 +712,7 @@ function Workspace({
         }).catch(() => {})
       })
       .catch(() => setSignedOut(false)) // 网关没起来：先显示空界面，WS 重连上以后会补拉
-  }, [resync])
+  }, [])
 
   useEffect(() => {
     if (!threadId) return
@@ -708,8 +763,12 @@ function Workspace({
 
   useEffect(() => {
     if (signedOut !== false) return
-    return connectEvents((e) => {
+    // Bootstrap from hello so the socket is already listening when the snapshot is read.
+    // A slow or unavailable WebSocket must not prevent HTTP-only startup.
+    const fallback = window.setTimeout(() => void resync(), 120)
+    const disconnect = connectEvents((e) => {
       if (e.type === 'hello') {
+        window.clearTimeout(fallback)
         setStatuses((s) => applyHello(s, e.statuses))
         void resync()
         if (panelFor.current) void loadPanel(panelFor.current)
@@ -857,6 +916,7 @@ function Workspace({
         })
       }
     }, { onSignedOut: signOut })
+    return () => { window.clearTimeout(fallback); disconnect() }
   }, [signedOut, resync, refreshConversations, loadConnectors, loadMcpServers, loadVault, loadFeed, loadGoals, loadSpaces, loadPanel, applyBackgroundTaskUpdate, applyDispatchPlanUpdate, guard, signOut, isThreadPinned])
 
   const waiting = conversations.reduce((sum, c) => sum + (c.pending ?? 0), 0)
@@ -1165,6 +1225,7 @@ function Workspace({
       setHireError(undefined)
       await refreshConversations()
       setSelectedId(`dm:${bot.id}`)
+      setActiveView('thread')
       await Promise.all([loadRoster(), loadLlms(), loadConnectors(), loadMcpServers(), loadVault()])
     } catch (err) {
       if (err instanceof SignedOut) setSignedOut(true)
@@ -1177,7 +1238,9 @@ function Workspace({
     setWizard(false)
     void loadLlms().catch(guard) // 向导里可能换了模型或切到了演示模式：标题栏的模型标签要跟上
     const chief = `dm:${setup?.chiefId ?? 'chief'}`
+    if (!conversations.length) void refreshConversations().catch(guard)
     setSelectedId(chief)
+    setActiveView('thread')
     if (task) sendMessage(chief, task).catch(guard)
   }
 
@@ -1193,12 +1256,11 @@ function Workspace({
       guard(err)
     }
   }
-  const toggleDrawer = useCallback((next?: boolean) => {
-    setDrawerOpen((prev) => {
-      const val = next ?? !prev
-      try { window.localStorage.setItem('osb_drawer_open', String(val)) } catch { /* ignore */ }
-      return val
-    })
+  const toggleDrawer = useCallback((next: boolean, remember = false) => {
+    setDrawerOpen(next)
+    if (remember && !window.matchMedia?.('(max-width: 1120px)').matches) {
+      try { window.localStorage.setItem('osb_drawer_open', String(next)) } catch { /* ignore */ }
+    }
   }, [])
   const selectConversation = useCallback((id: string) => {
     manualViewRef.current = true
@@ -1227,6 +1289,7 @@ function Workspace({
   const changeTodayTab = useCallback((next: TodayTab) => {
     manualViewRef.current = true
     setTodayTab(next)
+    setWorkId(null)
     const nextHash =
       next === 'spaces'
         ? (selectedSpaceId ? `#space=${encodeURIComponent(selectedSpaceId)}` : '#spaces')
@@ -1284,7 +1347,10 @@ function Workspace({
     setSelectedId(target)
     showPanel(null)
     toggleDrawer(true)
-    setPrefillDraft({ key: Date.now() + Math.random(), text: t('feed.followupPrefill', { title: item.title }) })
+    setPrefillDraft({
+      key: Date.now() + Math.random(), threadId: target, sourceFeedId: item.id,
+      text: t('feed.followupPrefill', { title: item.title }),
+    })
   }, [pickCompanionThread, showPanel, t, toggleDrawer])
   const generateBriefingInDrawer = useCallback((item: FeedItem) => {
     const target = pickCompanionThread(item.threadId)
@@ -1292,7 +1358,7 @@ function Workspace({
     showPanel(null)
     toggleDrawer(true)
     setPrefillDraft({
-      key: Date.now() + Math.random(),
+      key: Date.now() + Math.random(), threadId: target, sourceFeedId: item.id,
       text: t('feed.briefingPrompt', { title: item.title, summary: item.summary }),
     })
   }, [pickCompanionThread, showPanel, t, toggleDrawer])
@@ -1385,8 +1451,10 @@ function Workspace({
     messages,
     thinking,
     roster,
-    onSend: (text: string, mentions?: string[], attachments?: string[]) => (threadId
-      ? sendMessage(threadId, text, mentions, attachments).catch((err: unknown) => { guard(err); throw err })
+    drafts: drafts.current,
+    onPrefillConsumed: (key: number) => setPrefillDraft((pending) => pending?.key === key ? null : pending),
+    onSend: (text: string, mentions?: string[], attachments?: string[], sourceFeedId?: string) => (threadId
+      ? sendMessage(threadId, text, mentions, attachments, sourceFeedId).catch((err: unknown) => { guard(err); throw err })
       : undefined),
     files: {
       upload: (file: File, mime: string, signal?: AbortSignal) => uploadFile(file, mime, signal).catch((err: unknown) => {
@@ -1422,12 +1490,12 @@ function Workspace({
     <div className="app">
       <Sidebar
         conversations={conversations}
-        selectedId={activeView === 'thread' ? (selected?.id ?? null) : null}
+        selectedId={viewingFeed ? null : (selected?.id ?? null)}
         drawerThreadId={activeView === 'feed' && drawerOpen ? (selected?.id ?? null) : null}
         statuses={statuses}
         onSelect={selectFromSidebar}
         onNewBot={() => { setHireError(undefined); setHiring(true) }}
-        onSearch={() => setCmdkOpen(true)}
+        onSearch={() => { setSidebarOpen(false); setCmdkOpen(true) }}
         open={sidebarOpen}
         onClose={() => setSidebarOpen(false)}
         resolvedTheme={resolvedTheme}
@@ -1453,6 +1521,11 @@ function Workspace({
       {activeView === 'feed' && feed ? (
         <>
           <FeedView
+            workspace={{
+              rows, selectedId: workId, select: setWorkId,
+              onStart: onStartDispatchPlan, onCancelPlan: onCancelDispatchPlan,
+              onSteer: onSteerBackgroundTask, onCancelTask: onCancelBackgroundTask,
+            }}
             state={feed}
             roster={roster}
             tab={todayTab}
@@ -1461,7 +1534,7 @@ function Workspace({
             onFollowupInDrawer={selected ? followupInDrawer : undefined}
             onGenerateBriefing={selected ? generateBriefingInDrawer : undefined}
             drawerCollapsed={!drawerOpen}
-            onOpenDrawer={selected ? () => toggleDrawer(true) : undefined}
+            onOpenDrawer={selected ? () => toggleDrawer(true, true) : undefined}
             onTabChange={changeTodayTab}
             goals={goals}
             onGoalsChange={setGoals}
@@ -1482,7 +1555,7 @@ function Workspace({
                 throw err
               }
             }}
-            onChange={setFeed}
+            onChange={applyFeedChange}
             onOpenMeetingNotes={() => setMeetingNotesOpen(true)}
             onOpenThread={(tid) => {
               setSelectedId(tid)
@@ -1533,7 +1606,7 @@ function Workspace({
                     <button
                       type="button"
                       className="editorial-icon-btn"
-                      onClick={() => toggleDrawer(false)}
+                      onClick={() => toggleDrawer(false, true)}
                       aria-label={t('drawer.collapse')}
                       title={t('drawer.collapse')}
                     >
@@ -1573,7 +1646,7 @@ function Workspace({
                   {...commonThreadProps}
                   variant="drawer"
                   prefillDraft={prefillDraft}
-                  onCollapseDrawer={() => toggleDrawer(false)}
+                  onCollapseDrawer={() => toggleDrawer(false, true)}
                   onExpandToFull={() => selectConversation(selected.id)}
                 />
               )}
@@ -1602,7 +1675,7 @@ function Workspace({
           {t('app.noTeammates')}
         </main>
       )}
-      {activeView === 'thread' && panel && selected?.kind === 'dm' && selected.members[0] === panel.botId ? (
+      {!viewingFeed && panel && selected?.kind === 'dm' && selected.members[0] === panel.botId ? (
         <ComputerPanel
           info={panel.info}
           botName={selected?.title ?? ''}
@@ -1633,6 +1706,12 @@ function Workspace({
       ) : null}
       {cmdkOpen ? (
         <CommandPalette
+          rows={rows}
+          onPickWork={(id) => {
+            selectNav('today')
+            setWorkId(id)
+            if (window.matchMedia?.('(max-width: 1120px)').matches) toggleDrawer(false)
+          }}
           conversations={conversations}
           feed={feed}
           goals={goals}

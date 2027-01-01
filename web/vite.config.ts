@@ -2,7 +2,17 @@ import react from '@vitejs/plugin-react'
 import { defineConfig } from 'vitest/config'
 
 export default defineConfig({
-  plugins: [react()],
+  plugins: [react(), {
+    name: 'deferred-view-paths',
+    apply: 'build',
+    transformIndexHtml(_html, { bundle }) {
+      // Expose local chunk paths for an explicit retry without preloading the views.
+      return Object.values(bundle ?? {}).flatMap((chunk) =>
+        chunk.type === 'chunk' && chunk.isDynamicEntry
+          ? [{ tag: 'meta', attrs: { name: `view:${chunk.name}`, content: `/${chunk.fileName}` } }]
+          : [])
+    },
+  }],
   server: {
     // 网关默认只听 127.0.0.1；/auth 是启动日志里那条登录链接
     proxy: {

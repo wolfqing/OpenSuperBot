@@ -582,10 +582,10 @@ describe('FeedView', () => {
     expect(tabs[0]).toHaveAttribute('aria-selected', 'true')
 
     await userEvent.click(screen.getByRole('tab', { name: /Tracking & Goals/ }))
-    expect(screen.getByText('Q2 Pricing Audit')).toBeInTheDocument()
+    expect(await screen.findByText('Q2 Pricing Audit')).toBeInTheDocument()
     // Jumping from linked Space pill inside Goal switches cleanly to Spaces tab
     await userEvent.click(screen.getByRole('button', { name: /Vendor Board/ }))
-    expect(screen.getByText('Hello board')).toBeInTheDocument()
+    expect(await screen.findByText('Hello board')).toBeInTheDocument()
   })
 
   it('renders a Meeting notes entry button in the Today header when onOpenMeetingNotes is provided', async () => {
