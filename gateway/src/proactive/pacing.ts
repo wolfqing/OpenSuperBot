@@ -111,21 +111,22 @@ export type WebhookEnqueueResult =
   | { ok: false; reason: 'queue_full' }
 
 export type WebhookCoalescer = {
-  enqueue(routineId: number, payload: string): WebhookEnqueueResult
+  enqueue(routineId: number, payload: string, receiptId?: number, recoveryDelayMs?: number): WebhookEnqueueResult
   notifyRoutineIdle(routineId: number): void
   cancel(routineId: number): void
   stopAll(): void
 }
 
+type WebhookEvent = { payload: string; receiptId?: number }
 type CoalesceBucket = {
-  events: string[]
-  retryBatch: string[] | null
+  events: WebhookEvent[]
+  retryBatch: WebhookEvent[] | null
   timer: ReturnType<typeof setTimeout> | null
   readyWhenIdle: boolean
   inFlightFlush: Promise<void> | null
 }
 
-function formatCoalescedBatch(batch: string[]): string {
+export function formatCoalescedBatch(batch: string[]): string {
   if (batch.length === 0) return ''
   if (batch.length === 1) return batch[0]!
   return batch
@@ -140,6 +141,7 @@ export function createWebhookCoalescer(deps: {
   onFlush: (
     routineId: number,
     combinedPayload: string,
+    receiptIds: number[],
   ) => Promise<'ran' | 'skipped' | 'busy' | 'gone' | void> | 'ran' | 'skipped' | 'busy' | 'gone' | void
 }): WebhookCoalescer {
   const buckets = new Map<number, CoalesceBucket>()
@@ -161,28 +163,28 @@ export function createWebhookCoalescer(deps: {
     }
   }
 
-  function wouldOverflowCurrentBatch(events: string[]): boolean {
+  function wouldOverflowCurrentBatch(events: WebhookEvent[]): boolean {
     if (events.length >= MAX_COALESCED_EVENTS) return true
     let approxChars = 0
     for (const ev of events) {
-      approxChars += ev.length + 32
+      approxChars += ev.payload.length + 32
       if (approxChars >= MAX_COALESCED_CHARS) return true
     }
     return false
   }
 
-  function popNextBatch(bucket: CoalesceBucket): string[] {
-    const batch: string[] = []
+  function popNextBatch(bucket: CoalesceBucket): WebhookEvent[] {
+    const batch: WebhookEvent[] = []
     let charsUsed = 0
     while (bucket.events.length > 0 && batch.length < MAX_COALESCED_EVENTS) {
-      const next = bucket.events[0]!.slice(0, MAX_COALESCED_CHARS)
+      const next = bucket.events[0]!
       const overhead = batch.length === 0 ? 0 : 32
-      if (batch.length > 0 && charsUsed + next.length + overhead > MAX_COALESCED_CHARS) {
+      if (batch.length > 0 && charsUsed + next.payload.length + overhead > MAX_COALESCED_CHARS) {
         break
       }
       bucket.events.shift()
       batch.push(next)
-      charsUsed += next.length + overhead
+      charsUsed += next.payload.length + overhead
     }
     return batch
   }
@@ -208,12 +210,12 @@ export function createWebhookCoalescer(deps: {
     if (batch.length === 0) return
 
     bucket.readyWhenIdle = bucket.events.length > 0
-    const combined = formatCoalescedBatch(batch)
+    const combined = formatCoalescedBatch(batch.map((e) => e.payload))
 
     // Invoke deps.onFlush synchronously before awaiting so routinesInFlight is claimed without microtask race (I3.2)
     let rawOutcome: Promise<'ran' | 'skipped' | 'busy' | 'gone' | void>
     try {
-      rawOutcome = Promise.resolve(deps.onFlush(routineId, combined))
+      rawOutcome = Promise.resolve(deps.onFlush(routineId, combined, batch.flatMap((e) => e.receiptId ? [e.receiptId] : [])))
     } catch {
       rawOutcome = Promise.resolve()
     }
@@ -256,13 +258,13 @@ export function createWebhookCoalescer(deps: {
   }
 
   return {
-    enqueue(routineId, payload) {
+    enqueue(routineId, payload, receiptId, recoveryDelayMs) {
       if (stopped) return { ok: true }
       const bucket = getBucket(routineId)
-      if (bucket.events.length >= MAX_QUEUED_WEBHOOK_EVENTS) {
+      if (recoveryDelayMs === undefined && bucket.events.length >= MAX_QUEUED_WEBHOOK_EVENTS) {
         return { ok: false, reason: 'queue_full' }
       }
-      bucket.events.push(payload.slice(0, MAX_COALESCED_CHARS))
+      bucket.events.push({ payload: payload.slice(0, MAX_COALESCED_CHARS), receiptId })
 
       if (wouldOverflowCurrentBatch(bucket.events) || deps.coalesceMs <= 0) {
         clearBucketTimer(bucket)
@@ -274,7 +276,7 @@ export function createWebhookCoalescer(deps: {
         bucket.timer = setTimeout(() => {
           bucket.timer = null
           tryFlush(routineId)
-        }, deps.coalesceMs)
+        }, recoveryDelayMs ?? deps.coalesceMs)
         bucket.timer.unref?.()
       }
       return { ok: true }

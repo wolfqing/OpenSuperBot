@@ -126,6 +126,21 @@ describe('turn queue', () => {
     ])
     expect(ran).toEqual(['next'])
   })
+
+  it('cancels queued work on an explicit thread stop but keeps shutdown work recoverable', async () => {
+    const q = createTurnQueue(() => {})
+    const release = q.hold('scout')!
+    const cancelled: string[] = []
+    const queue = (thread: string) => q.run('scout', thread, async () => {}, {
+      onCancelQueued: () => { cancelled.push(thread) },
+    })
+    const pending = [queue('dm:scout'), queue('group:crew')]
+    expect(q.stopThread('dm:scout')).toBe(1)
+    expect(q.stopAll()).toBe(1)
+    release()
+    await Promise.all(pending)
+    expect(cancelled).toEqual(['dm:scout'])
+  })
 })
 
 describe('coalescing', () => {

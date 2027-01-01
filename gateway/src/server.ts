@@ -58,6 +58,7 @@ import {
   listDispatchPlans,
   MAX_STEP_OUTPUT_CHARS,
   reconcileStaleDispatchPlans,
+  retireDispatchWait,
   viewToPayload,
   type DispatchStepRunContext,
   type DispatchStepRunResult,
@@ -102,11 +103,13 @@ import {
   createWebhookCoalescer,
   enqueueDeferredProactive,
   flushDeferredProactive,
+  formatCoalescedBatch,
   interceptRoutineProactiveOutput,
   normalizeProactivePacing,
   writeOverflowToFeedAndDigest,
   type ProactivePacingOptions,
 } from './proactive/pacing.js'
+import { acceptWebhook, pendingWebhooks, rejectWebhook, seenWebhook, settleWebhooks, webhookMarks } from './proactive/webhook-inbox.js'
 import { screenPagePath, screencastPath } from './screen.js'
 import { saveScreenshot, screenshotFilePath } from './screenshots.js'
 import { defaultBuiltinSkillsDir, listMergedSkills, readMergedSkill, skillsDir } from './skills.js'
@@ -188,9 +191,11 @@ import { createNbaSpace } from './spaces/nba.js'
 import {
   countRecentCustomFeedItems,
   createFeedItem,
+  getFeedItem,
   getFeedTopic,
   getIdea,
   isDuplicateCustomFeedCard,
+  isFeedItemId,
   listFeedTopics,
   listRecentFeedDedupeInfo,
   markFeedTopicRun,
@@ -368,9 +373,6 @@ type ActiveWorkflowRun = {
 
 export const WORKFLOW_RECORDING_MAX_MS = 15 * 60_000
 
-/** 每条 routine 记住最近这么多个投递编号 */
-const MAX_DELIVERIES = 500
-
 /** webhook 带来的东西最多收这么多字给模型看；再大的请求直接拒 */
 const MAX_HOOK_CHARS = 16_000
 const MAX_HOOK_BYTES = 1_000_000
@@ -512,7 +514,8 @@ type TurnOpts = {
   /** 本地模型排队优先级：不传则按 origin 推导 */
   priority?: LlmPriority
   /** 回合真正开跑时先做的事（比如把 webhook 载荷贴进线程）：排队期间别的回合看不到它 */
-  onStart?: () => void
+  onStart?: () => boolean | void
+  onCancelQueued?: () => void
   persistUserMessage?: boolean
   alreadyStored?: boolean
   hop?: number
@@ -549,6 +552,7 @@ type TurnOpts = {
   onTainted?: () => void
   /** 流水线步骤及其审批/提问续跑回合：禁止递归创建流水线或后台任务 */
   isPipelineStep?: boolean
+  pipelineStep?: { planId: string; stepId: string }
   /** 回合结束后的回调（用于审批/提问恢复后推进等待中的流水线步骤，或灵感孵化收尾） */
   onTurnFinished?: (res: {
     outcome: TurnOutcome
@@ -620,16 +624,6 @@ export function createApp(deps: AppDeps): GatewayApp {
   const turns = createTurnQueue((botId) => publishPresence(botId))
   const rounds = createTurnQueue(() => {})
   const lastOutcome = new Map<string, TurnOutcome>()
-  /** 每条 routine 最近见过的投递编号：重投和重放只算一次 */
-  const deliveries = new Map<number, string[]>()
-  const rememberDelivery = (routineId: number, delivery: string): boolean => {
-    const seen = deliveries.get(routineId) ?? []
-    if (seen.includes(delivery)) return false
-    seen.push(delivery)
-    if (seen.length > MAX_DELIVERIES) seen.shift()
-    deliveries.set(routineId, seen)
-    return true
-  }
   const lastSent = new Map<string, Presence>()
   const routinesInFlight = new Set<number>()
   const routineBotsInFlight = new Map<string, number>()
@@ -665,11 +659,14 @@ export function createApp(deps: AppDeps): GatewayApp {
   const webhookCoalescer = createWebhookCoalescer({
     coalesceMs: pacingCfg.webhookCoalesceMs,
     isRoutineRunning: (routineId) => routinesInFlight.has(routineId),
-    onFlush: (routineId, combinedPayload) => {
+    onFlush: async (routineId, combinedPayload, receiptIds) => {
       if (gatewayStopping || !db.open) return 'gone'
       const current = getRoutine(db, routineId)
-      if (!current) return 'gone'
-      return runRoutine(current, { payload: combinedPayload })
+      const outcome = current ? await runRoutine(current, { payload: combinedPayload, receiptIds }) : 'gone'
+      if (!gatewayStopping && db.open && (outcome === 'gone' || (outcome === 'skipped' && !routinesInFlight.has(routineId)))) {
+        settleWebhooks(db, routineId, receiptIds)
+      }
+      return outcome
     },
   })
 
@@ -788,10 +785,9 @@ export function createApp(deps: AppDeps): GatewayApp {
   function triggerDistillForThread(threadId: string, botId: string, tainted?: boolean): void {
     if (distillInFlight.has(threadId)) return
     distillInFlight.add(threadId)
-    const distillLlm = deps.llmFor?.(botId).llm ?? llm
     void distillThreadContext({
       db,
-      llm: distillLlm,
+      llm: auxiliaryLlm(botId, threadId),
       hub,
       threadId,
       defaultBotId: botId,
@@ -826,11 +822,10 @@ export function createApp(deps: AppDeps): GatewayApp {
       if (distillInFlight.has(row.thread_id)) continue
       distillInFlight.add(row.thread_id)
       const botId = row.bot_id || chiefId
-      const distillLlm = deps.llmFor?.(botId).llm ?? llm
       try {
         const r = await distillThreadContext({
           db,
-          llm: distillLlm,
+          llm: auxiliaryLlm(botId, row.thread_id),
           hub,
           threadId: row.thread_id,
           defaultBotId: botId,
@@ -850,7 +845,7 @@ export function createApp(deps: AppDeps): GatewayApp {
     return totals
   }
   /** 已落库、还没交给某个回合去回答的用户消息（按线程） */
-  const waiting = new Map<string, Set<number>>()
+  const waiting = new Map<string, { ids: Set<number>; tainted: boolean }>()
   /** 操作者发来的文件。原件在 <data>/uploads；没有数据目录就没有这项功能 */
   const uploads = dataDir
     ? createUploads({ db, dataDir, maxTotalBytes: (deps.uploadsMaxMb ?? 0) * 1024 * 1024, now: () => now().getTime() })
@@ -938,10 +933,11 @@ export function createApp(deps: AppDeps): GatewayApp {
   }
 
   /** 操作者发的一条消息落库：有字先一条文本，再每个文件一条附件消息，同一个事务里把上传挂上去；然后按顺序广播 */
-  function postFromOperator(threadId: string, text: string, files: UploadRow[]): MessageRow[] {
+  type OperatorSource = { sourceFeedId?: string; tainted: boolean }
+  function postFromOperator(threadId: string, text: string, files: UploadRow[], source?: OperatorSource): void {
     const rows = db.transaction(() => {
       const out: MessageRow[] = []
-      if (text) out.push(insertMessage(db, { threadId, sender: 'user', kind: 'text', content: text }))
+      if (text) out.push(insertMessage(db, { threadId, sender: 'user', kind: 'text', content: text, payload: source }))
       for (const file of files) {
         const message = insertMessage(db, { threadId, sender: 'user', kind: 'attachment', payload: uploads!.view(file) })
         uploads!.attach(file.id, threadId, message.id)
@@ -949,8 +945,14 @@ export function createApp(deps: AppDeps): GatewayApp {
       }
       return out
     })()
+    if (threadId.startsWith('dm:')) {
+      // A coalesced turn uses the first request's options, even if a later message brought outside data.
+      const batch = waiting.get(threadId) ?? { ids: new Set<number>(), tainted: false }
+      for (const row of rows) batch.ids.add(row.id)
+      batch.tainted ||= source?.tainted === true
+      waiting.set(threadId, batch)
+    }
     for (const row of rows) events(threadId).onMessage(row)
-    return rows
   }
 
   /** 群里的 seed 要把话引给每位成员：带了文件就说一声，只有文件没有话也别引一对空引号 */
@@ -1132,10 +1134,7 @@ export function createApp(deps: AppDeps): GatewayApp {
       ].filter(Boolean)
       const text = lines.join('\n\n')
       closeOpenQuestions(threadId)
-      const stored = postFromOperator(threadId, text, [])
-      const ids = waiting.get(threadId) ?? new Set<number>()
-      for (const row of stored) ids.add(row.id)
-      waiting.set(threadId, ids)
+      postFromOperator(threadId, text, [], { sourceFeedId: item.id, tainted: item.tainted })
       if (item.tainted) markThreadTainted(threadId)
       void startTurn(bot, threadId, text, {
         origin: 'operator',
@@ -1188,10 +1187,7 @@ export function createApp(deps: AppDeps): GatewayApp {
         instructions ? `Additional instructions: ${instructions}` : '',
       ].filter(Boolean).join('\n\n')
       closeOpenQuestions(threadId)
-      const stored = postFromOperator(threadId, text, [])
-      const ids = waiting.get(threadId) ?? new Set<number>()
-      for (const row of stored) ids.add(row.id)
-      waiting.set(threadId, ids)
+      postFromOperator(threadId, text, [], { tainted: idea.tainted })
       if (idea.tainted) markThreadTainted(threadId)
       void startTurn(bot, threadId, text, {
         origin: 'operator',
@@ -1235,10 +1231,7 @@ export function createApp(deps: AppDeps): GatewayApp {
       ].filter(Boolean)
       const text = lines.join('\n\n')
       closeOpenQuestions(threadId)
-      const stored = postFromOperator(threadId, text, [])
-      const ids = waiting.get(threadId) ?? new Set<number>()
-      for (const row of stored) ids.add(row.id)
-      waiting.set(threadId, ids)
+      postFromOperator(threadId, text, [], { tainted: hasTaintedNotes })
       if (hasTaintedNotes) markThreadTainted(threadId)
       void startTurn(bot, threadId, text, {
         origin: 'operator',
@@ -1269,10 +1262,7 @@ export function createApp(deps: AppDeps): GatewayApp {
       ].filter(Boolean)
       const text = lines.join('\n\n')
       closeOpenQuestions(threadId)
-      const stored = postFromOperator(threadId, text, [])
-      const ids = waiting.get(threadId) ?? new Set<number>()
-      for (const row of stored) ids.add(row.id)
-      waiting.set(threadId, ids)
+      postFromOperator(threadId, text, [], { tainted: hasTaintedItems })
       if (hasTaintedItems) markThreadTainted(threadId)
       void startTurn(bot, threadId, text, {
         origin: 'operator',
@@ -1321,7 +1311,7 @@ export function createApp(deps: AppDeps): GatewayApp {
         llmForThread: (threadId, threadBotId) => {
           const dmBotId = threadId.startsWith('dm:') ? threadId.slice(3) : ''
           const botId = threadBotId || dmBotId || chiefId
-          return deps.llmFor?.(botId).llm ?? llm
+          return auxiliaryLlm(botId, threadId)
         },
         isThreadBusy: isThreadBusyForWikiSync,
         isStopping: () => gatewayStopping,
@@ -1369,7 +1359,7 @@ export function createApp(deps: AppDeps): GatewayApp {
         dataDir,
         hub,
         llm,
-        llmForBot: (botId) => deps.llmFor?.(botId).llm ?? llm,
+        llmForBot: (botId, threadId) => auxiliaryLlm(botId, threadId),
         isThreadBusy: isThreadBusyForWikiSync,
         isStopping: () => gatewayStopping,
         signal: dreamingAbort.signal,
@@ -1398,7 +1388,7 @@ export function createApp(deps: AppDeps): GatewayApp {
     hub,
     env,
     ...(deps.settings ? { startedWith: deps.settings.startedWith } : {}),
-    getLlm: () => deps.llmFor?.(chiefId).llm ?? llm,
+    getLlm: () => auxiliaryLlm(chiefId),
     now,
     isStopping: () => gatewayStopping,
     ...(deps.meetings?.fetchImpl
@@ -1561,13 +1551,28 @@ export function createApp(deps: AppDeps): GatewayApp {
     return { soul: read(bot.soul_path), manual: read(join(dirname(bot.soul_path), 'AGENTS.md')) }
   }
 
-  const budgetNote = (bot: BotRow): BudgetHit | null => {
+  const budgetNote = (bot: Pick<BotRow, 'id' | 'name'>): BudgetHit | null => {
     const budget = deps.dailyTokens ?? 0
     if (!budget) return null
     const used = usageSince(db, bot.id, startOfLocalDay(now(), deps.timeZone)).total
     if (used < budget) return null
     const text = noticeText({ notice: 'budget', params: { name: bot.name, used, budget } })
     return { text, name: bot.name, used, budget }
+  }
+
+  // Only for callers outside runTurn, which already meters its own requests and compaction.
+  function auxiliaryLlm(botId: string, threadId = `dm:${botId}`): LLM {
+    const model = deps.llmFor?.(botId).llm ?? llm
+    return {
+      ...(model.isStub ? { isStub: true } : {}),
+      async chat(messages, tools, options) {
+        const hit = budgetNote(botById(botId) ?? { id: botId, name: botId })
+        if (hit) throw new Error(hit.text)
+        const turn = await model.chat(messages, tools, options)
+        if (turn.usage) recordUsage(db, { botId, threadId, usage: turn.usage, at: now().getTime() })
+        return turn
+      },
+    }
   }
   /** 设置页存的界面语言，每个回合现读（改了下一回合就换） */
   const uiLanguage = () => deps.settings ? resolveSettings(deps.settings.env, readSavedSettings(db)).values.language : ''
@@ -2247,6 +2252,7 @@ export function createApp(deps: AppDeps): GatewayApp {
         setRoutineEnabled(db, id, false)
         scheduler?.remove(id)
         webhookCoalescer.cancel(id)
+        settleWebhooks(db, id)
         return { ok: true, name: routine.name }
       },
     }
@@ -2305,7 +2311,7 @@ export function createApp(deps: AppDeps): GatewayApp {
       if (ctx.signal.aborted) {
         return { status: 'cancelled' }
       }
-      const hiddenIds = [...(waiting.get(ctx.task.threadId) ?? [])]
+      const hiddenIds = [...(waiting.get(ctx.task.threadId)?.ids ?? [])]
       const seed =
         `[background task ${ctx.task.id}] Title: ${ctx.task.title}\n\n`
         + `Instructions:\n${ctx.task.instructions}\n\n`
@@ -2353,7 +2359,7 @@ export function createApp(deps: AppDeps): GatewayApp {
     runTask: runBackgroundTask,
   })
 
-  function captureTurnWaits(threadId: string) {
+  function captureTurnWaits(threadId: string, bind: (wait: { approvalId?: number; questionId?: number }) => boolean) {
     const base = events(threadId)
     const approvalIds: number[] = []
     const questionIds: number[] = []
@@ -2361,6 +2367,7 @@ export function createApp(deps: AppDeps): GatewayApp {
       turnEvents: {
         ...base,
         onMessage: (m: MessageRow) => {
+          let wait: { approvalId?: number; questionId?: number } | undefined
           if (m.kind === 'approval_request') {
             const p = m.payload as { status?: unknown; approvalId?: unknown } | null
             if (
@@ -2369,13 +2376,22 @@ export function createApp(deps: AppDeps): GatewayApp {
               && Number.isInteger(p.approvalId)
               && p.approvalId > 0
             ) {
-              approvalIds.push(p.approvalId)
+              wait = { approvalId: p.approvalId }
             }
           } else if (m.kind === 'question') {
             const p = m.payload as { status?: unknown } | null
             if (p?.status === 'open' && Number.isInteger(m.id) && m.id > 0) {
-              questionIds.push(m.id)
+              wait = { questionId: m.id }
             }
+          }
+          if (wait) {
+            if (!bind(wait)) {
+              const retired = db.transaction(() => retireDispatchWait(db, { ...wait, messageId: m.id }, now().getTime()))()
+              if (retired) base.onMessage(retired)
+              return
+            }
+            if (wait.approvalId) approvalIds.push(wait.approvalId)
+            if (wait.questionId) questionIds.push(wait.questionId)
           }
           base.onMessage(m)
         },
@@ -2412,7 +2428,7 @@ export function createApp(deps: AppDeps): GatewayApp {
   function rebindWaitingStep(
     waitingStep: { planId: string; stepId: string },
     next: { approvalId?: number; questionId?: number; output?: string; tainted?: boolean },
-  ): void {
+  ): boolean {
     const rawOut = typeof next.output === 'string' ? next.output.replace(/\r\n?/g, '\n').trim() : ''
     const clampedOut = rawOut.length <= MAX_STEP_OUTPUT_CHARS
       ? rawOut
@@ -2420,11 +2436,12 @@ export function createApp(deps: AppDeps): GatewayApp {
     const updated = db.transaction(() => {
       const res = db.prepare(
         `UPDATE dispatch_plan_steps
-         SET waiting_approval_id = ?,
+         SET status = 'waiting_approval',
+             waiting_approval_id = ?,
              waiting_question_id = ?,
              output = CASE WHEN ? != '' THEN ? ELSE output END,
              output_tainted = CASE WHEN output_tainted = 1 OR ? = 1 THEN 1 ELSE 0 END
-         WHERE plan_id = ? AND step_id = ? AND status = 'waiting_approval'`,
+         WHERE plan_id = ? AND step_id = ? AND status IN ('running', 'waiting_approval')`,
       ).run(
         next.approvalId ?? null,
         next.questionId ?? null,
@@ -2447,11 +2464,12 @@ export function createApp(deps: AppDeps): GatewayApp {
       }
       return { view, patched }
     })()
-    if (!updated) return
+    if (!updated) return false
     if (updated.patched) {
       hub.broadcast({ type: 'message', threadId: updated.patched.thread_id, message: updated.patched })
     }
     hub.broadcast({ type: 'dispatch_plan_changed', threadId: updated.view.threadId, plan: updated.view })
+    return true
   }
 
   function pipelineWaitTurnHooks(params: {
@@ -2460,8 +2478,9 @@ export function createApp(deps: AppDeps): GatewayApp {
     questionId?: number
     fallbackOutput: string
     failureError: string
-  }): Pick<TurnOpts, 'onTurnFinished'> {
+  }): Pick<TurnOpts, 'onTurnFinished' | 'pipelineStep'> {
     return {
+      pipelineStep: params.waitingStep,
       onTurnFinished: ({ outcome, finalText, reportSummary, tainted, pendingApprovalId, openQuestionId, error }) => {
         if (outcome === 'replied') {
           if (pendingApprovalId !== null) {
@@ -2525,8 +2544,17 @@ export function createApp(deps: AppDeps): GatewayApp {
       }
       const group = groupContext(ctx.plan.threadId)
 
-      const waitCapture = captureTurnWaits(ctx.plan.threadId)
+      const fgHolder: BrowserLeaseHolder = {
+        kind: 'foreground',
+        token: randomUUID(),
+        label: `pipeline step ${ctx.step.id}`,
+      }
       let stepTainted = ctx.initialTainted
+      const waitCapture = captureTurnWaits(ctx.plan.threadId, (wait) => {
+        // The waiting turn can only finish with text. An immediate approval needs the browser.
+        browserLeases.release(bot.id, fgHolder)
+        return rebindWaitingStep({ planId: ctx.plan.id, stepId: ctx.step.id }, { ...wait, tainted: stepTainted })
+      })
       if (stepTainted) {
         markThreadTainted(ctx.plan.threadId)
       }
@@ -2540,11 +2568,6 @@ Your task: ${ctx.step.instructions}
 
 Complete your step and post a concise summary of your findings or output in this thread so downstream teammates and your operator can see it. If an outward action is needed, hold it for approval.`
 
-      const fgHolder: BrowserLeaseHolder = {
-        kind: 'foreground',
-        token: randomUUID(),
-        label: `pipeline step ${ctx.step.id}`,
-      }
       try {
         const turnDeps = await prepareTurnDeps({
           bot,
@@ -2578,7 +2601,7 @@ Complete your step and post a concise summary of your findings or output in this
           result = { status: 'cancelled' }
           return
         }
-        const hiddenIds = [...(waiting.get(ctx.plan.threadId) ?? [])]
+        const hiddenIds = [...(waiting.get(ctx.plan.threadId)?.ids ?? [])]
         const outcome = await runTurn(turnDeps, seed, waitCapture.turnEvents, {
           persistUserMessage: false,
           hiddenIds,
@@ -2658,11 +2681,18 @@ Complete your step and post a concise summary of your findings or output in this
     return result
   }
 
+  const pipelineFollowups = new Map<AbortController, string>()
   const dispatchPlans = createDispatchPlanManager({
     db,
     hub,
     now: () => now().getTime(),
     runStep: runDispatchStep,
+    onCancel: (plan) => {
+      for (const [controller, planId] of pipelineFollowups) {
+        if (planId === plan.id) controller.abort()
+      }
+      for (const step of plan.steps) publishPresence(step.botId)
+    },
   })
 
   function startTurn(bot: BotRow, threadId: string, text: string, opts: TurnOpts): Promise<void> {
@@ -2670,8 +2700,14 @@ Complete your step and post a concise summary of your findings or output in this
       markThreadTainted(threadId)
     }
     let notifiedFinished = false
-    const done = turns.run(bot.id, threadId, async (signal) => {
-      const waitingHere = [...(waiting.get(threadId) ?? [])]
+    const pipelineStep = opts.pipelineStep
+    const controller = pipelineStep ? new AbortController() : null
+    if (controller && pipelineStep) pipelineFollowups.set(controller, pipelineStep.planId)
+    const done = turns.run(bot.id, threadId, async (laneSignal) => {
+      const signal = controller ? AbortSignal.any([laneSignal, controller.signal]) : laneSignal
+      if (signal.aborted || (pipelineStep && getDispatchPlan(db, pipelineStep.planId)?.status === 'cancelled')) return
+      const batch = waiting.get(threadId)
+      const waitingHere = [...(batch?.ids ?? [])]
       let order: { pendingIds?: number[]; hiddenIds?: number[] } = { hiddenIds: waitingHere }
       if (opts.alreadyStored) {
         waiting.delete(threadId)
@@ -2684,14 +2720,18 @@ Complete your step and post a concise summary of your findings or output in this
       if (pool && opts.origin === 'operator' && !browserLeases.isHeldByBackground(bot.id)) {
         await pool.peek(bot.id)?.then((c) => c.hideWindow?.()).catch(() => {})
       }
-      opts.onStart?.()
+      if (opts.onStart?.() === false) return
       const effectiveMode: RoutineMode = opts.routineMode ?? (opts.watch ? 'watch' : 'act')
       const trigger = opts.trigger ?? 'you'
       const priority: LlmPriority =
         opts.priority ?? (opts.origin === 'operator' ? 'interactive' : opts.origin === 'routine' ? 'routine' : 'background')
       const fgHolder: BrowserLeaseHolder = { kind: 'foreground', token: randomUUID(), label: 'foreground chat' }
-      const waitCapture = opts.onTurnFinished ? captureTurnWaits(threadId) : null
-      let turnTainted = opts.tainted === true || opts.origin === 'webhook'
+      let turnTainted = opts.tainted === true || opts.origin === 'webhook' || (opts.alreadyStored === true && batch?.tainted === true)
+      const waitCapture = opts.onTurnFinished ? captureTurnWaits(threadId, (wait) => {
+        if (!pipelineStep) return true
+        browserLeases.release(bot.id, fgHolder)
+        return rebindWaitingStep(pipelineStep, { ...wait, tainted: turnTainted })
+      }) : null
       if (turnTainted) {
         markThreadTainted(threadId)
       }
@@ -2712,7 +2752,7 @@ Complete your step and post a concise summary of your findings or output in this
           ...(opts.hop !== undefined ? { hop: opts.hop } : {}),
           ...(opts.group ? { group: opts.group } : {}),
           ...(opts.roomReplyGuard ? { roomReplyGuard: opts.roomReplyGuard } : {}),
-          ...(opts.tainted ? { tainted: true } : {}),
+          ...(turnTainted ? { tainted: true } : {}),
           onTainted: () => {
             turnTainted = true
             try {
@@ -2788,9 +2828,10 @@ Complete your step and post a concise summary of your findings or output in this
           }
         }
       }
-    }, opts.coalesce ? { coalesceKey: `stored:${threadId}` } : undefined)
+    }, opts.coalesce ? { coalesceKey: `stored:${threadId}` } : { onCancelQueued: opts.onCancelQueued })
     if (!opts.onTurnFinished) return done
     return done.finally(() => {
+      if (controller) pipelineFollowups.delete(controller)
       if (notifiedFinished) return
       notifiedFinished = true
       try {
@@ -2849,7 +2890,8 @@ Complete your step and post a concise summary of your findings or output in this
    * 群里一轮：成员各报各的摊子、彼此不用等，所以并行；Chief 要看完所有人的话再发分派表，所以最后。
    * 同一个群的两轮排队进行，不会互相插话。
    */
-  function startGroupRound(threadId: string, title: string, text: string, mentions: string[] = []): Promise<void> {
+  function startGroupRound(threadId: string, title: string, text: string, mentions: string[], sourceTainted = false): Promise<void> {
+    if (sourceTainted) markThreadTainted(threadId)
     return rounds.run(threadId, threadId, async (signal) => {
       const members = threadMembers(db, threadId)
         .map((id) => botById(id))
@@ -2857,7 +2899,7 @@ Complete your step and post a concise summary of your findings or output in this
       const baseGroup = { title, members: members.map((b) => b.name) }
       const requiredGroup = { ...baseGroup, canPass: false }
       const optionalGroup = { ...baseGroup, canPass: true }
-      let roundTainted = false
+      let roundTainted = sourceTainted
       const makeRequiredOpts = (withTaintCallback: boolean): TurnOpts => ({
         origin: 'operator',
         persistUserMessage: false,
@@ -2865,7 +2907,7 @@ Complete your step and post a concise summary of your findings or output in this
         trigger: 'group',
         roomReplyGuard: { mode: 'required' },
         ...(withTaintCallback ? { onTainted: () => { roundTainted = true } } : {}),
-        ...(!withTaintCallback && roundTainted ? { tainted: true } : {}),
+        ...(roundTainted ? { tainted: true } : {}),
       })
       if (mentions.length) {
         // 点了名：只叫被点到的人；Chief 只有自己也被点到才收尾，而且得有别人先答过才发分派表
@@ -2901,6 +2943,7 @@ Complete your step and post a concise summary of your findings or output in this
               persistUserMessage: false,
               group: optionalGroup,
               trigger: 'group',
+              ...(sourceTainted ? { tainted: true } : {}),
               roomReplyGuard: {
                 mode: 'optional',
                 onPass: () => {
@@ -3617,6 +3660,8 @@ Complete your step and post a concise summary of your findings or output in this
           outcome: 'failed',
           error: 'Approval discarded by operator.',
         })
+        publishPresence(approval.bot_id)
+        return 'ok'
       }
     }
 
@@ -3668,6 +3713,7 @@ Complete your step and post a concise summary of your findings or output in this
           recordApprovalExecution(db, approval.id, 'failed', failDetail)
           patchChip({ executionStatus: 'failed', executionDetail: failDetail })
           postNotice({ notice: 'connector_execution', params: { status: 'failed', action: approval.action, detail: failDetail } })
+          failWaitingStep(failDetail)
           publishPresence(approval.bot_id)
           return 'ok'
         }
@@ -3676,6 +3722,7 @@ Complete your step and post a concise summary of your findings or output in this
           recordApprovalExecution(db, approval.id, 'failed', failDetail)
           patchChip({ executionStatus: 'failed', executionDetail: failDetail })
           postNotice({ notice: 'connector_execution', params: { status: 'failed', action: approval.action, detail: failDetail } })
+          failWaitingStep(failDetail)
           publishPresence(approval.bot_id)
           return 'ok'
         }
@@ -3715,9 +3762,22 @@ Complete your step and post a concise summary of your findings or output in this
               bot,
               approval.thread_id,
               `Your operator approved #${approval.id} (${approval.action}) and the gateway executed ${VAULT_FILL_TOOL_NAME}: ${execRes.summary}`,
-              { origin: 'operator', persistUserMessage: false, prewarm: false, trigger: 'approval' },
+              {
+                origin: waitingStep ? 'relay' : 'operator', persistUserMessage: false, prewarm: false, trigger: 'approval',
+                ...(group ? { group } : {}),
+                ...(waitingStep ? {
+                  isPipelineStep: true, tainted: waitingStepTainted,
+                  ...pipelineWaitTurnHooks({
+                    waitingStep, approvalId: approval.id, fallbackOutput: execRes.summary,
+                    failureError: 'Follow-up after approval did not complete.',
+                  }),
+                } : {}),
+              },
             )
           } else {
+            if (waitingStep) dispatchPlans.resumeStepAfterWait({
+              approvalId: approval.id, outcome: 'completed', output: execRes.summary, tainted: waitingStepTainted,
+            })
             publishPresence(approval.bot_id)
           }
           return 'ok'
@@ -3735,6 +3795,7 @@ Complete your step and post a concise summary of your findings or output in this
           at: execAt,
         })
         postNotice({ notice: 'connector_execution', params: { status: 'failed', action: approval.action, detail: execRes.error } })
+        failWaitingStep(execRes.error)
         publishPresence(approval.bot_id)
         return 'ok'
       }
@@ -4622,7 +4683,7 @@ Complete your step and post a concise summary of your findings or output in this
    */
   async function runRoutine(
     routine: RoutineRow,
-    opts: { force?: boolean; payload?: string } = {},
+    opts: { force?: boolean; payload?: string; receiptIds?: number[] } = {},
   ): Promise<'ran' | 'skipped' | 'busy' | 'gone'> {
     const fresh = getRoutine(db, routine.id)
     if (!fresh || (!fresh.enabled && !opts.force)) return 'gone'
@@ -4640,10 +4701,19 @@ Complete your step and post a concise summary of your findings or output in this
       const payload = opts.payload
       const postPayload = () => {
         if (payload === undefined) return
-        const chip = insertMessage(db, {
-          threadId, sender: 'webhook', kind: 'webhook', payload: { routineId: fresh.id, name: fresh.name, body: payload },
-          createdAt: now().getTime(),
-        })
+        const chip = db.transaction(() => {
+          let body = payload
+          if (opts.receiptIds) {
+            const claimed = settleWebhooks(db, fresh.id, opts.receiptIds)
+            if (claimed.length === 0) return null
+            body = formatCoalescedBatch(claimed)
+          }
+          return insertMessage(db, {
+            threadId, sender: 'webhook', kind: 'webhook', payload: { routineId: fresh.id, name: fresh.name, body },
+            createdAt: now().getTime(),
+          })
+        }).immediate()
+        if (!chip) return false
         hub.broadcast({ type: 'message', threadId, message: chip })
       }
       if (fresh.workflow_id) {
@@ -4746,6 +4816,9 @@ Complete your step and post a concise summary of your findings or output in this
           origin: 'webhook',
           priority: opts.force ? 'interactive' : 'background',
           onStart: postPayload,
+          onCancelQueued: () => {
+            if (opts.receiptIds) settleWebhooks(db, fresh.id, opts.receiptIds)
+          },
           persistUserMessage: false,
           prewarm: true,
           trigger: 'webhook',
@@ -4846,7 +4919,7 @@ Complete your step and post a concise summary of your findings or output in this
     if (gatewayStopping) {
       return c.json({ error: 'gateway is shutting down', code: 'profile_suggest_failed' }, 503)
     }
-    const suggestLlm = deps.llmFor?.(chiefId).llm ?? llm
+    const suggestLlm = auxiliaryLlm(chiefId)
     if (suggestLlm.isStub === true) {
       return c.json(
         {
@@ -5301,7 +5374,7 @@ Complete your step and post a concise summary of your findings or output in this
     trigger: ActionTrigger
     rulesAllowed: boolean
     routineId?: number
-    onStart?: () => void
+    onStart?: () => boolean | void
   }): { ok: true; runId: string } | { ok: false; reason: 'busy' | 'start_failed' }
     | { ok: false; reason: 'browser_in_use'; taskId: string; title: string } {
     if (workflowRuns.has(input.botId)) return { ok: false, reason: 'busy' }
@@ -5337,7 +5410,10 @@ Complete your step and post a concise summary of your findings or output in this
         released: false,
       }
       workflowRuns.set(input.botId, active)
-      input.onStart?.()
+      if (input.onStart?.() === false) {
+        releaseWorkflowRun(active, true)
+        return { ok: false, reason: 'start_failed' }
+      }
       if (input.routineId !== undefined) active.routineId = input.routineId
     } catch {
       if (active) releaseWorkflowRun(active, true)
@@ -5717,47 +5793,44 @@ Complete your step and post a concise summary of your findings or output in this
     // 同一次投递（GitHub 的重投、或者被人截下来重放）只算一次。投递编号和签名都记：签名盖住的是请求体，
     // 截下来再发一遍、哪怕换个编号头，签名还是同一个。
     const delivery = c.req.header('x-github-delivery')
-    const marks = [...(delivery ? [`delivery:${delivery}`] : []), ...(signature ? [`sig:${signature.trim().toLowerCase()}`] : [])]
-    const seenBefore = deliveries.get(routine.id) ?? []
-    if (marks.some((m) => seenBefore.includes(m))) return c.json({ ok: true, duplicate: true })
+    const marks = webhookMarks(delivery, signature)
+    if (seenWebhook(db, routine.id, marks)) return c.json({ ok: true, duplicate: true })
+    if (gatewayStopping) return c.json({ error: 'gateway is shutting down' }, 503)
     if (!routine.enabled) return c.json({ error: 'this routine is paused' }, 409)
     if (pacingCfg.webhookCoalesceMs <= 0 && routinesInFlight.has(routine.id)) {
       return c.json({ error: 'still running the last call; try again later' }, 409)
     }
     const raw = bytes.toString('utf8')
     const formattedPayload = describeWebhookBody(raw, c.req.header('content-type'))
-    const workflowStart = pacingCfg.webhookCoalesceMs <= 0 && routine.workflow_id
-      ? await runRoutine(routine, { payload: formattedPayload })
-      : null
-    if (workflowStart === 'busy') return c.json({ error: 'the teammate is busy; retry this delivery' }, 409)
-    if (workflowStart !== null && workflowStart !== 'ran') {
-      return c.json({ error: 'the saved workflow could not be started' }, 409)
-    }
-    if (pacingCfg.webhookCoalesceMs > 0) {
-      const enqueued = webhookCoalescer.enqueue(routine.id, formattedPayload)
+    const receipt = acceptWebhook(db, routine.id, marks, formattedPayload, now().getTime())
+    if (receipt === null) return c.json({ ok: true, duplicate: true })
+    const coalesced = pacingCfg.webhookCoalesceMs > 0
+    if (coalesced) {
+      const enqueued = webhookCoalescer.enqueue(routine.id, formattedPayload, receipt)
       if (!enqueued.ok) {
+        rejectWebhook(db, receipt)
         return c.json(
           { error: 'Too many queued webhook events for this routine', code: 'webhook_queue_full' },
           429,
         )
       }
-      for (const mark of marks) rememberDelivery(routine.id, mark)
-      recordAction(db, {
-        botId: routine.bot_id, threadId: `dm:${routine.bot_id}`, trigger: 'webhook', tool: 'webhook', at: now().getTime(),
-        summary: `routine #${routine.id} "${routine.name}" called${signature ? ` by GitHub${event ? ` (${event})` : ''}` : ''} `
-          + `(${raw.length.toLocaleString('en-US')} characters)`,
+    } else if (routine.workflow_id) {
+      const outcome = await runRoutine(routine, { payload: formattedPayload, receiptIds: [receipt] })
+      if (outcome !== 'ran') {
+        rejectWebhook(db, receipt)
+        return c.json({ error: outcome === 'busy' ? 'the teammate is busy; retry this delivery' : 'the saved workflow could not be started' }, 409)
+      }
+    } else {
+      void runRoutine(routine, { payload: formattedPayload, receiptIds: [receipt] }).then((outcome) => {
+        if (outcome !== 'ran' && db.open && !gatewayStopping) settleWebhooks(db, routine.id, [receipt])
       })
-      return c.json({ ok: true, coalesced: true }, 202)
     }
-    // 只记真正接下来的投递：被 409 挡回去的那次，GitHub 之后重投时还得算数
-    for (const mark of marks) rememberDelivery(routine.id, mark)
     recordAction(db, {
       botId: routine.bot_id, threadId: `dm:${routine.bot_id}`, trigger: 'webhook', tool: 'webhook', at: now().getTime(),
       summary: `routine #${routine.id} "${routine.name}" called${signature ? ` by GitHub${event ? ` (${event})` : ''}` : ''} `
         + `(${raw.length.toLocaleString('en-US')} characters)`,
     })
-    if (workflowStart === null) void runRoutine(routine, { payload: formattedPayload })
-    return c.json({ ok: true }, 202)
+    return c.json({ ok: true, ...(coalesced ? { coalesced: true } : {}) }, 202)
   })
 
   app.post('/api/bots', async (c) => {
@@ -5807,6 +5880,7 @@ Complete your step and post a concise summary of your findings or output in this
       else {
         scheduler?.remove(id)
         webhookCoalescer.cancel(id)
+        settleWebhooks(db, id)
       }
     }
     if (nextGoalId !== undefined) {
@@ -5824,7 +5898,6 @@ Complete your step and post a concise summary of your findings or output in this
     if (!existing || !deleteRoutine(db, id)) return c.json({ error: 'unknown routine' }, 404)
     scheduler?.remove(id)
     webhookCoalescer.cancel(id)
-    deliveries.delete(id)
     if (existing.goal_id) hub.broadcast({ type: 'goals_changed' })
     return c.json({ ok: true })
   })
@@ -6035,8 +6108,20 @@ Complete your step and post a concise summary of your findings or output in this
 
   app.post('/api/threads/:threadId/messages', async (c) => {
     const threadId = c.req.param('threadId')
-    const body = (await c.req.json().catch(() => null)) as { text?: unknown; mentions?: unknown; attachments?: unknown } | null
+    const body = (await c.req.json().catch(() => null)) as {
+      text?: unknown; mentions?: unknown; attachments?: unknown; sourceFeedId?: unknown
+    } | null
     const text = typeof body?.text === 'string' ? body.text.trim() : ''
+    let source: OperatorSource | undefined
+    if (body?.sourceFeedId !== undefined) {
+      if (typeof body.sourceFeedId !== 'string' || !isFeedItemId(body.sourceFeedId)) {
+        return c.json({ error: 'invalid feed item id' }, 400)
+      }
+      const item = getFeedItem(db, body.sourceFeedId)
+      if (!item) return c.json({ error: 'unknown feed item' }, 404)
+      if (!text) return c.json({ error: 'text required for feed follow-up' }, 400)
+      source = { sourceFeedId: item.id, tainted: item.tainted }
+    }
     const wanted = Array.isArray(body?.attachments) && body.attachments.length === 0 ? undefined : body?.attachments
     if (wanted !== undefined && wanted !== null && !uploads) return c.json({ error: 'uploads need a data folder' }, 503)
     const claimed = uploads ? uploads.claim(wanted) : { ok: true as const, uploads: [] as UploadRow[] }
@@ -6052,8 +6137,8 @@ Complete your step and post a concise summary of your findings or output in this
       const mentions = resolveMentions(body?.mentions, text, threadMembers(db, threadId))
       if (!mentions.ok) return c.json({ error: mentions.error, code: mentions.code, ...(mentions.params ? { params: mentions.params } : {}) }, 400)
       closeOpenQuestions(threadId)
-      postFromOperator(threadId, text, files)
-      void startGroupRound(threadId, group.title, askedWith(text, files), mentions.ids)
+      postFromOperator(threadId, text, files, source)
+      void startGroupRound(threadId, group.title, askedWith(text, files), mentions.ids, source?.tainted)
       return c.json({ ok: true, ...(mentions.ids.length ? { mentions: mentions.ids } : {}), ...sent }, 202)
     }
     const dmMentions = resolveMentions(body?.mentions, text, [])
@@ -6063,8 +6148,8 @@ Complete your step and post a concise summary of your findings or output in this
     const bot = botById(threadId.slice(3))
     if (!bot) return c.json({ error: 'unknown thread' }, 404)
 
-    // 一个光秃秃的 👍 就是放行，不该变成一条闲聊；带着文件的 👍 是在说那个文件
-    if (!files.length && isThumbsUp(text)) {
+    // 只有单独发来的 👍 才是放行。带着文件或跟进动态时，它是消息正文。
+    if (!source && !files.length && isThumbsUp(text)) {
       const pending = latestPendingApproval(db, threadId)
       if (pending) {
         const outcome = await settleApproval(pending.id, 'approve')
@@ -6075,13 +6160,23 @@ Complete your step and post a concise summary of your findings or output in this
 
     // 先落库并广播：bot 正忙（比如在跑 routine）时，人也要立刻看到自己发出去的话
     closeOpenQuestions(threadId)
-    const stored = postFromOperator(threadId, text, files)
-    const ids = waiting.get(threadId) ?? new Set<number>()
-    for (const row of stored) ids.add(row.id) // 文字和文件一起等同一个回合
-    waiting.set(threadId, ids)
-    void startTurn(bot, threadId, text, { origin: 'operator', alreadyStored: true, prewarm: true, coalesce: true }) // 202 立刻返回，产出走 WS
+    postFromOperator(threadId, text, files, source)
+    void startTurn(bot, threadId, text, {
+      origin: 'operator', alreadyStored: true, prewarm: true, coalesce: true,
+      ...(source?.tainted ? { tainted: true } : {}),
+    }) // 202 立刻返回，产出走 WS
     return c.json({ ok: true, ...sent }, 202)
   })
+
+  // Restore only unstarted work, preserving the original coalescing deadline.
+  for (const row of pendingWebhooks(db)) {
+    if (!getRoutine(db, row.routine_id)?.enabled) {
+      settleWebhooks(db, row.routine_id)
+      continue
+    }
+    const delay = Math.max(0, Math.min(pacingCfg.webhookCoalesceMs, row.received_at + pacingCfg.webhookCoalesceMs - now().getTime()))
+    webhookCoalescer.enqueue(row.routine_id, row.payload, row.id, delay)
+  }
 
   return {
     app,

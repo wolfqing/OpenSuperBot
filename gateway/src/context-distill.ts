@@ -1,4 +1,4 @@
-import type { BotRow, Db, MessageRow } from './db.js'
+import { hasOutsideData, type BotRow, type Db, type MessageRow } from './db.js'
 import {
   createIdea,
   createTodo,
@@ -192,6 +192,7 @@ Strict rules:
         { role: 'user', content: `${existingSummary}\n\nRecent conversation:\n${transcript}` },
       ],
       [],
+      { priority: 'low' },
     )
     reply = res.content
   } catch {
@@ -203,7 +204,7 @@ Strict rules:
   if (!parsed) return EMPTY_RESULT
 
   const at = now()
-  const tainted = deps.tainted === true
+  const tainted = deps.tainted === true || chronological.some(hasOutsideData)
   const result: DistillResult = { ...EMPTY_RESULT }
 
   const ideaNorms = new Set(existingIdeas.map((i) => normalizeDedupeText(i.title)).filter(Boolean))
@@ -255,7 +256,7 @@ Strict rules:
     }
   }
 
-  if (Array.isArray(parsed.completeTodos)) {
+  if (!tainted && Array.isArray(parsed.completeTodos)) {
     const openIds = new Set(existingTodos.filter((t) => t.status === 'open').map((t) => t.id))
     for (const rawId of parsed.completeTodos.slice(0, 5)) {
       const id = typeof rawId === 'string' ? rawId.trim() : ''
@@ -306,7 +307,7 @@ Strict rules:
       if (!activeGoalIds.has(goalId)) continue
       const note = typeof raw.note === 'string' ? raw.note.trim().slice(0, 600) : ''
       let touched = false
-      if (Array.isArray(raw.completeMilestones)) {
+      if (!tainted && Array.isArray(raw.completeMilestones)) {
         const openMsIds = new Set(listMilestones(db, goalId).filter((m) => m.status === 'open').map((m) => m.id))
         for (const msRaw of raw.completeMilestones.slice(0, 5)) {
           const msId = typeof msRaw === 'string' ? msRaw.trim() : ''

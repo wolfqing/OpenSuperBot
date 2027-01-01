@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto'
 import { blockText, canRemember, itemsOf, rememberReason, type ApprovalRow } from '../approvals.js'
-import type { Db } from '../db.js'
+import { OPEN_LOGIN_SQL, type Db } from '../db.js'
 import { describeCron } from '../routines.js'
 import {
   FEED_ITEM_KINDS,
@@ -12,6 +12,7 @@ import {
   type FeedItemRow,
   type FeedItemStatus,
   type FeedTopicRow,
+  type WorkCard,
   type IdeaRow,
   type IdeaStatus,
   type NeedsYouItem,
@@ -236,6 +237,29 @@ function fallbackApprovalPayload(a: ApprovalRow): Record<string, unknown> {
  * 2) 未答问题卡片；
  * 3) 每个同事/对话最近一条尚未由你开口回应的登录接管请求。
  */
+/** Reuse the same cards as the conversation, including the latest progress and result. */
+export function listWorkCards(db: Db): WorkCard[] {
+  const rows = db.prepare(`
+    WITH work AS (
+      SELECT message_id, status, finished_at FROM background_tasks
+      UNION ALL
+      SELECT message_id, status, finished_at FROM dispatch_plans
+    ), recent AS (
+      SELECT message_id FROM work WHERE status IN ('completed', 'failed')
+      ORDER BY finished_at DESC, message_id DESC LIMIT 12
+    )
+    SELECT id, thread_id, sender, kind, payload FROM messages
+    WHERE id IN (
+      SELECT message_id FROM work WHERE status IN ('draft', 'queued', 'running', 'paused')
+      UNION ALL SELECT message_id FROM recent
+    ) AND kind IN ('dispatch_plan', 'background_task') AND payload IS NOT NULL
+    ORDER BY id DESC
+  `).all() as Array<{ id: number; thread_id: string; sender: string; kind: WorkCard['kind']; payload: string }>
+  return rows.map((r) => ({
+    messageId: r.id, threadId: r.thread_id, botId: r.sender, kind: r.kind, payload: JSON.parse(r.payload),
+  } as WorkCard))
+}
+
 export function listNeedsYou(db: Db): NeedsYouItem[] {
   const out: NeedsYouItem[] = []
 
@@ -315,15 +339,7 @@ export function listNeedsYou(db: Db): NeedsYouItem[] {
        FROM messages lr
        LEFT JOIN bots b ON b.id = lr.sender
        LEFT JOIN threads t ON t.id = lr.thread_id
-       WHERE lr.kind = 'login_request'
-         AND lr.id = (
-           SELECT MAX(lr2.id) FROM messages lr2
-           WHERE lr2.thread_id = lr.thread_id AND lr2.sender = lr.sender AND lr2.kind = 'login_request'
-         )
-         AND NOT EXISTS (
-           SELECT 1 FROM messages u
-           WHERE u.thread_id = lr.thread_id AND u.sender = 'user' AND u.id > lr.id
-         )
+       WHERE ${OPEN_LOGIN_SQL}
        ORDER BY lr.created_at DESC, lr.id DESC`,
     )
     .all() as Array<{

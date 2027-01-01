@@ -23,6 +23,7 @@ import {
   listFeedTopics,
   listIdeas,
   listNeedsYou,
+  listWorkCards,
   listTodos,
   markAllFeedRead,
   unreadFeedCount,
@@ -82,6 +83,7 @@ export function mountFeed(app: Hono, deps: FeedApiDeps): { snapshot: () => FeedS
 
   const snapshot = (opts?: { status?: FeedItemStatus | 'active'; kind?: FeedItemKind; botId?: string; topicId?: string; includeArchivedIdeas?: boolean }): FeedSnapshot => ({
     needsYou: listNeedsYou(db),
+    work: listWorkCards(db),
     items: listFeedItems(db, {
       status: opts?.status ?? 'active',
       ...(opts?.kind ? { kind: opts.kind } : {}),

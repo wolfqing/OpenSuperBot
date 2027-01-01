@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, relative } from 'node:path'
@@ -359,6 +359,154 @@ async function createPlanViaChief(
   expect(created).toBeDefined()
   return created!
 }
+
+async function startReviewStep(setup = setupGateway()) {
+  const { gw, gated } = setup
+  const plan = await createPlanViaChief(gw, gated, {
+    title: 'Review a draft',
+    steps: [
+      { id: 's1', botId: scout.id, title: 'Draft', instructions: 'Ask for review.' },
+      { id: 's2', botId: keeper.id, title: 'Log', instructions: 'Summarize.', dependsOn: ['s1'] },
+    ],
+  })
+  expect((await gw.app.request(`/api/dispatch-plans/${plan.id}/start`, { method: 'POST' })).status).toBe(200)
+  await vi.waitFor(() => expect(gated.byBot(scout.id)).toHaveLength(1))
+  return { ...setup, plan }
+}
+
+async function pendingStep(question = false) {
+  const { gw, db, gated, plan } = await startReviewStep()
+  gated.byBot(scout.id)[0]!.release(question
+    ? toolTurn('ask', 'ask_operator', { question: 'Which tier?', options: ['Basic', 'Pro'] })
+    : toolTurn('hold', 'hold_for_approval', { action: 'Review draft', detail: 'Summary', kind: 'other' }))
+  await vi.waitFor(() => expect(gated.byBot(scout.id)).toHaveLength(2))
+  const chip = listMessages(db, GROUP_ID).find((m) => m.kind === (question ? 'question' : 'approval_request'))!
+  const path = question ? `/api/questions/${chip.id}` : `/api/approvals/${(chip.payload as { approvalId: number }).approvalId}`
+  const finish = () => gated.byBot(scout.id)[1]!.release(textTurn('Waiting for review.'))
+  return { gw, db, gated, path, chip, plan, finish }
+}
+
+describe('pipeline decisions while the original turn is still finishing', () => {
+  it('never starts a new turn or downstream work after an early discard', async () => {
+    const { gw, db, gated, path, plan, finish } = await pendingStep()
+    expect((await gw.app.request(path, jsonPost({ decision: 'discard' }))).status).toBe(202)
+    finish()
+    await vi.waitFor(() => expect(getDispatchPlan(db, plan.id)?.steps.map((s) => s.status)).toEqual(['failed', 'skipped']))
+    await waitForAllIdle(gw)
+    expect(gated.byBot(scout.id)).toHaveLength(2)
+    expect(gated.byBot(keeper.id)).toHaveLength(0)
+  })
+
+  it('releases the waiting step’s browser before the operator approves its guarded click', async () => {
+    const { gw, db, gated, plan, computersByBot } = await startReviewStep()
+    gated.byBot(scout.id)[0]!.release(toolTurn('click', 'browser_click', { target: 'Pay now' }))
+    await vi.waitFor(() => expect(gated.byBot(scout.id)).toHaveLength(2))
+    const id = getDispatchPlan(db, plan.id)!.steps[0]!.waitingApprovalId
+    expect(id).toBeTypeOf('number')
+    expect((await gw.app.request(`/api/approvals/${id}`, jsonPost({ decision: 'approve' }))).status).toBe(202)
+    expect(computersByBot.get(scout.id)!.calls.filter((c) => c === 'click:Pay now')).toHaveLength(1)
+    gated.byBot(scout.id)[1]!.release(textTurn('Waiting for approval.'))
+    await vi.waitFor(() => expect(gated.byBot(scout.id)).toHaveLength(3))
+    gated.byBot(scout.id)[2]!.release(textTurn('Click executed.'))
+    await vi.waitFor(() => expect(gated.byBot(keeper.id)).toHaveLength(1))
+    gated.byBot(keeper.id)[0]!.release(textTurn('Logged.'))
+    await waitForAllIdle(gw)
+    expect(getDispatchPlan(db, plan.id)?.status).toBe('completed')
+  })
+
+  it('retires a guardrail card created after cancellation while reading the page origin', async () => {
+    const { gw, db, gated, plan, pool, events } = await startReviewStep()
+    const computer = await pool.get(scout.id)
+    const origin = deferred<string>()
+    const lookup = vi.spyOn(computer, 'currentUrl').mockReturnValueOnce(origin.promise)
+    gated.byBot(scout.id)[0]!.release(toolTurn('click', 'browser_click', { target: 'Pay now' }))
+    await vi.waitFor(() => expect(lookup).toHaveBeenCalled())
+    expect((await gw.app.request(`/api/dispatch-plans/${plan.id}/cancel`, { method: 'POST' })).status).toBe(200)
+    origin.resolve('https://example.com/')
+    await waitForAllIdle(gw)
+    const card = listMessages(db, GROUP_ID).find((m) => m.kind === 'approval_request')!
+    expect(card.payload).toMatchObject({ status: 'discarded' })
+    expect(events.filter((e) => e.type === 'message' && e.message.id === card.id)).toEqual([
+      expect.objectContaining({ message: card }),
+    ])
+    const id = (card.payload as { approvalId: number }).approvalId
+    expect((await gw.app.request(`/api/approvals/${id}`, jsonPost({ decision: 'approve' }))).status).toBe(409)
+    expect((await getSummary(gw)).waiting).toBe(0)
+    expect(gated.byBot(scout.id)).toHaveLength(1)
+  })
+
+  it('fails the waiting step if the origin changed before approving a vault fill', async () => {
+    const setup = setupGateway()
+    const res = await setup.gw.app.request('/api/vault', jsonPost({
+      name: 'Test login', slug: 'test_login', kind: 'login', allowedDomains: ['example.com', 'other.example.com'],
+      approvalMode: 'always', fields: [{ key: 'password', kind: 'secret' }],
+      values: { password: randomUUID() }, botIds: [scout.id],
+    }))
+    expect(res.ok).toBe(true)
+    const { gw, db, gated, plan, computersByBot } = await startReviewStep(setup)
+    gated.byBot(scout.id)[0]!.release(toolTurn('fill', 'browser_fill_secret', {
+      item_id: 'test_login', field: 'password', target: '#pw',
+    }))
+    await vi.waitFor(() => expect(gated.byBot(scout.id)).toHaveLength(2))
+    gated.byBot(scout.id)[1]!.release(textTurn('Waiting for approval.'))
+    await vi.waitFor(() => expect(getDispatchPlan(db, plan.id)?.status).toBe('paused'))
+    const id = getDispatchPlan(db, plan.id)!.steps[0]!.waitingApprovalId
+    const computer = computersByBot.get(scout.id)!
+    await computer.goto('https://other.example.com/')
+    expect((await gw.app.request(`/api/approvals/${id}`, jsonPost({ decision: 'approve' }))).status).toBe(202)
+    expect(computer.calls).not.toContain('fillSecret:#pw')
+    expect(getDispatchPlan(db, plan.id)?.steps).toMatchObject([
+      { status: 'failed', waitingApprovalId: null, error: expect.stringContaining('navigated away') },
+      { status: 'skipped' },
+    ])
+    expect(gated.byBot(keeper.id)).toHaveLength(0)
+  })
+
+  it('keeps early approval and a subsequent early answer in the restricted pipeline lane', async () => {
+    const { gw, db, gated, path, plan, finish } = await pendingStep()
+    expect((await gw.app.request(path, jsonPost({ decision: 'approve' }))).status).toBe(202)
+    finish()
+    await vi.waitFor(() => expect(gated.byBot(scout.id)).toHaveLength(3))
+    const follow = gated.byBot(scout.id)[2]!
+    expect(follow.toolNames).not.toContain('save_memory')
+    follow.release(toolTurn('more', 'ask_operator', { question: 'Which tier?', options: ['Basic', 'Pro'] }))
+    await vi.waitFor(() => expect(gated.byBot(scout.id)).toHaveLength(4))
+    const q = listMessages(db, GROUP_ID).find((m) => m.kind === 'question')!
+    expect((await gw.app.request(`/api/questions/${q.id}`, jsonPost({ choices: ['Pro'] }))).status).toBe(202)
+    gated.byBot(scout.id)[3]!.release(textTurn('Waiting for tier.'))
+    await vi.waitFor(() => expect(gated.byBot(scout.id)).toHaveLength(5))
+    expect(gated.byBot(keeper.id)).toHaveLength(0)
+    gated.byBot(scout.id)[4]!.release(textTurn('Reviewed Pro.'))
+    await vi.waitFor(() => expect(gated.byBot(keeper.id)).toHaveLength(1))
+    expect(getDispatchPlan(db, plan.id)?.steps[0]?.output).toBe('Reviewed Pro.')
+    gated.byBot(keeper.id)[0]!.release(textTurn('Logged.'))
+    await waitForAllIdle(gw)
+  })
+
+  it.each([true, false])('retires only the cancelled wait (question=%s)', async (question) => {
+    const { gw, db, gated, path, chip, plan, finish } = await pendingStep(question)
+    const snapshot = async () => (await (await gw.app.request('/api/feed')).json()) as {
+      work: Array<{ payload: DispatchPlanPayload }>; needsYou: unknown[]
+    }
+    expect((await snapshot()).work).toContainEqual(expect.objectContaining({
+      kind: 'dispatch_plan',
+      payload: expect.objectContaining({ planId: plan.id, steps: expect.arrayContaining([expect.objectContaining({ status: 'waiting_approval' })]) }),
+    }))
+    if (!question) {
+      finish()
+      await vi.waitFor(() => expect(getDispatchPlan(db, plan.id)?.status).toBe('paused'))
+    }
+    expect((await gw.app.request(`/api/dispatch-plans/${plan.id}/cancel`, { method: 'POST' })).status).toBe(200)
+    const decision = question ? { choices: ['Basic'] } : { decision: 'approve' }
+    expect((await gw.app.request(path, jsonPost(decision))).status).toBe(409)
+    expect(getMessage(db, chip.id)?.payload).toMatchObject({ status: question ? 'skipped' : 'discarded' })
+    expect((await getSummary(gw)).waiting).toBe(0)
+    expect(await snapshot()).toMatchObject({ work: [], needsYou: [] })
+    await waitForAllIdle(gw)
+    expect(gated.byBot(scout.id)).toHaveLength(2)
+    expect(gated.byBot(keeper.id)).toHaveLength(0)
+  })
+})
 
 describe('Phase 8 team.md charter & DAG dispatch pipeline end-to-end', () => {
   it('manages group team.md via REST API, stores outside bot workspaces, broadcasts changes, injects into speakers & Chief, and omits after clearing', async () => {
@@ -1074,11 +1222,8 @@ describe('Phase 8 team.md charter & DAG dispatch pipeline end-to-end', () => {
       status: 'skipped',
     })
 
-    // Release Scout's one-line discard acknowledgement turn and confirm s2 was NEVER invoked
-    await vi.waitFor(() => expect(gated.byBot(scout.id)).toHaveLength(scoutCallsBeforeB + 3))
-    gated.byBot(scout.id)[scoutCallsBeforeB + 2]!.release(textTurn('Understood — discarded the public post.'))
     await waitForAllIdle(gw)
-
+    expect(gated.byBot(scout.id)).toHaveLength(scoutCallsBeforeB + 2)
     expect(gated.byBot(keeper.id)).toHaveLength(keeperCallsBeforeB)
 
     // --- Plan C: Question branch -> ask_operator pauses at waiting_approval -> POST /api/questions/:id resumes -> s2 completes ---
