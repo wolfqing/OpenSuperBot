@@ -118,6 +118,7 @@ import { readBodyUpTo } from './body.js'
 import { mountConnections } from './connections-api.js'
 import { mountChannels } from './channels/api.js'
 import { createImessageAdapter } from './channels/imessage.js'
+import { createWhatsappAdapter } from './channels/whatsapp-baileys.js'
 import { createChannelManager, isFrozenChannelExecution, type ChannelManager } from './channels/manager.js'
 import {
   listBotChannelGrants,
@@ -632,9 +633,13 @@ export function createApp(deps: AppDeps): GatewayApp {
   const channelManager = deps.channelManager ?? createChannelManager({
     db,
     hub,
+    whatsappAvailable: Boolean(dataDir),
     platform: channelPlatform,
     now: () => now().getTime(),
     createAdapter: (account) => {
+      if (dataDir && account.kind === 'whatsapp' && account.driver === 'baileys') {
+        return createWhatsappAdapter({ db, channelId: account.id, dataDir })
+      }
       if (account.kind === 'imessage' && account.driver === 'macos_local') {
         return createImessageAdapter({
           db,

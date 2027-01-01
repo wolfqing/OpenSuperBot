@@ -175,6 +175,12 @@ Every line below is implemented and covered by tests — nothing here is a roadm
 
 **Connectors & MCP**
 
+- **WhatsApp and iMessage.** Open **Connectors → Channels**. For WhatsApp, choose **Link WhatsApp** and scan
+  the QR code from **Linked devices** on your phone. Add a contact with their international phone number, then
+  grant a teammate read or read-and-send access. Only known one-to-one chats support sending. Review each draft
+  on its approval card. WhatsApp uses an unofficial client and may restrict your account. iMessage requires macOS.
+  See [channel privacy and sign-out](docs/security.md#local-messaging-channels).
+
 - **Native Polery Docs connector (`polery`).** Connect Polery Docs directly from **Connectors → Apps** via first-party
   OAuth 2.1 (PKCE S256 + RFC 8707 `resource` binding) and Streamable HTTP MCP — **no Composio API key required**.
   Exposes 4 read-only tools (`polery_list_documents`, `polery_search_documents`, `polery_read_document`,

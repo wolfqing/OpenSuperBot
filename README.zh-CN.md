@@ -135,6 +135,11 @@ OpenAI 兼容的模型。
 
 **应用连接器与标准 MCP 客户端**
 
+- **WhatsApp 与 iMessage。** 打开「连接器 → 通讯渠道」，选择关联 WhatsApp，在手机的「关联设备」中扫码。
+  用带国际区号的手机号码添加联系人，再单独授予同事只读或读写权限。只能向已有的一对一会话发信，
+  每条草稿都需要你在审批卡上确认。WhatsApp 使用非官方客户端，账号可能受限。iMessage 仅适用于 macOS。
+  详见[渠道隐私与退出说明](docs/security.md#local-messaging-channels)。
+
 - **原生 Polery 文档连接器（`polery`）。** 直接在「连接器 → 应用」内通过第一方 OAuth 2.1（PKCE S256 + RFC 8707
   `resource` 绑定）与 Streamable HTTP MCP 接入 Polery 文档——**无需 Composio API key**。提供 4 个只读工具
   （`polery_list_documents`、`polery_search_documents`、`polery_read_document`、`polery_get_proposal`）与 2 个

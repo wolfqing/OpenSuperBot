@@ -17,6 +17,7 @@ export type ChannelPermissions = {
 
 export type ChannelHealth = {
   ok: boolean
+  phone?: string
   status: ChannelStatus
   detail?: string
   permissions?: ChannelPermissions
@@ -36,6 +37,7 @@ export type ChannelConfig = {
 
 export type ChannelCursor = {
   lastRowId?: number
+  whatsapp?: { phone: string; binding: string }
 }
 
 export type ChannelAccountRow = {
@@ -80,6 +82,7 @@ export type BotChannelGrantInput = {
 
 export type ChannelAccountView = {
   id: string
+  phone?: string
   kind: ChannelKind
   driver: ChannelDriverKind
   label: string
@@ -95,6 +98,7 @@ export type ChannelAccountView = {
 
 export type ChannelsSnapshot = {
   platform: string
+  whatsappAvailable: boolean
   channels: ChannelAccountView[]
   botGrants: Record<string, { channelId: string; canRead: boolean; canSend: boolean }[]>
 }
@@ -164,8 +168,11 @@ export type ChannelAdapter = {
   readonly channelId: string
   readonly kind: ChannelKind
   readonly driver: ChannelDriverKind
-  connect(): Promise<ChannelHealth>
+  connect(opts?: { pair?: boolean }): Promise<ChannelHealth>
   disconnect(): Promise<void>
+  logout?(): Promise<void>
+  getPairingQr?(): string | null
+  onHealthChange?(handler: (health: ChannelHealth) => void): () => void
   status(): ChannelHealth
   healthCheck(opts?: { probeAutomation?: boolean }): Promise<ChannelHealth>
   onMessage(handler: (msg: InboundMessage) => void): () => void
@@ -177,6 +184,7 @@ export type ChannelAdapter = {
 
 export type FrozenChannelExecution = {
   version: 1
+  accountBinding?: string
   kind: 'channel_send'
   channelId: string
   channelKind: ChannelKind

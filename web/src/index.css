@@ -2156,7 +2156,18 @@ button.question-option:hover, .question-option.chosen {
   display: flex; flex-direction: column; gap: 10px; padding: 13px 14px;
   border: 1px solid var(--border-strong); border-radius: var(--r-md); background: var(--bg-raised);
 }
-.channel-card-upcoming { opacity: 0.78; border-style: dashed; background: var(--bg-card); }
+.channel-card .connector-card-head, .channel-card .connector-app-title { flex-wrap: wrap; }
+.channel-phone {
+  font-family: var(--mono); font-size: 12px; color: var(--text);
+  border: 1px solid var(--border); border-radius: var(--r-sm); padding: 2px 6px;
+}
+.whatsapp-pairing {
+  display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
+  padding: 12px; border: 1px solid var(--border); border-radius: var(--r-md); background: var(--bg-card);
+}
+.whatsapp-pairing img { width: min(100%, 232px); height: auto; margin: auto; border-radius: var(--r-sm); }
+.whatsapp-pairing .channel-section { flex: 1 1 190px; font-size: 13px; line-height: 1.5; }
+.whatsapp-pairing .channel-perm-actions { flex-wrap: wrap; }
 .channel-desc { margin: 0; font-size: 12.5px; color: var(--text-dim); line-height: 1.5; }
 .channel-body { display: flex; flex-direction: column; gap: 12px; padding-top: 4px; border-top: 1px solid var(--border); }
 .channel-alert {

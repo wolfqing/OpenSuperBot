@@ -33,6 +33,8 @@ function mockGateway(opts: {
   connections?: unknown
   /** /api/connectors 的回答；不给 = 老网关 */
   connectors?: unknown | (() => unknown)
+  channels?: () => unknown
+  channelQr?: () => string | null
   /** /api/mcp/servers 的回答；不给 = 老网关 */
   mcpServers?: unknown | (() => unknown)
   /** /api/feed 的回答；不给 = 老网关 */
@@ -95,6 +97,8 @@ function mockGateway(opts: {
     if (url === '/api/connectors' && opts.connectors) {
       return json(typeof opts.connectors === 'function' ? opts.connectors() : opts.connectors)
     }
+    if (url === '/api/channels' && opts.channels) return json(opts.channels())
+    if (url === '/api/channels/wa-test/qr' && opts.channelQr) return json({ qr: opts.channelQr() })
     if (url.endsWith('/connectors') && init?.method === 'PUT') {
       const sent = JSON.parse(String(init.body)) as { connectorIds: string[] }
       const botId = decodeURIComponent(url.split('/')[3] ?? '')
@@ -345,6 +349,48 @@ describe('App', () => {
     expect(screen.queryByRole('status')).toBeNull()
   })
 
+  it('refreshes WhatsApp QR only while the matching pairing view is open', async () => {
+    const user = userEvent.setup()
+    const channelQr = vi.fn<() => string | null>().mockReturnValueOnce(null).mockReturnValue('data:image/png;base64,AA==')
+    let status = 'pairing'
+    mockGateway({
+      channels: () => ({
+        platform: 'linux', whatsappAvailable: true, botGrants: {}, channels: [{
+          id: 'wa-test', kind: 'whatsapp', driver: 'baileys', label: 'WhatsApp', status,
+          allowlist: [], allowGroups: false, platformSupported: true, lastError: null,
+          ...(status === 'connected' ? { phone: '+14155550101' } : {}),
+        }],
+      }),
+      channelQr,
+    })
+    render(<App />)
+    const socket = await ready()
+    const update = async (channelId = 'wa-test') => act(async () => socket.emit({ type: 'channel_qr_updated', channelId }))
+    await update()
+    await user.click(screen.getByRole('button', { name: 'Connectors' }))
+    const show = await screen.findByRole('button', { name: 'Show QR code' })
+    expect(channelQr).not.toHaveBeenCalled()
+    await user.click(show)
+    await update('another-channel')
+    expect(channelQr).toHaveBeenCalledTimes(1)
+    await update()
+    expect(await screen.findByRole('img', { name: /WhatsApp device linking/ })).toBeVisible()
+    expect(channelQr).toHaveBeenCalledTimes(2)
+    await user.click(screen.getByRole('tab', { name: 'Apps' }))
+    await update()
+    expect(channelQr).toHaveBeenCalledTimes(2)
+    await user.click(screen.getByRole('tab', { name: 'Channels' }))
+    expect(screen.queryByRole('img', { name: /WhatsApp device linking/ })).toBeNull()
+    await user.click(screen.getByRole('button', { name: 'Show QR code' }))
+    expect(channelQr).toHaveBeenCalledTimes(3)
+    status = 'connected'
+    await act(async () => socket.emit({ type: 'channel_status_changed', channelId: 'wa-test' }))
+    expect(await screen.findByText('+14155550101')).toBeVisible()
+    expect(screen.queryByRole('img', { name: /WhatsApp device linking/ })).toBeNull()
+    await update()
+    expect(channelQr).toHaveBeenCalledTimes(3)
+  })
+
   it.each(['drawer', 'full'])('can revoke channel access from the %s computer panel', async (variant) => {
     const user = userEvent.setup()
     const calls = mockGateway({
@@ -354,8 +400,10 @@ describe('App', () => {
       ] } } : {}),
       computer: {
         botId: 'researcher', running: false, vncUrl: null, routines: [],
-        channels: [{ id: 'test', kind: 'imessage', label: 'iMessage', status: 'connected',
-          allowlistCount: 1, canRead: true, canSend: true }],
+        channels: [
+          { id: 'test', kind: 'imessage', label: 'iMessage', status: 'connected', allowlistCount: 1, canRead: true, canSend: true },
+          { id: 'wa-test', kind: 'whatsapp', label: 'WhatsApp', status: 'disconnected', allowlistCount: 1, canRead: true, canSend: false },
+        ],
       },
     })
     render(<App />)
@@ -363,9 +411,12 @@ describe('App', () => {
     const name = variant === 'drawer' ? 'Open the computer panel' : 'Open its computer'
     await user.click(await screen.findByRole('button', { name }))
     const access = await screen.findByRole('combobox', { name: 'iMessage' })
+    const whatsapp = screen.getByRole('combobox', { name: 'WhatsApp' })
+    expect(within(whatsapp).getByRole('option', { name: /Read & send/ })).toBeDisabled()
+    expect(within(whatsapp).getByRole('option', { name: 'No access' })).toBeEnabled()
     expect(access).toHaveValue('send')
     await user.selectOptions(access, 'none')
-    await waitFor(() => expect(calls).toContain('PUT /api/bots/researcher/channels {"grants":[]}'))
+    await waitFor(() => expect(calls).toContain('PUT /api/bots/researcher/channels {"grants":[{"channelId":"wa-test","canRead":true,"canSend":false}]}'))
   })
 
   it('lets the gateway open and restore a hidden local browser for recording', async () => {

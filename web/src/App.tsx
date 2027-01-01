@@ -228,6 +228,7 @@ function Workspace({
   const [mcpServers, setMcpServers] = useState<McpServersSnapshot | null>(null)
   /** 本机通讯渠道快照；老网关没有这块就一直是 null */
   const [channels, setChannels] = useState<ChannelsSnapshot | null>(null)
+  const [channelQrUpdates, setChannelQrUpdates] = useState<Record<string, number>>({})
   /** 凭证库快照；老网关没有这块就一直是 null */
   const [vault, setVault] = useState<VaultSnapshot | null>(null)
   /** 今日动态与灵感箱快照；老网关没有这块就一直是 null */
@@ -818,6 +819,11 @@ function Workspace({
       if (e.type === 'mcp_changed') {
         void loadMcpServers().catch(guard)
         if (panelFor.current) void loadPanel(panelFor.current)
+        return
+      }
+      if (e.type === 'channel_qr_updated') {
+        // 全局只记刷新次数，配对图只由打开的扫码界面读取。
+        setChannelQrUpdates((prev) => ({ ...prev, [e.channelId]: (prev[e.channelId] ?? 0) + 1 }))
         return
       }
       if (e.type === 'channel_status_changed') {
@@ -1802,6 +1808,7 @@ function Workspace({
             if (panelFor.current) void loadPanel(panelFor.current)
           }}
           channelsState={channels}
+          channelQrUpdates={channelQrUpdates}
           onChannelsChange={(next) => {
             applyChannels(next)
             if (panelFor.current) void loadPanel(panelFor.current)

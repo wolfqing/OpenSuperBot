@@ -74,6 +74,7 @@ export function ConnectorsDialog({
   mcpState,
   onMcpChange,
   channelsState,
+  channelQrUpdates,
   onChannelsChange,
   initialTab = 'apps',
   onSignedOut,
@@ -85,6 +86,7 @@ export function ConnectorsDialog({
   mcpState?: McpServersSnapshot | null
   onMcpChange?: (next: McpServersSnapshot) => void
   channelsState?: ChannelsSnapshot | null
+  channelQrUpdates?: Readonly<Record<string, number>>
   onChannelsChange?: (next: ChannelsSnapshot) => void
   initialTab?: 'apps' | 'mcp' | 'channels'
   onSignedOut?: () => void
@@ -402,6 +404,7 @@ export function ConnectorsDialog({
         ) : activeTab === 'channels' && channelsState ? (
           <ChannelsTab
             state={channelsState}
+            qrUpdates={channelQrUpdates}
             roster={roster}
             onChange={(next) => onChannelsChange?.(next)}
             onSignedOut={onSignedOut}
