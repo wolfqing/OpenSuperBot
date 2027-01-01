@@ -196,6 +196,38 @@ If a job needs a Linux of its own, software installed, or stronger isolation, gi
 
 ## Local messaging channels
 
+### WhatsApp linked devices
+
+Open **Connectors → Channels** and link the device from your phone. This optional integration uses the
+unofficial [Baileys](https://github.com/WhiskeySockets/Baileys) client. WhatsApp may restrict accounts using
+unofficial clients. Pairing opens an outbound connection to WhatsApp. The gateway needs no public endpoint.
+Treat the QR image as a sign-in credential. Only display it on a trusted screen. The gateway renders it locally
+on request, keeps it in memory and sends only refresh notifications over the workspace event stream.
+
+The gateway can receive recent chat metadata and messages from the linked account before any teammate has
+access. It keeps a bounded in-memory index of direct chats and up to 512 recent messages with common codes
+and security links masked. This is a best-effort filter. Teammates start without access. Both a teammate grant
+and an allowlisted international phone number are required. Only share conversations appropriate for the
+teammate's configured model, which may run remotely. Group chats, broadcasts and remote approvals are disabled.
+Incoming messages cannot issue commands. A teammate can propose a reply in a known direct chat. Each send
+needs a separate approval card. The gateway rechecks the linked account and recipient, blocks rapid sends
+and never automatically retries an uncertain delivery. Check WhatsApp before trying again.
+
+The gateway stores encrypted device credentials and protocol keys under
+`<data>/channels/whatsapp-auth/<channelId>/` and a separate local key under
+`<data>/channels/whatsapp-keys/<channelId>/`. Directories use mode `0700` and files use `0600` on Unix.
+Windows uses owner-only access controls. Anyone who can read both directories, including through backups,
+can recover the session. Protect the gateway account and keep the data directory out of teammate workspaces.
+The local database holds the linked number, grants, allowlist and deduplication IDs. Chat summaries, approval
+cards and replies can also contain message content.
+
+Closing the app preserves the link for reconnects. **Log out and remove WhatsApp** revokes access and erases
+the local session. Remote unlinking is best effort. Check **Linked devices** on your phone and remove any
+remaining entry. A new pairing clears prior grants and invalidates old send approvals. Existing conversation
+records and backups are retained.
+
+### iMessage
+
 On macOS, enable iMessage under Connectors → Channels. The gateway reads the local Messages database in read-only
 mode. Full Disk Access is a broad macOS permission. Testing Automation explicitly contacts Messages, and sending
 requires Automation permission. No inbound listener for remote commands or approvals is enabled.

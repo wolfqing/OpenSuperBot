@@ -23,6 +23,15 @@ const MAX_ALLOWLIST_ENTRIES = 500
 const MAX_HANDLE_CHARS = 256
 const MAX_DEDUP_RETENTION_MS = 14 * 24 * 60 * 60_000
 
+export function whatsappPhone(input: string): string | null {
+  const phone = input.replace(/[ ()-]/g, '')
+  return /^\+[1-9]\d{5,14}$/.test(phone) ? phone : null
+}
+
+export function whatsappJid(phone: string): string {
+  return `${phone.slice(1)}@s.whatsapp.net`
+}
+
 /**
  * Strips iMessage 1:1 chat GUID prefixes (e.g. `iMessage;-;+14155550199` -> `+14155550199`).
  * Group chat GUIDs (`iMessage;+;chat...`) are kept intact so they cannot collide with 1:1 handles.
@@ -125,6 +134,11 @@ export function parseChannelCursor(raw: string | null | undefined): ChannelCurso
   if (!raw) return {}
   try {
     const parsed = JSON.parse(raw) as Partial<ChannelCursor>
+    const wa = parsed.whatsapp
+    if (wa && typeof wa.phone === 'string' && whatsappPhone(wa.phone) === wa.phone
+      && typeof wa.binding === 'string' && wa.binding) {
+      return { whatsapp: { phone: wa.phone, binding: wa.binding } }
+    }
     if (typeof parsed.lastRowId === 'number' && Number.isFinite(parsed.lastRowId) && parsed.lastRowId >= 0) {
       return { lastRowId: Math.floor(parsed.lastRowId) }
     }
@@ -250,6 +264,17 @@ export function updateChannelCursor(db: Db, id: string, cursor: ChannelCursor, n
     now,
     id,
   )
+}
+
+// A fresh pairing must never inherit the prior account's contacts, grants or pending send approvals.
+export function bindWhatsappAccount(db: Db, id: string, phone: string | null, now: number): void {
+  const account = getChannelAccount(db, id)
+  if (account?.kind !== 'whatsapp' || (account.cursor.whatsapp?.phone ?? null) === phone) return
+  db.transaction(() => {
+    setChannelBotGrants(db, id, [], now)
+    updateChannelAccount(db, id, { config: { allowlist: [], allowGroups: false }, now })
+    updateChannelCursor(db, id, phone ? { whatsapp: { phone, binding: randomUUID() } } : {}, now)
+  })()
 }
 
 export function markChannelStatus(

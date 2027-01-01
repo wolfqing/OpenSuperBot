@@ -278,6 +278,7 @@ export async function executeChannelTool(opts: {
       channelLabel: acc.label,
       to: prep.target.handle,
       chatGuid: prep.target.chatGuid,
+      ...(prep.account.cursor.whatsapp ? { accountBinding: prep.account.cursor.whatsapp.binding } : {}),
       text: prep.text,
       operationId,
     }

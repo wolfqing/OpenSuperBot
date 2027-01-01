@@ -2,6 +2,7 @@ import type { Db } from '../db.js'
 import type { Hub } from '../hub.js'
 import { sanitizeChannelText } from './sanitize.js'
 import {
+  bindWhatsappAccount,
   getBotChannelGrant,
   getChannelAccount,
   handlesMatch,
@@ -11,6 +12,8 @@ import {
   markChannelMessageSeen,
   markChannelStatus,
   pruneChannelDedup,
+  whatsappPhone,
+  whatsappJid,
 } from './store.js'
 import { CHANNEL_KINDS, MAX_SEND_TEXT_CHARS } from './types.js'
 import type {
@@ -51,12 +54,25 @@ export function isFrozenChannelExecution(value: unknown): value is FrozenChannel
     || typeof v.operationId !== 'string' || !v.operationId.trim() || typeof v.to !== 'string' || !v.to.trim()
     || typeof v.chatGuid !== 'string' || !v.chatGuid.trim() || !validText(v.text)
     || (v.replyToId !== undefined && typeof v.replyToId !== 'string')) return false
-  return v.channelKind !== 'imessage'
-    || (v.replyToId === undefined && /^iMessage;-;/.test(v.chatGuid) && handlesMatch(v.to, v.chatGuid))
+  if (v.replyToId !== undefined) return false
+  if (v.channelKind === 'whatsapp') {
+    return typeof v.accountBinding === 'string' && !!v.accountBinding
+      && whatsappPhone(v.to) === v.to && v.chatGuid === whatsappJid(v.to)
+  }
+  return v.channelKind === 'imessage' && /^iMessage;-;/.test(v.chatGuid) && handlesMatch(v.to, v.chatGuid)
+}
+
+function contact(account: ChannelAccount, value: string): string {
+  if (account.kind !== 'whatsapp') return value
+  const phone = value.replace(/^([1-9]\d{5,14})@s\.whatsapp\.net$/, '+$1')
+  return whatsappPhone(phone) ?? ''
 }
 
 function allowedChat(account: ChannelAccount, chatId: string, handle: string, group: boolean): boolean {
   const { allowGroups, allowlist } = account.config
+  if (account.kind === 'whatsapp') {
+    return !group && whatsappPhone(handle) === handle && chatId === whatsappJid(handle) && allowlist.includes(handle)
+  }
   if (group) {
     if (account.kind === 'imessage' && !/^iMessage;\+;.+/.test(chatId)) return false
     return allowGroups === true && allowlist.includes(chatId)
@@ -92,6 +108,8 @@ export type ChannelManager = {
   stopAll(): Promise<void>
   ensureAdapter(channelId: string): Promise<ChannelHealth | null>
   removeAdapter(channelId: string): Promise<void>
+  logout(channelId: string): Promise<void>
+  pairingQr(channelId: string): string | null
   testChannel(channelId: string): Promise<ChannelHealth | null>
   snapshot(): ChannelsSnapshot
   getHealth(channelId: string): ChannelHealth | undefined
@@ -122,6 +140,7 @@ export function createChannelManager(opts: {
   db: Db
   hub?: Hub
   createAdapter: ChannelAdapterFactory
+  whatsappAvailable?: boolean
   platform?: string
   now?: () => number
   sendTimeoutMs?: number
@@ -149,8 +168,9 @@ export function createChannelManager(opts: {
   function handleAdapterMessage(raw: InboundMessage): void {
     const account = getChannelAccount(db, raw.channelId)
     if (!account || account.kind !== raw.kind || !raw.externalId || !raw.senderId) return
+    if (!connectedAccount(account)) return
     // A contact's grant never includes groups they happen to participate in.
-    if (!allowedChat(account, raw.chatId, raw.isFromMe ? raw.chatId : raw.senderId, raw.isGroup)) return
+    if (!allowedChat(account, raw.chatId, raw.isFromMe ? contact(account, raw.chatId) : raw.senderId, raw.isGroup)) return
     pruneDedup()
     if (!markChannelMessageSeen(db, raw.channelId, raw.externalId, now()) || raw.isFromMe) return
 
@@ -175,20 +195,36 @@ export function createChannelManager(opts: {
     const adapter = createAdapter(account)
     if (!adapter || adapter.channelId !== account.id || adapter.kind !== account.kind || adapter.driver !== account.driver) return null
     const entry: AdapterEntry = { adapter, unsubscribe: () => {} }
-    entry.unsubscribe = adapter.onMessage((raw) => {
+    const offMessages = adapter.onMessage((raw) => {
       if (stopped || !db.open || raw.channelId !== account.id || adapters.get(account.id) !== entry) return
       handleAdapterMessage(raw)
     })
+    const offHealth = adapter.onHealthChange?.((health) => {
+      if (stopped || !db.open || adapters.get(account.id) !== entry || !getChannelAccount(db, account.id)) return
+      applyHealth(account.id, health)
+    })
+    entry.unsubscribe = () => { offMessages(); offHealth?.() }
     adapters.set(account.id, entry)
     return entry
   }
 
   function applyHealth(channelId: string, health: ChannelHealth, broadcast = true): ChannelHealth {
+    if (adapters.get(channelId)?.adapter.kind === 'whatsapp') {
+      if (health.status === 'pairing') bindWhatsappAccount(db, channelId, null, now())
+      if (health.status === 'connected') {
+        if (!health.ok || !health.phone || whatsappPhone(health.phone) !== health.phone) {
+          health = { ok: false, status: 'error', detail: 'Cannot verify the linked account.', platformSupported: true }
+        } else {
+          bindWhatsappAccount(db, channelId, health.phone, now())
+        }
+      }
+    }
     healthCache.set(channelId, health)
     const errText = health.ok ? null : (health.detail ?? null)
     markChannelStatus(db, channelId, health.status, errText, now())
     if (broadcast) {
       hub?.broadcast({ type: 'channel_status_changed', channelId })
+      if (health.status === 'pairing') hub?.broadcast({ type: 'channel_qr_updated', channelId })
     }
     return health
   }
@@ -222,12 +258,14 @@ export function createChannelManager(opts: {
     entry.probing = probe
     entry.pending = (async () => {
       try {
-        if (probe) {
+        if (probe && account.kind !== 'whatsapp') {
           const health = await entry.adapter.healthCheck({ probeAutomation: true })
           if (!current()) return null
           if (!health.ok) return applyHealth(channelId, health)
         }
-        const health = await entry.adapter.connect()
+        const health = account.kind === 'whatsapp'
+          ? await entry.adapter.connect({ pair: probe })
+          : await entry.adapter.connect()
         return current() ? applyHealth(channelId, health) : null
       } catch {
         return current() ? applyHealth(channelId, {
@@ -238,10 +276,17 @@ export function createChannelManager(opts: {
     return entry.pending
   }
 
-  function removeAdapter(channelId: string): Promise<void> {
+  function removeAdapter(channelId: string, logout = false): Promise<void> {
     const pending = closing.get(channelId)
-    if (pending) return pending
-    const entry = adapters.get(channelId)
+    if (pending) return logout ? Promise.reject(new Error('Channel is closing.')) : pending
+    const account = logout ? getChannelAccount(db, channelId) : null
+    if (account?.kind === 'whatsapp') {
+      bindWhatsappAccount(db, channelId, null, now())
+      markChannelStatus(db, channelId, 'disconnected', null, now())
+      hub?.broadcast({ type: 'channel_status_changed', channelId })
+    }
+    const entry = account ? getOrBuildAdapter(account) : adapters.get(channelId)
+    if (logout && !entry?.adapter.logout) return Promise.reject(new Error('Cannot erase the linked device.'))
     healthCache.delete(channelId)
     if (!entry) return Promise.resolve()
     adapters.delete(channelId)
@@ -249,8 +294,11 @@ export function createChannelManager(opts: {
     // A late connect may start watchers. Wait for it, then tear them down exactly once.
     const close = (async () => {
       await entry.pending
-      await entry.adapter.disconnect()
-    })().catch(() => {}).finally(() => { closing.delete(channelId) })
+      if (logout) await entry.adapter.logout!()
+      else await entry.adapter.disconnect()
+    })().catch(() => {
+      if (logout) throw new Error('Could not clear linked device credentials.')
+    }).finally(() => { closing.delete(channelId) })
     closing.set(channelId, close)
     return close
   }
@@ -271,7 +319,7 @@ export function createChannelManager(opts: {
   async function stopAll(): Promise<void> {
     stopped = true
     generation++
-    await Promise.all([...closing.values(), ...[...adapters.keys()].map(removeAdapter)])
+    await Promise.allSettled([...closing.values(), ...[...adapters.keys()].map((id) => removeAdapter(id))])
   }
 
   function toView(account: ChannelAccount): ChannelAccountView {
@@ -288,6 +336,7 @@ export function createChannelManager(opts: {
       allowGroups: account.config.allowGroups === true,
       lastError: cached ? cached.detail ?? null : account.lastError,
       ...(cached?.permissions ? { permissions: cached.permissions } : {}),
+      ...(cached?.phone && cached.ok ? { phone: cached.phone } : {}),
       platformSupported,
       createdAt: account.createdAt,
       updatedAt: account.updatedAt,
@@ -297,7 +346,7 @@ export function createChannelManager(opts: {
   function snapshot(): ChannelsSnapshot {
     const channels = listChannelAccounts(db).map(toView)
     const botGrants = listAllBotChannelGrants(db)
-    return { platform, channels, botGrants }
+    return { platform, channels, botGrants, whatsappAvailable: opts.whatsappAvailable === true }
   }
 
   function requireAdapter(channelId: string, previous?: AdapterEntry): { account: ChannelAccount; entry: AdapterEntry } {
@@ -307,10 +356,19 @@ export function createChannelManager(opts: {
     return { account, entry }
   }
 
+  function connectedAccount(account: ChannelAccount, original = account): boolean {
+    if (account.kind !== 'whatsapp') return true
+    const live = getHealth(account.id)
+    const linked = account.cursor.whatsapp
+    return !!live?.ok && live.status === 'connected' && !!linked && linked.phone === live.phone
+      && linked.binding === original.cursor.whatsapp?.binding
+  }
+
   function authorized(channelId: string, botId: string, permission: 'read' | 'send', previous?: AdapterEntry) {
     const live = requireAdapter(channelId, previous)
     const grant = botId ? getBotChannelGrant(db, botId, channelId) : null
     if (live.account.status !== 'connected' || !getHealth(channelId)?.ok
+      || !connectedAccount(live.account)
       || !grant?.canRead || (permission === 'send' && !grant.canSend)) {
       throw new Error('Channel disconnected or teammate access revoked.')
     }
@@ -326,6 +384,7 @@ export function createChannelManager(opts: {
       includeGroups: account.config.allowGroups === true,
     })
     const { account: current } = authorized(channelId, botId, 'read', entry)
+    if (!connectedAccount(current, account)) return []
     const allowed: ChannelChat[] = []
     for (const chat of rawChats) {
       if (!allowedChat(current, chat.chatId, chat.handle, chat.isGroup)) continue
@@ -340,12 +399,14 @@ export function createChannelManager(opts: {
 
   async function discoverChatsForOperator(channelId: string, callOpts?: { limit?: number }): Promise<ChannelChat[]> {
     const { account, entry } = requireAdapter(channelId)
+    if (!connectedAccount(account)) throw new Error('Channel disconnected.')
     const limit = Math.min(100, Math.max(1, callOpts?.limit ?? 40))
     const rawChats = await entry.adapter.listChats({
       limit,
       includeGroups: account.config.allowGroups === true,
     })
     const { account: current } = requireAdapter(channelId, entry)
+    if (!connectedAccount(current, account)) return []
     return rawChats
       .filter((chat) => !chat.isGroup || current.config.allowGroups === true)
       .slice(0, limit)
@@ -358,6 +419,7 @@ export function createChannelManager(opts: {
     { botId, limit = 20 }: ReadOptions,
   ): Promise<{ chat: ResolvedChannelTarget; messages: ChannelMessage[] }> {
     const { account, entry } = authorized(channelId, botId, 'read')
+    chatIdOrHandle = contact(account, chatIdOrHandle)
     // Reject unknown contacts before looking them up: tools cannot probe the private address book.
     if (!isHandleAllowlisted(chatIdOrHandle, account.config.allowlist)) {
       throw new Error('Chat is not in the channel allowlist.')
@@ -365,12 +427,14 @@ export function createChannelManager(opts: {
     const target = await entry.adapter.resolveVerifiedTarget(chatIdOrHandle, {
       allowGroups: account.config.allowGroups === true,
     })
-    if (!target || !allowedTarget(authorized(channelId, botId, 'read', entry).account, target, chatIdOrHandle)) {
+    const current = authorized(channelId, botId, 'read', entry).account
+    if (!target || !connectedAccount(current, account) || !allowedTarget(current, target, chatIdOrHandle)) {
       throw new Error('No verified chat in the channel allowlist.')
     }
     const count = Math.min(100, Math.max(1, Math.floor(limit)))
     const rawMessages = await entry.adapter.readMessages(target.chatGuid, { limit: count })
-    if (!allowedTarget(authorized(channelId, botId, 'read', entry).account, target, chatIdOrHandle)) {
+    const latest = authorized(channelId, botId, 'read', entry).account
+    if (!connectedAccount(latest, account) || !allowedTarget(latest, target, chatIdOrHandle)) {
       throw new Error('Chat is no longer in the channel allowlist.')
     }
     const messages = rawMessages
@@ -393,20 +457,21 @@ export function createChannelManager(opts: {
     | { ok: true; account: ChannelAccount; target: ResolvedChannelTarget; text: string }
     | { ok: false; error: string }
   > {
-    const to = input.to.trim()
     const text = input.text.trim()
     if (!validText(text)) return { ok: false, error: `Message must contain 1–${MAX_SEND_TEXT_CHARS} valid characters.` }
     try {
       const { account, entry } = authorized(channelId, input.botId, 'send')
-      if (input.replyToId !== undefined && account.kind === 'imessage') {
-        return { ok: false, error: 'iMessage does not support replying to a specific message.' }
+      const to = contact(account, input.to.trim())
+      if (input.replyToId !== undefined) {
+        return { ok: false, error: 'This channel does not support replying to a specific message.' }
       }
       if (!isHandleAllowlisted(to, account.config.allowlist)) {
         return { ok: false, error: 'Recipient is not in the channel allowlist.' }
       }
       const target = await entry.adapter.resolveVerifiedTarget(to, { allowGroups: false })
       const { account: live } = authorized(channelId, input.botId, 'send', entry)
-      if (!target || target.isGroup || !allowedTarget(live, target, to)) {
+      if (!target || target.isGroup || account.cursor.whatsapp?.binding !== live.cursor.whatsapp?.binding
+        || !allowedTarget(live, target, to)) {
         return { ok: false, error: 'Recipient is not a verified allowlisted 1:1 chat.' }
       }
       return { ok: true, account: live, target: { ...target, displayName: sanitizeChannelText(target.displayName, 160) }, text }
@@ -422,7 +487,7 @@ export function createChannelManager(opts: {
     let dispatched = false
     const uncertain = {
       status: 'uncertain' as const,
-      detail: 'Delivery could not be confirmed. Check Messages before retrying.',
+      detail: 'Delivery could not be confirmed. Check the messaging app before retrying.',
     }
     try {
       const { account, entry } = authorized(channelId, botId, 'send')
@@ -434,7 +499,8 @@ export function createChannelManager(opts: {
       })
       const target = await Promise.race([entry.adapter.resolveVerifiedTarget(to, { allowGroups: false }), timeout])
       const { account: live } = authorized(channelId, botId, 'send', entry)
-      if (!target || target.isGroup || target.chatGuid !== chatGuid || !allowedTarget(live, target, to)) {
+      if (!target || target.isGroup || target.chatGuid !== chatGuid || !allowedTarget(live, target, to)
+        || live.cursor.whatsapp?.binding !== frozen.accountBinding) {
         return { status: 'failed', error: 'The approved recipient could not be re-verified.' }
       }
       pruneDedup()
@@ -462,6 +528,8 @@ export function createChannelManager(opts: {
     stopAll,
     ensureAdapter: (id) => checkAdapter(id, false),
     removeAdapter,
+    logout: (id) => removeAdapter(id, true),
+    pairingQr: (id) => getHealth(id)?.status === 'pairing' ? adapters.get(id)?.adapter.getPairingQr?.() ?? null : null,
     testChannel: (id) => checkAdapter(id, true),
     snapshot,
     getHealth,

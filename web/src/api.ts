@@ -386,7 +386,7 @@ export async function fetchChannels(): Promise<ChannelsSnapshot | null> {
 }
 
 export async function createChannel(input: {
-  kind: 'imessage'
+  kind: 'imessage' | 'whatsapp'
   label?: string
   allowlist?: string[]
   allowGroups?: boolean
@@ -417,6 +417,10 @@ export async function deleteChannel(id: string): Promise<ChannelsSnapshot> {
 export async function testChannel(id: string): Promise<{ ok: boolean; state: ChannelsSnapshot }> {
   const res = await send('POST', `/api/channels/${encodeURIComponent(id)}/test`, undefined, { strict: true })
   return res.json() as Promise<{ ok: boolean; state: ChannelsSnapshot }>
+}
+
+export function fetchChannelQr(id: string, signal: AbortSignal): Promise<{ qr: string | null }> {
+  return getApiJson(`/api/channels/${encodeURIComponent(id)}/qr`, { cache: 'no-store', signal })
 }
 
 export async function discoverChannelChats(id: string, limit = 40): Promise<{ chats: ChannelDiscoveredChat[] }> {

@@ -22,6 +22,7 @@ import type {
 import { ConfirmDialog } from './ConfirmDialog'
 import type { Roster } from './ConnectorsDialog'
 import { PlusIcon, XIcon } from './Icons'
+import { WhatsAppPairing } from './WhatsAppPairing'
 
 type ChannelAccessLevel = 'none' | 'read' | 'send'
 
@@ -38,46 +39,68 @@ function statusTone(status: ChannelAccountView['status']): string {
   return ''
 }
 
-export function ChannelsTab({
-  state,
-  roster,
-  onChange,
-  onSignedOut,
-}: {
+type ChannelsTabProps = {
   state: ChannelsSnapshot
   roster: Roster
+  qrUpdates?: Readonly<Record<string, number>>
   onChange: (next: ChannelsSnapshot) => void
   onSignedOut?: () => void
+}
+
+function whatsappPhone(raw: string) {
+  const phone = raw.replace(/[ ()-]/g, '')
+  return /^\+[1-9]\d{5,14}$/.test(phone) ? phone : null
+}
+
+export function ChannelsTab(props: ChannelsTabProps) {
+  const t = useT()
+  const [busy, setBusy] = useState<string | null>(null)
+  return (
+    <div className="channels-tab">
+      <p className="conn-intro">{t('channels.intro')}</p>
+      <ChannelCard {...props} kind="imessage" busy={busy} setBusy={setBusy} />
+      <ChannelCard {...props} kind="whatsapp" busy={busy} setBusy={setBusy} />
+    </div>
+  )
+}
+
+function ChannelCard({ kind, state, roster, qrUpdates, onChange, onSignedOut, busy, setBusy }: ChannelsTabProps & {
+  kind: 'imessage' | 'whatsapp'
+  busy: string | null
+  setBusy: (busy: string | null) => void
 }) {
   const t = useT()
-  const isMac = state.platform === 'darwin'
-  const imessage = useMemo(
-    () => state.channels.find((c) => c.kind === 'imessage') ?? null,
-    [state.channels],
-  )
-
-  const [busy, setBusy] = useState<string | null>(null)
+  const whatsapp = kind === 'whatsapp'
+  const account = state.channels.find((c) => c.kind === kind)
+  const available = whatsapp ? state.whatsappAvailable : state.platform === 'darwin'
+  const [showQrFor, setShowQrFor] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [handleDraft, setHandleDraft] = useState('')
   const [recentChats, setRecentChats] = useState<ChannelDiscoveredChat[] | null>(null)
   const [confirmRemove, setConfirmRemove] = useState<ChannelAccountView | null>(null)
   const chatRequest = useRef(0)
-  const supported = isMac && imessage?.platformSupported
-  const canDiscover = supported && imessage.permissions?.fullDiskAccess === 'granted'
-  const ready = canDiscover && imessage.permissions?.automationMessages === 'granted' && imessage.status === 'connected'
+  const supported = available && account?.platformSupported
+  const canGrant = supported && (!whatsapp || account.status === 'connected')
+  const canDiscover = supported && (whatsapp ? account.status === 'connected' : account.permissions?.fullDiskAccess === 'granted')
+  const ready = canDiscover && account.permissions?.automationMessages === 'granted' && account.status === 'connected'
+  const placeholder = t(whatsapp ? 'channels.whatsapp.number' : 'channels.allowlistPlaceholder')
+
+  useEffect(() => {
+    if (account?.status !== 'pairing' || !supported) setShowQrFor(null)
+  }, [account?.id, account?.status, supported])
 
   useEffect(() => {
     setHandleDraft('')
     setConfirmRemove(null)
     setError(null)
     setNotice(null)
-  }, [imessage?.id])
+  }, [account?.id, account?.phone])
 
   useEffect(() => {
     ++chatRequest.current
     setRecentChats(null)
-  }, [imessage?.id, canDiscover])
+  }, [account?.id, account?.phone, canDiscover])
 
   const botIds = useMemo(() => {
     const ids = Object.keys(roster)
@@ -92,7 +115,16 @@ export function ChannelsTab({
       onSignedOut?.()
       return
     }
-    setError(err instanceof ApiError ? errorText(t, err) : t('channels.requestFailed'))
+    if (!whatsapp) {
+      setError(err instanceof ApiError ? errorText(t, err) : t('channels.requestFailed'))
+      return
+    }
+    // 配对失败的响应可能涉及登录信息，界面只显示可操作的固定提示。
+    const code = err instanceof ApiError ? err.code : undefined
+    if (code === 'pair_first') setError(t('error.pair_first'))
+    else if (code === 'invalid_contact') setError(t('channels.whatsapp.invalidNumber'))
+    else if (code === 'logout_failed') setError(t('channels.whatsapp.logoutFailed'))
+    else setError(t('channels.whatsapp.failed'))
   }
 
   const getBotLevel = (channelId: string, botId: string): ChannelAccessLevel => {
@@ -103,12 +135,13 @@ export function ChannelsTab({
     return 'none'
   }
 
-  const enableImessage = async () => {
+  const enable = async () => {
     setBusy('enable')
     setError(null)
     setNotice(null)
     try {
-      const res = await createChannel({ kind: 'imessage', label: 'iMessage (macOS)' })
+      const res = await createChannel(whatsapp ? { kind } : { kind, label: 'iMessage (macOS)' })
+      if (whatsapp) setShowQrFor(res.id)
       onChange(res.state)
     } catch (err) {
       handleErr(err)
@@ -124,6 +157,10 @@ export function ChannelsTab({
     try {
       const res = await testChannel(ch.id)
       onChange(res.state)
+      if (whatsapp) {
+        setShowQrFor(ch.id)
+        return
+      }
       const checked = res.state.channels.find((item) => item.id === ch.id)
       if (res.ok && checked?.status === 'connected' && checked.permissions?.fullDiskAccess === 'granted' && checked.permissions.automationMessages === 'granted') {
         setNotice(t('channels.testOk'))
@@ -167,9 +204,15 @@ export function ChannelsTab({
   }
 
   const addHandle = async (ch: ChannelAccountView, value?: string) => {
+    if (!canGrant) return
     const raw = (value ?? handleDraft).trim()
     if (!raw) return
-    if (await saveAllowlist(ch, [...ch.allowlist, raw])) {
+    const handle = whatsapp ? whatsappPhone(raw) : raw
+    if (!handle) {
+      setError(t('channels.whatsapp.invalidNumber'))
+      return
+    }
+    if (await saveAllowlist(ch, [...ch.allowlist, handle])) {
       if (value === undefined) setHandleDraft('')
       else setRecentChats(null)
     }
@@ -188,7 +231,8 @@ export function ChannelsTab({
     try {
       const res = await discoverChannelChats(ch.id, 30)
       if (request === chatRequest.current) setRecentChats(res.chats.filter((chat) =>
-        !chat.isGroup && chat.handle.trim() && (!chat.service || chat.service.toLowerCase() === 'imessage'),
+        !chat.isGroup && chat.handle.trim() && (!chat.service || chat.service.toLowerCase() === kind)
+        && (!whatsapp || whatsappPhone(chat.handle)),
       ))
     } catch (err) {
       if (request === chatRequest.current || err instanceof SignedOut) handleErr(err)
@@ -198,6 +242,7 @@ export function ChannelsTab({
   }
 
   const setBotAccess = async (ch: ChannelAccountView, targetBotId: string, level: ChannelAccessLevel) => {
+    if (level !== 'none' && !canGrant) return
     setBusy(`grant:${targetBotId}`)
     setError(null)
     setNotice(null)
@@ -214,6 +259,7 @@ export function ChannelsTab({
   }
 
   const doRemove = async (ch: ChannelAccountView) => {
+    setShowQrFor(null)
     setBusy(`delete:${ch.id}`)
     setError(null)
     setNotice(null)
@@ -228,61 +274,75 @@ export function ChannelsTab({
     }
   }
 
+  const pairing = whatsapp && account?.status === 'pairing' && supported
+  const title = t(whatsapp ? 'channels.whatsapp.title' : 'channels.imessage.title')
+  const removeLabel = t(whatsapp ? 'channels.whatsapp.logout' : 'channels.remove')
   return (
-    <div className="channels-tab">
-      <p className="conn-intro">{t('channels.intro')}</p>
-
-      {error ? <div className="form-error connectors-error" role="alert">{error}</div> : null}
-      {notice && ready ? <div className="conn-check ok" role="status">✓ {notice}</div> : null}
-
-      <div className="channel-card">
+    <>
+      <section className="channel-card" aria-label={title}>
         <div className="connector-card-head">
           <span className="connector-app-title">
-            <span className="connector-app-name">{t('channels.imessage.title')}</span>
-            <span className="connector-native-badge">{t('channels.localBadge')}</span>
+            <span className="connector-app-name">{title}</span>
+            {whatsapp && account?.phone ? (
+              <bdi className="channel-phone" dir="ltr">{account.phone}</bdi>
+            ) : <span className="connector-native-badge">{t('channels.localBadge')}</span>}
           </span>
-          {imessage ? (
-            <span className={`connector-status ${statusTone(imessage.status)}`}>
-              {t(`channels.status.${imessage.status}` as MessageKey)}
+          {account ? (
+            <span className={`connector-status ${statusTone(account.status)}`} role="status">
+              {t(`channels.status.${account.status}` as MessageKey)}
             </span>
-          ) : isMac ? (
-            <button
-              type="button"
-              className="primary connector-connect-btn"
-              disabled={busy !== null}
-              onClick={() => void enableImessage()}
-            >
+          ) : available ? (
+            <button type="button" className="primary connector-connect-btn" disabled={busy !== null} onClick={() => void enable()}>
               <PlusIcon size={12} />
-              <span>{t('channels.imessage.enable')}</span>
+              <span>{t(whatsapp ? 'channels.whatsapp.enable' : 'channels.imessage.enable')}</span>
             </button>
           ) : (
-            <span className="connector-status">{t('channels.macosOnly')}</span>
+            <span className="connector-status">{t(whatsapp ? 'channels.unavailable' : 'channels.macosOnly')}</span>
           )}
         </div>
-
-        <p className="channel-desc">{t('channels.imessage.desc')}</p>
-
-        {!isMac || (imessage && !supported) ? (
-          <div className="connector-empty">{t('channels.imessage.unsupported')}</div>
+        <p className="channel-desc">{t(whatsapp ? 'channels.whatsapp.desc' : 'channels.imessage.desc')}</p>
+        {!available || (account && !supported) ? (
+          <div className="connector-empty">{t(whatsapp ? 'channels.whatsapp.unsupported' : 'channels.imessage.unsupported')}</div>
+        ) : whatsapp ? (
+          <div className="channel-alert">{t('channels.whatsapp.warning')}</div>
         ) : null}
-
-        {imessage ? (
+        {error ? <div className="form-error connectors-error" role="alert">{error}</div> : null}
+        {notice && ready ? <div className="conn-check ok" role="status">✓ {notice}</div> : null}
+        {account ? (
           <div className="channel-body">
-            {imessage.lastError && !error ? (
-              <div className="channel-alert" role="status">{imessage.lastError}</div>
+            {account.lastError && !error && (!whatsapp || account.status === 'error') ? (
+              <div className="channel-alert" role="status">{whatsapp ? t('channels.whatsapp.failed') : account.lastError}</div>
+            ) : null}
+
+            {pairing && showQrFor === account.id && !confirmRemove ? (
+              <WhatsAppPairing
+                key={`${account.id}:${qrUpdates?.[account.id] ?? 0}`}
+                channelId={account.id}
+                onClose={() => setShowQrFor(null)}
+                onSignedOut={onSignedOut}
+              />
+            ) : whatsapp && supported && account.status !== 'connected' ? (
+              <div className="channel-section-head">
+                <button
+                  type="button" className="primary connector-connect-btn" disabled={busy !== null}
+                  onClick={() => pairing ? setShowQrFor(account.id) : void runTest(account)}
+                >
+                  {t(pairing ? 'channels.whatsapp.show' : 'channels.whatsapp.reconnect')}
+                </button>
+              </div>
             ) : null}
 
             {/* macOS Permission diagnostics */}
-            {supported ? (
+            {!whatsapp && supported ? (
               <div className="channel-section">
                 <div className="channel-section-head">
                   <span className="channel-section-title">{t('channels.permissionsTitle')}</span>
                   <button
                     type="button"
                     disabled={busy !== null}
-                    onClick={() => void runTest(imessage)}
+                    onClick={() => void runTest(account)}
                   >
-                    {busy === `test:${imessage.id}` ? t('channels.testing') : t('channels.testBtn')}
+                    {busy === `test:${account.id}` ? t('channels.testing') : t('channels.testBtn')}
                   </button>
                 </div>
                 <div className="channel-perm-list">
@@ -292,8 +352,8 @@ export function ChannelsTab({
                       <span className="channel-perm-why">{t('channels.perm.fdaWhy')}</span>
                     </div>
                     <div className="channel-perm-actions">
-                      <span className={`connector-status ${permTone(imessage.permissions?.fullDiskAccess)}`}>
-                        {t(`channels.permState.${imessage.permissions?.fullDiskAccess ?? 'unknown'}` as MessageKey)}
+                      <span className={`connector-status ${permTone(account.permissions?.fullDiskAccess)}`}>
+                        {t(`channels.permState.${account.permissions?.fullDiskAccess ?? 'unknown'}` as MessageKey)}
                       </span>
                       <button
                         type="button"
@@ -310,8 +370,8 @@ export function ChannelsTab({
                       <span className="channel-perm-why">{t('channels.perm.automationWhy')}</span>
                     </div>
                     <div className="channel-perm-actions">
-                      <span className={`connector-status ${permTone(imessage.permissions?.automationMessages)}`}>
-                        {t(`channels.permState.${imessage.permissions?.automationMessages ?? 'unknown'}` as MessageKey)}
+                      <span className={`connector-status ${permTone(account.permissions?.automationMessages)}`}>
+                        {t(`channels.permState.${account.permissions?.automationMessages ?? 'unknown'}` as MessageKey)}
                       </span>
                       <button
                         type="button"
@@ -330,55 +390,57 @@ export function ChannelsTab({
             <div className="channel-section">
               <div className="channel-section-head">
                 <span className="channel-section-title">
-                  {t('channels.allowlistTitle', { count: imessage.allowlist.length })}
+                  {t('channels.allowlistTitle', { count: account.allowlist.length })}
                 </span>
                 {canDiscover ? (
                   <button
                     type="button"
                     disabled={busy !== null}
-                    onClick={() => void loadRecentChats(imessage)}
+                    onClick={() => void loadRecentChats(account)}
                   >
-                    {busy === `chats:${imessage.id}` ? t('channels.loadingChats') : t('channels.pickRecent')}
+                    {busy === `chats:${account.id}` ? t('channels.loadingChats') : t('channels.pickRecent')}
                   </button>
                 ) : null}
               </div>
-              <p className="channel-hint">{t('channels.allowlistHint')}</p>
+              <p className="channel-hint">
+                {t(whatsapp && !canGrant ? 'channels.whatsapp.connectFirst' : 'channels.allowlistHint')}
+              </p>
 
               <form
                 className="channel-allowlist-form"
                 onSubmit={(e) => {
                   e.preventDefault()
-                  if (supported && !busy) void addHandle(imessage)
+                  if (!busy) void addHandle(account)
                 }}
               >
                 <input
-                  type="text"
+                  type={whatsapp ? 'tel' : 'text'}
                   autoComplete="off"
                   autoCapitalize="none"
                   spellCheck={false}
                   value={handleDraft}
-                  placeholder={t('channels.allowlistPlaceholder')}
-                  aria-label={t('channels.allowlistPlaceholder')}
-                  disabled={busy !== null || !supported}
+                  placeholder={placeholder}
+                  aria-label={placeholder}
+                  disabled={busy !== null || !canGrant}
                   onChange={(e) => setHandleDraft(e.target.value)}
                 />
-                <button type="submit" className="primary" disabled={!supported || !handleDraft.trim() || busy !== null}>
+                <button type="submit" className="primary" disabled={!canGrant || !handleDraft.trim() || busy !== null}>
                   {t('channels.addContact')}
                 </button>
               </form>
 
-              {imessage.allowlist.length === 0 ? (
+              {account.allowlist.length === 0 ? (
                 <div className="channel-empty-note">{t('channels.allowlistEmpty')}</div>
               ) : (
                 <div className="channel-chips">
-                  {imessage.allowlist.map((handle) => (
+                  {account.allowlist.map((handle) => (
                     <span className="channel-chip" key={handle}>
                       <span>{handle}</span>
                       <button
                         type="button"
                         aria-label={t('channels.removeContactAria', { handle })}
                         disabled={busy !== null}
-                        onClick={() => void removeHandle(imessage, handle)}
+                        onClick={() => void removeHandle(account, handle)}
                       >
                         <XIcon size={11} />
                       </button>
@@ -394,11 +456,11 @@ export function ChannelsTab({
                     <button type="button" onClick={() => setRecentChats(null)}>{t('connectors.cancel')}</button>
                   </div>
                   {recentChats.length === 0 ? (
-                    <div className="connector-no-bots">{t('channels.recentChatsEmpty')}</div>
+                    <div className="connector-no-bots">{t(whatsapp ? 'channels.whatsapp.empty' : 'channels.recentChatsEmpty')}</div>
                   ) : (
                     <div className="channel-recent-list">
                       {recentChats.map((chat) => {
-                        const already = imessage.allowlist.some(
+                        const already = account.allowlist.some(
                           (h) => h.toLowerCase() === chat.handle.toLowerCase(),
                         )
                         return (
@@ -412,7 +474,7 @@ export function ChannelsTab({
                             <button
                               type="button"
                               disabled={already || busy !== null}
-                              onClick={() => void addHandle(imessage, chat.handle)}
+                              onClick={() => void addHandle(account, chat.handle)}
                             >
                               {already ? t('channels.added') : t('channels.addContact')}
                             </button>
@@ -435,7 +497,7 @@ export function ChannelsTab({
                 <div className="channel-grants-list">
                   {botIds.map((botId) => {
                     const bot = roster[botId]
-                    const level = getBotLevel(imessage.id, botId)
+                    const level = getBotLevel(account.id, botId)
                     return (
                       <div className="channel-grant-row" key={botId}>
                         <span className="channel-grant-bot">
@@ -444,14 +506,14 @@ export function ChannelsTab({
                         </span>
                         <select
                           className="panel-space-select"
-                          aria-label={t('channels.grantAria', { name: bot?.name ?? botId })}
+                          aria-label={t(whatsapp ? 'channels.whatsapp.grantAria' : 'channels.grantAria', { name: bot?.name ?? botId })}
                           value={level}
-                          disabled={busy !== null}
-                          onChange={(e) => void setBotAccess(imessage, botId, e.target.value as ChannelAccessLevel)}
+                          disabled={busy !== null || (!canGrant && level === 'none')}
+                          onChange={(e) => void setBotAccess(account, botId, e.target.value as ChannelAccessLevel)}
                         >
                           <option value="none">{t('channels.access.none')}</option>
-                          <option value="read" disabled={!supported && level === 'none'}>{t('channels.access.read')}</option>
-                          <option value="send" disabled={!supported}>{t('channels.access.send')}</option>
+                          <option value="read" disabled={!canGrant}>{t('channels.access.read')}</option>
+                          <option value="send" disabled={!canGrant}>{t('channels.access.send')}</option>
                         </select>
                       </div>
                     )
@@ -465,30 +527,21 @@ export function ChannelsTab({
                 type="button"
                 className="danger"
                 disabled={busy !== null}
-                onClick={() => setConfirmRemove(imessage)}
+                onClick={() => { setShowQrFor(null); setConfirmRemove(account) }}
               >
-                {t('channels.remove')}
+                {removeLabel}
               </button>
             </div>
           </div>
         ) : null}
-      </div>
-
-      {/* Upcoming local channels roadmap cards */}
-      <div className="channel-card channel-card-upcoming">
-        <div className="connector-card-head">
-          <span className="connector-app-title">
-            <span className="connector-app-name">{t('channels.whatsapp.title')}</span>
-            <span className="connector-status">{t('channels.plannedBadge')}</span>
-          </span>
-        </div>
-        <p className="channel-desc">{t('channels.whatsapp.desc')}</p>
-      </div>
+      </section>
 
       {confirmRemove ? (
         <ConfirmDialog
-          message={t('channels.confirmRemove', { name: confirmRemove.label })}
-          confirmLabel={t('channels.remove')}
+          message={t(whatsapp ? 'channels.whatsapp.confirmLogout' : 'channels.confirmRemove', {
+            name: confirmRemove.phone ?? confirmRemove.label,
+          })}
+          confirmLabel={removeLabel}
           cancelLabel={t('confirm.cancel')}
           onConfirm={() => {
             const target = confirmRemove
@@ -498,6 +551,6 @@ export function ChannelsTab({
           onCancel={() => setConfirmRemove(null)}
         />
       ) : null}
-    </div>
+    </>
   )
 }

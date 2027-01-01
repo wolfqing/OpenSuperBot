@@ -7,12 +7,26 @@ names.
 
 ## [Unreleased]
 
+## [0.11.0] - 2027-01-01
+
 ### Added
+
+- **WhatsApp linked devices.** Pair a phone under Connectors → Channels. Choose which direct conversations
+  individual teammates can read or draft replies for. Each send requires review of the exact recipient and text.
+  The local gateway encrypts session data, reconnects after interruptions, and clears grants when the linked
+  account changes. This optional integration uses the unofficial Baileys client.
+- **Today workspace.** Open a pending decision, running task or recent delivery directly from Today or quick search.
 
 - **Local iMessage on macOS.** Configure a contact allowlist and grant individual teammates read or read-and-send
   access under Connectors → Channels. Review and edit each one-to-one message before sending. The gateway checks
   the approved conversation and grants again before dispatch and never automatically retries an uncertain send.
   Schema v33 adds channel accounts, grants and deduplication records.
+
+### Fixed
+
+- Preserve early approval decisions, invalidate stale cards when a plan is cancelled, keep external data marked
+  across feed follow-ups, recover queued webhook deliveries after restart and meter auxiliary model calls.
+- Updated vulnerable dependencies in the gateway and desktop build.
 
 ## [0.10.0] - 2026-12-09
 

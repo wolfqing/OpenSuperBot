@@ -818,6 +818,7 @@ function PanelBody({ info, botName, onRoutine, onRevokeRule, onForgetRule, onWin
           <div className="panel-connectors-list">
             {channels.map((ch) => {
               const level: 'none' | 'read' | 'send' = ch.canSend ? 'send' : ch.canRead ? 'read' : 'none'
+              const revokeOnly = ch.kind === 'whatsapp' && ch.status !== 'connected'
               return (
                 <div className="panel-space-row" key={ch.id}>
                   <span className="panel-connector-body">
@@ -832,15 +833,16 @@ function PanelBody({ info, botName, onRoutine, onRevokeRule, onForgetRule, onWin
                     className="panel-space-select"
                     aria-label={ch.label}
                     value={level}
-                    disabled={!onSetChannelAccess || busy !== null}
+                    disabled={!onSetChannelAccess || busy !== null || (revokeOnly && level === 'none')}
                     onChange={(e) => {
                       const next = e.target.value as 'none' | 'read' | 'send'
+                      if (revokeOnly && next !== 'none') return
                       void act(`channel:${ch.id}`, () => onSetChannelAccess?.(ch.id, next))
                     }}
                   >
                     <option value="none">{t('channels.access.none')}</option>
-                    <option value="read">{t('channels.access.read')}</option>
-                    <option value="send">{t('channels.access.send')}</option>
+                    <option value="read" disabled={revokeOnly}>{t('channels.access.read')}</option>
+                    <option value="send" disabled={revokeOnly}>{t('channels.access.send')}</option>
                   </select>
                 </div>
               )
