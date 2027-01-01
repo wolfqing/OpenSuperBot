@@ -371,6 +371,44 @@ describe('schema migrations', () => {
     expect(db.prepare('SELECT name FROM bots WHERE id = ?').get('alice')).toEqual({ name: 'Alice' })
     db.close()
   })
+
+  it('adds channel tables to v32 with no implicit grants and keeps existing installations', () => {
+    const path = tempDb()
+    const initial = openDb(path)
+    initial.exec('DROP TABLE IF EXISTS channel_dedup; DROP TABLE IF EXISTS bot_channels; DROP TABLE IF EXISTS channel_accounts;')
+    initial.pragma('user_version = 32')
+    initial.close()
+
+    const migrated: [number, number][] = []
+    const upgraded = openDb(path, { onMigrate: (from, to) => migrated.push([from, to]) })
+    expect(migrated).toEqual([[32, SCHEMA_VERSION]])
+    expect(schemaVersion(upgraded)).toBe(SCHEMA_VERSION)
+
+    upgraded
+      .prepare(
+        `INSERT INTO channel_accounts (id, kind, driver, label, status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run('ch-imsg-1', 'imessage', 'macos_local', 'Mac iMessage', 'connected', 1000, 1000)
+    upsertBot(upgraded, { id: 'sorter', name: 'Sorter', role: '', emoji: '', soul_path: '' })
+    upgraded.prepare('INSERT INTO bot_channels (bot_id, channel_id, created_at) VALUES (?, ?, ?)').run('sorter', 'ch-imsg-1', 1000)
+    expect(upgraded.prepare('SELECT can_read, can_send FROM bot_channels').get()).toEqual({ can_read: 0, can_send: 0 })
+    upgraded
+      .prepare(`INSERT INTO channel_dedup (channel_id, external_id, seen_at) VALUES (?, ?, ?)`)
+      .run('ch-imsg-1', 'msg-1', 1000)
+
+    // Development builds already had channel tables before v33.
+    upgraded.exec('UPDATE bot_channels SET can_read = 1')
+    upgraded.prepare('UPDATE channel_accounts SET cursor_json = ?').run('{"rowid":42}')
+    upgraded.pragma('user_version = 31')
+    upgraded.close()
+    const existing = openDb(path)
+    expect(existing.prepare('SELECT cursor_json FROM channel_accounts').get()).toEqual({ cursor_json: '{"rowid":42}' })
+    expect(existing.prepare('SELECT can_read, can_send FROM bot_channels').get()).toEqual({ can_read: 1, can_send: 0 })
+    expect(existing.prepare('SELECT external_id FROM channel_dedup').get()).toEqual({ external_id: 'msg-1' })
+    expect(existing.prepare('SELECT id FROM webhook_inbox').all()).toEqual([])
+    existing.close()
+  })
 })
 
 describe('the per-teammate shell switch (schema v4)', () => {

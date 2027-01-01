@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
   ApiError, SignedOut, answerQuestion, cancelBackgroundTask, cancelDispatchPlan, cancelWorkflowRecording, checkSession, connectEvents, createBot, deleteWorkflow, discardWorkflowDraft, fetchBackgroundTasks, fetchBots, fetchComputer, fetchConnections, fetchConnectors, fetchConversations, fetchDesktopAxApps, fetchWorkflowTraces,
-  fetchFeed, fetchGoals, fetchMcpServers, fetchMessages, fetchProviders, fetchSetup, fetchSpaces, fetchUiPrefs, fetchVault, forgetMemoryRule, removeUpload, resolveApproval, resolveRuleProposal, revokeRule, saveSettings, sendMessage, setBotConnectors, setBotMcpServers, setBotSpaceRole, setBotVaultItems,
+  fetchChannels, fetchFeed, fetchGoals, fetchMcpServers, fetchMessages, fetchProviders, fetchSetup, fetchSpaces, fetchUiPrefs, fetchVault, forgetMemoryRule, removeUpload, resolveApproval, resolveRuleProposal, revokeRule, saveSettings, sendMessage, setBotChannels, setBotConnectors, setBotMcpServers, setBotSpaceRole, setBotVaultItems,
   runWorkflow, saveWorkflowDraft, setComputerShell, setComputerWindow, startDispatchPlan, startWorkflowRecording, steerBackgroundTask, stopThread, stopWorkflowRecording, stopWorkflowRun, updateComputerDesktopAx, updateRoutine, updateWorkflowDraft, uploadFile,
+  withChannelAccess,
 } from './api'
 import { BotModelChip, BotModelPicker, botModel, botSeesImages } from './components/BotModelPicker'
 import { CommandPalette } from './components/CommandPalette'
@@ -24,7 +25,7 @@ import { applyHello, applyStatus, clearDone } from './presence'
 import { applyTheme, hasStoredTheme, readStoredTheme, resolveTheme, systemTheme, writeStoredTheme } from './theme'
 import { createThreadCache } from './thread-cache'
 import type {
-  ApprovalEditInput, BackgroundTaskPayload, BackgroundTaskView, BotStatus, BrowserStatus, ComputerInfo, ConnectionsState, ConnectorsSnapshot, Conversation, DispatchPlanPayload, DispatchPlanView, FeedItem, FeedSnapshot, GoalsSnapshot, McpServersSnapshot, Message, ProviderPreset, ResolvedTheme, RoutineAction, RuleDuration, RuleProposalPayload, SetupInfo, SpaceRole, SpacesSnapshot, ThemeSetting, VaultSnapshot, WorkflowTrace, WorkCard,
+  ApprovalEditInput, BackgroundTaskPayload, BackgroundTaskView, BotStatus, BrowserStatus, ChannelsSnapshot, ComputerInfo, ConnectionsState, ConnectorsSnapshot, Conversation, DispatchPlanPayload, DispatchPlanView, FeedItem, FeedSnapshot, GoalsSnapshot, McpServersSnapshot, Message, ProviderPreset, ResolvedTheme, RoutineAction, RuleDuration, RuleProposalPayload, SetupInfo, SpaceRole, SpacesSnapshot, ThemeSetting, VaultSnapshot, WorkflowTrace, WorkCard,
 } from './types'
 
 const ConnectorsDialog = deferredView('ConnectorsDialog', async () => {
@@ -225,6 +226,8 @@ function Workspace({
   const [connectors, setConnectors] = useState<ConnectorsSnapshot | null>(null)
   /** MCP 服务快照；老网关没有这块就一直是 null */
   const [mcpServers, setMcpServers] = useState<McpServersSnapshot | null>(null)
+  /** 本机通讯渠道快照；老网关没有这块就一直是 null */
+  const [channels, setChannels] = useState<ChannelsSnapshot | null>(null)
   /** 凭证库快照；老网关没有这块就一直是 null */
   const [vault, setVault] = useState<VaultSnapshot | null>(null)
   /** 今日动态与灵感箱快照；老网关没有这块就一直是 null */
@@ -506,6 +509,22 @@ function Workspace({
     }
   }, [])
 
+  // 撤销授权后，不能让较早的请求把旧权限显示回来。
+  const channelSeq = useRef(0)
+  const applyChannels = useCallback((next: ChannelsSnapshot) => {
+    ++channelSeq.current
+    setChannels(next)
+  }, [])
+  const loadChannels = useCallback(async () => {
+    const seq = ++channelSeq.current
+    try {
+      const next = await fetchChannels()
+      if (channelSeq.current === seq) setChannels(next)
+    } catch (err) {
+      if (err instanceof SignedOut) throw err
+    }
+  }, [])
+
   /** 凭证库快照；老网关没有这个路由就返回 null，界面上不显示这一块 */
   const loadVault = useCallback(async () => {
     try {
@@ -693,12 +712,12 @@ function Workspace({
       threadCacheRef.current.clear(threadIdRef.current ?? undefined)
       const current = threadIdRef.current
       const currentBot = selectedDmBotIdRef.current
-      await Promise.all([refreshConversations(), loadRoster(), loadLlms(), loadConnectors(), loadMcpServers(), loadVault(), loadFeed(), loadGoals(), loadSpaces(),
+      await Promise.all([refreshConversations(), loadRoster(), loadLlms(), loadConnectors(), loadMcpServers(), loadChannels(), loadVault(), loadFeed(), loadGoals(), loadSpaces(),
         current && loadMessages(current), currentBot && loadBackgroundTasks(currentBot)])
     } catch (err) {
       guard(err)
     }
-  }, [guard, loadBackgroundTasks, loadConnectors, loadFeed, loadGoals, loadLlms, loadMcpServers, loadMessages, loadRoster, loadSpaces, loadVault, refreshConversations])
+  }, [guard, loadBackgroundTasks, loadChannels, loadConnectors, loadFeed, loadGoals, loadLlms, loadMcpServers, loadMessages, loadRoster, loadSpaces, loadVault, refreshConversations])
 
   useEffect(() => {
     checkSession()
@@ -798,6 +817,11 @@ function Workspace({
       }
       if (e.type === 'mcp_changed') {
         void loadMcpServers().catch(guard)
+        if (panelFor.current) void loadPanel(panelFor.current)
+        return
+      }
+      if (e.type === 'channel_status_changed') {
+        void loadChannels().catch(guard)
         if (panelFor.current) void loadPanel(panelFor.current)
         return
       }
@@ -917,7 +941,7 @@ function Workspace({
       }
     }, { onSignedOut: signOut })
     return () => { window.clearTimeout(fallback); disconnect() }
-  }, [signedOut, resync, refreshConversations, loadConnectors, loadMcpServers, loadVault, loadFeed, loadGoals, loadSpaces, loadPanel, applyBackgroundTaskUpdate, applyDispatchPlanUpdate, guard, signOut, isThreadPinned])
+  }, [signedOut, resync, refreshConversations, loadConnectors, loadMcpServers, loadChannels, loadVault, loadFeed, loadGoals, loadSpaces, loadPanel, applyBackgroundTaskUpdate, applyDispatchPlanUpdate, guard, signOut, isThreadPinned])
 
   const waiting = conversations.reduce((sum, c) => sum + (c.pending ?? 0), 0)
   useEffect(() => {
@@ -1203,6 +1227,15 @@ function Workspace({
       return { servers, botGrants: { ...prev.botGrants, [botId]: nextIds } }
     })
   })
+  const onSetChannelAccess = (channelId: string, access: 'none' | 'read' | 'send') => panelAction(async (botId) => {
+    const existing = panel?.botId === botId && panel.info?.channels
+      ? panel.info.channels
+          .filter((c) => c.canRead || c.canSend)
+          .map((c) => ({ channelId: c.id, canRead: c.canRead, canSend: c.canSend }))
+      : (channels?.botGrants[botId] ?? [])
+    const res = await setBotChannels(botId, withChannelAccess(existing, channelId, access))
+    applyChannels(res.state)
+  })
   const onToggleVaultItem = (itemId: string, granted: boolean) => panelAction(async (botId) => {
     const current = panel?.botId === botId && panel.info?.vaultItems
       ? panel.info.vaultItems.filter((v) => v.granted).map((v) => v.id)
@@ -1226,7 +1259,7 @@ function Workspace({
       await refreshConversations()
       setSelectedId(`dm:${bot.id}`)
       setActiveView('thread')
-      await Promise.all([loadRoster(), loadLlms(), loadConnectors(), loadMcpServers(), loadVault()])
+      await Promise.all([loadRoster(), loadLlms(), loadConnectors(), loadMcpServers(), loadChannels(), loadVault()])
     } catch (err) {
       if (err instanceof SignedOut) setSignedOut(true)
       else setHireError(err instanceof ApiError ? errorText(t, err) : err instanceof Error ? err.message : String(err))
@@ -1391,10 +1424,11 @@ function Workspace({
     )
   }
 
-  const hasConnectors = Boolean(connectors || mcpServers)
+  const hasConnectors = Boolean(connectors || mcpServers || channels)
   const connectorsAttention = Boolean(
     connectors?.accounts.some((a) => a.status === 'expired' || a.status === 'failed')
-    || mcpServers?.servers.some((s) => s.enabled && s.status === 'error'),
+    || mcpServers?.servers.some((s) => s.enabled && s.status === 'error')
+    || channels?.channels.some((c) => c.status === 'needs_permission' || c.status === 'error'),
   )
   const thinking = selected ? selected.members.some((id) => statuses[id] === 'thinking') : false
   // 单聊里才说得出「这位同事看不看得了图」；群里各人各样，不提
@@ -1634,6 +1668,7 @@ function Workspace({
                     onWorkflowRun={onWorkflowRun}
                     onWorkflowStopRun={onWorkflowStopRun}
                     onToggleConnector={onToggleConnector}
+                    onSetChannelAccess={onSetChannelAccess}
                     onToggleMcpServer={onToggleMcpServer}
                     onToggleVaultItem={onToggleVaultItem}
                     onSetSpaceRole={onSetSpaceRole}
@@ -1697,6 +1732,7 @@ function Workspace({
           onWorkflowRun={onWorkflowRun}
           onWorkflowStopRun={onWorkflowStopRun}
           onToggleConnector={onToggleConnector}
+          onSetChannelAccess={onSetChannelAccess}
           onToggleMcpServer={onToggleMcpServer}
           onToggleVaultItem={onToggleVaultItem}
           onSetSpaceRole={onSetSpaceRole}
@@ -1765,7 +1801,12 @@ function Workspace({
             setMcpServers(next)
             if (panelFor.current) void loadPanel(panelFor.current)
           }}
-          {...(!connectors && mcpServers ? { initialTab: 'mcp' as const } : {})}
+          channelsState={channels}
+          onChannelsChange={(next) => {
+            applyChannels(next)
+            if (panelFor.current) void loadPanel(panelFor.current)
+          }}
+          {...(!connectors && mcpServers ? { initialTab: 'mcp' as const } : !connectors && channels ? { initialTab: 'channels' as const } : {})}
           onSignedOut={signOut}
           onClose={() => setConnectorsOpen(false)}
         />

@@ -55,6 +55,7 @@ export type MessageRow = {
 
 export function hasOutsideData(message: Pick<MessageRow, 'kind' | 'payload'>): boolean {
   if (message.kind === 'webhook') return true
+  if ((message.payload as { channelData?: unknown } | null)?.channelData === true) return true
   if (message.kind !== 'text' && message.kind !== 'bot_ref') return false
   return (message.payload as { tainted?: unknown } | null)?.tainted === true
 }
@@ -883,6 +884,43 @@ const MIGRATIONS: Migration[] = [
     CREATE INDEX IF NOT EXISTS idx_webhook_inbox_routine ON webhook_inbox(routine_id, id);
     CREATE INDEX IF NOT EXISTS idx_webhook_inbox_pending ON webhook_inbox(id) WHERE payload IS NOT NULL;
   `),
+  // v33：本机通讯渠道（iMessage / WhatsApp / Telegram）账号配置、按同事读写授权与消息去重表
+  (db) => {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS channel_accounts (
+        id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        driver TEXT NOT NULL,
+        label TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'disconnected',
+        config_json TEXT NOT NULL DEFAULT '{}',
+        cursor_json TEXT NOT NULL DEFAULT '{}',
+        last_error TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS bot_channels (
+        bot_id TEXT NOT NULL,
+        channel_id TEXT NOT NULL,
+        can_read INTEGER NOT NULL DEFAULT 0,
+        can_send INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (bot_id, channel_id),
+        FOREIGN KEY (channel_id) REFERENCES channel_accounts(id) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS idx_bot_channels_channel ON bot_channels(channel_id);
+
+      CREATE TABLE IF NOT EXISTS channel_dedup (
+        channel_id TEXT NOT NULL,
+        external_id TEXT NOT NULL,
+        seen_at INTEGER NOT NULL,
+        PRIMARY KEY (channel_id, external_id),
+        FOREIGN KEY (channel_id) REFERENCES channel_accounts(id) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS idx_channel_dedup_seen ON channel_dedup(seen_at);
+    `)
+  },
 ]
 
 export const SCHEMA_VERSION = MIGRATIONS.length

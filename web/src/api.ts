@@ -1,6 +1,6 @@
 import { fileToBase64 } from './attachments'
 import type {
-  AboutInfo, AppKey, ApprovalEditInput, AttachmentPayload, BackgroundTaskActionResponse, BackgroundTaskView, Bot, BotLlm, BrowserStatus, CheckResult, ComputerInfo, ConnectionsState, ConnectorsSnapshot,
+  AboutInfo, AppKey, ApprovalEditInput, AttachmentPayload, BackgroundTaskActionResponse, BackgroundTaskView, Bot, BotChannelGrantEntry, BotLlm, BrowserStatus, ChannelDiscoveredChat, ChannelsSnapshot, CheckResult, ComputerInfo, ConnectionsState, ConnectorsSnapshot,
   Conversation, CreateGoalInput, CreateMcpServerInput, CreateSpaceInput, CreateVaultItemInput, DesktopAxRunningApp, DesktopAxView, DiagnosticsBundle, DispatchPlanActionResponse, DispatchPlanView, FeedItemStatus, FeedSnapshot, FeedTopic, FieldError, GatewayEvent, GoalMilestone,
   GoalsSnapshot, GoalUpdateItem, GoalView, HardwareAutopilotReport, IdeaItem, IdeaStatus, ImportMcpServersInput, ImportMcpServersResult, LlmPriority, LlmQueueEndpointView, LlmQueueSnapshot, McpServersSnapshot,
   McpServerView, MeetingCapabilities, MeetingCommitInput, MeetingCommitResult, MeetingSttConfigView, MeetingSummaryDraft, MeetingTranscribeRequest, MeetingTranscribeResult, Message, MilestoneStatus, PersonalProfileSnapshot, PersonalProfileSuggestion, ProviderPreset, QuietDigestBotSummary, QuietDigestFlushResponse, QuietDigestSummary, ResolveRuleProposalResponse, RoutineAction, RuleDuration, RuleProposalStatus, RuleProposalView,
@@ -375,6 +375,69 @@ export async function setMcpServerBots(id: string, botIds: string[]): Promise<vo
 
 export async function setBotMcpServers(botId: string, serverIds: string[]): Promise<void> {
   await send('PUT', `/api/bots/${encodeURIComponent(botId)}/mcp`, { serverIds }, { strict: true })
+}
+
+/** 本机通讯渠道（iMessage / WhatsApp / Telegram）快照；老网关没有这个路由就是 null */
+export async function fetchChannels(): Promise<ChannelsSnapshot | null> {
+  const res = await request('/api/channels', { cache: 'no-store' })
+  if (res.status === 404) return null
+  if (!res.ok) throw new Error(`GET /api/channels ${res.status}`)
+  return res.json() as Promise<ChannelsSnapshot>
+}
+
+export async function createChannel(input: {
+  kind: 'imessage'
+  label?: string
+  allowlist?: string[]
+  allowGroups?: boolean
+  botGrants?: { botId: string; canRead: boolean; canSend: boolean }[]
+}): Promise<{ id: string; state: ChannelsSnapshot }> {
+  const res = await send('POST', '/api/channels', input, { strict: true })
+  return res.json() as Promise<{ id: string; state: ChannelsSnapshot }>
+}
+
+export async function updateChannel(
+  id: string,
+  patch: {
+    label?: string
+    allowlist?: string[]
+    allowGroups?: boolean
+    botGrants?: { botId: string; canRead: boolean; canSend: boolean }[]
+  },
+): Promise<ChannelsSnapshot> {
+  const res = await send('PATCH', `/api/channels/${encodeURIComponent(id)}`, patch, { strict: true })
+  return res.json() as Promise<ChannelsSnapshot>
+}
+
+export async function deleteChannel(id: string): Promise<ChannelsSnapshot> {
+  const res = await send('DELETE', `/api/channels/${encodeURIComponent(id)}`, undefined, { strict: true })
+  return res.json() as Promise<ChannelsSnapshot>
+}
+
+export async function testChannel(id: string): Promise<{ ok: boolean; state: ChannelsSnapshot }> {
+  const res = await send('POST', `/api/channels/${encodeURIComponent(id)}/test`, undefined, { strict: true })
+  return res.json() as Promise<{ ok: boolean; state: ChannelsSnapshot }>
+}
+
+export async function discoverChannelChats(id: string, limit = 40): Promise<{ chats: ChannelDiscoveredChat[] }> {
+  return getApiJson(`/api/channels/${encodeURIComponent(id)}/chats?limit=${limit}`, { cache: 'no-store' })
+}
+
+export function withChannelAccess(grants: BotChannelGrantEntry[], channelId: string, access: 'none' | 'read' | 'send'): BotChannelGrantEntry[] {
+  const remaining = grants.filter((grant) => grant.channelId !== channelId)
+  return access === 'none' ? remaining : [...remaining, { channelId, canRead: true, canSend: access === 'send' }]
+}
+
+export async function setBotChannels(
+  botId: string,
+  grants: BotChannelGrantEntry[],
+): Promise<{ botId: string; grants: BotChannelGrantEntry[]; state: ChannelsSnapshot }> {
+  const res = await send('PUT', `/api/bots/${encodeURIComponent(botId)}/channels`, { grants }, { strict: true })
+  return res.json() as Promise<{ botId: string; grants: BotChannelGrantEntry[]; state: ChannelsSnapshot }>
+}
+
+export async function openMacOsChannelSettings(target: 'full_disk_access' | 'automation'): Promise<void> {
+  await send('POST', '/api/channels/macos/open-settings', { target }, { strict: true })
 }
 
 /** 凭证库与授权快照；老网关没有这个路由就是 null */
