@@ -62,7 +62,10 @@ describe('feed store, Needs You aggregation, and HTTP API', () => {
       payload: { question: 'Ship v0.8 today?', options: ['Yes', 'Wait'], multi: false, status: 'open' },
     })
 
-    // 3. Open login request on scout (no later user message)
+    // Only the latest unanswered login for the same teammate should be counted.
+    insertMessage(db, {
+      threadId: 'dm:scout', sender: 'scout', kind: 'login_request', payload: { site: 'Old request' },
+    })
     insertMessage(db, {
       threadId: 'dm:scout',
       sender: 'scout',
@@ -84,7 +87,8 @@ describe('feed store, Needs You aggregation, and HTTP API', () => {
       content: 'Signed in',
     })
 
-    expect(pendingCount(db)).toBe(2) // 1 approval + 1 question
+    expect(pendingCount(db)).toBe(3)
+    expect(await (await gw.app.request('/api/summary')).json()).toMatchObject({ waiting: 3 })
     const needs = listNeedsYou(db)
     expect(needs.map((n) => n.kind).sort()).toEqual(['approval', 'login', 'question'])
     expect(needs.find((n) => n.kind === 'login')).toMatchObject({ botId: 'scout', payload: { site: 'Zendesk' } })

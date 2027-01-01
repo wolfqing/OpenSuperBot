@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { createFakeComputer } from '../src/computer.js'
 import { ensureDmThread, ensureGroupThread, listMessages, openDb, upsertBot } from '../src/db.js'
+import { createFeedItem } from '../src/feed/store.js'
 import type { AssistantTurn, ChatMsg, LLM } from '../src/llm.js'
 import { createPool } from '../src/pool.js'
 import { createApp } from '../src/server.js'
@@ -144,6 +145,22 @@ describe('screenshots', () => {
 })
 
 describe('sending a message with attachments', () => {
+  it('keeps an attachment available for retry after rejecting a missing Feed source', async () => {
+    const ctx = setup()
+    const notes = (await ctx.upload('notes.md', 'text/markdown', Buffer.from('# plan'))).body
+    const body = { text: 'Compare this with the briefing', attachments: [{ id: notes.id }] }
+    expect((await ctx.send(DM, { ...body, sourceFeedId: 'feed-00000000' })).status).toBe(404)
+    expect(listMessages(ctx.db, DM)).toHaveLength(0)
+    const item = createFeedItem(ctx.db, { kind: 'briefing', botId: scout.id, threadId: DM, title: 'Report', tainted: true })
+    expect((await ctx.send(DM, { ...body, sourceFeedId: item.id })).status).toBe(202)
+    await ctx.idle()
+    const rows = listMessages(ctx.db, DM)
+    expect(rows[0]?.payload).toMatchObject({ sourceFeedId: item.id, tainted: true })
+    expect(rows[1]?.payload).toMatchObject({ id: notes.id })
+    await ctx.gateway.stopAll()
+    ctx.db.close()
+  })
+
   it('posts the text, then one message per file, and starts one turn that sees them all', async () => {
     const ctx = setup()
     const shot = (await ctx.upload('shot.png', 'image/png', png(640, 480))).body

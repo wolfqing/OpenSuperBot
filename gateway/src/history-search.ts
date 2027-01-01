@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import type { Db, MessageKind, MessageRow } from './db.js'
+import { hasOutsideData, type Db, type MessageKind, type MessageRow } from './db.js'
 
 const MAX_QUERY_CHARS = 200
 const DEFAULT_LIMIT = 8
@@ -208,7 +208,7 @@ export function searchBotHistory(
     } else if (m.kind === 'approval_request') {
       snippet = `[held for approval] ${formatSnippet(safeApprovalSummary(m.payload), terms)}`
     } else {
-      if (m.kind === 'bot_ref' && (m.payload as { tainted?: unknown } | null)?.tainted === true) {
+      if (hasOutsideData(m)) {
         hasWebhookHit = true
       }
       const text = extractSearchableText(m.kind, m.content, m.payload)
@@ -373,7 +373,7 @@ export function searchAccessibleHistoryRrf(
     } else if (m.kind === 'approval_request') {
       snippet = `[held for approval] ${formatSnippet(safeApprovalSummary(m.payload), allTerms)}`
     } else {
-      if (m.kind === 'bot_ref' && (m.payload as { tainted?: unknown } | null)?.tainted === true) {
+      if (hasOutsideData(m)) {
         hasUntrustedHit = true
       }
       const text = extractSearchableText(m.kind, m.content, m.payload)

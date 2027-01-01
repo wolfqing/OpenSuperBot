@@ -1,5 +1,6 @@
-import { fireEvent, render, screen } from '@testing-library/react'
+import { act, fireEvent, render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import { StrictMode } from 'react'
 import { describe, expect, it, vi } from 'vitest'
 import type { Conversation, Message } from '../types'
 import { Thread } from './Thread'
@@ -402,6 +403,25 @@ describe('Thread', () => {
     expect(container.querySelector('.row.from-user')).toBeNull()
   })
 
+  it.each(['', 'new notes'])('restores a late send failure after remount without overwriting "%s"', async (newDraft) => {
+    let reject!: (error: Error) => void
+    const onSend = () => new Promise<void>((_, fail) => { reject = fail })
+    const drafts = { saved: new Map() }
+    const thread = <Thread drafts={drafts} conversation={dm} roster={roster} messages={[]} thinking={false} onSend={onSend} onDecide={() => {}} />
+    const view = render(thread)
+    await userEvent.type(screen.getByPlaceholderText('Message Scout'), 'unsent notes{Enter}')
+    view.unmount()
+    const reopened = render(thread)
+    const box = screen.getByPlaceholderText('Message Scout')
+    if (newDraft) await userEvent.type(box, newDraft)
+    await act(async () => reject(new Error('offline')))
+    expect(box).toHaveValue(newDraft || 'unsent notes')
+    expect(screen.getByText(/offline/)).toBeVisible()
+    reopened.unmount()
+    render(thread)
+    expect(screen.getByPlaceholderText('Message Scout')).toHaveValue(newDraft || 'unsent notes')
+  })
+
   it('isolates drafts per conversation and restores yours when switching back', async () => {
     const { rerender } = render(
       <Thread conversation={dm} roster={roster} messages={messages} thinking={false} onSend={() => {}} onDecide={() => {}} />,
@@ -679,6 +699,54 @@ describe('Thread', () => {
     expect(screen.queryByRole('button', { name: /Add NVDA, BTC/ })).toBeNull()
   })
 
+  it('consumes the feed prefill once, only in its target thread, and keeps edits through full-view remounts', async () => {
+    const user = userEvent.setup()
+    const onSend = vi.fn()
+    const onPrefillConsumed = vi.fn()
+    const prefillDraft = { key: 12, text: 'Regarding Lean 4', threadId: dm.id, sourceFeedId: 'feed-11112222' }
+    const props = {
+      roster, drafts: { saved: new Map() }, messages: [], thinking: false, onSend, onDecide: vi.fn(),
+      prefillDraft, onPrefillConsumed,
+    }
+    const view = render(<Thread {...props} conversation={group} variant="drawer" />)
+    expect(screen.getByRole('textbox')).toHaveValue('')
+    expect(onPrefillConsumed).not.toHaveBeenCalled()
+    view.rerender(<Thread {...props} conversation={dm} variant="drawer" />)
+    expect(onPrefillConsumed).toHaveBeenCalledWith(12)
+    await user.type(screen.getByRole('textbox'), ', explain')
+    view.rerender(<Thread {...props} conversation={dm} key="full" variant="full" />)
+    expect(screen.getByRole('textbox')).toHaveValue('Regarding Lean 4, explain')
+    await user.type(screen.getByRole('textbox'), '{Enter}')
+    expect(onSend).toHaveBeenCalledWith('Regarding Lean 4, explain', undefined, undefined, 'feed-11112222')
+    view.rerender(<Thread {...props} conversation={group} key="drawer" variant="drawer" />)
+    expect(screen.getByRole('textbox')).toHaveValue('')
+    view.rerender(<Thread {...props} conversation={dm} key="drawer" variant="drawer" />)
+    expect(screen.getByRole('textbox')).toHaveValue('')
+    expect(onPrefillConsumed).toHaveBeenCalledTimes(1)
+    await user.type(screen.getByRole('textbox'), 'unrelated{Enter}')
+    expect(onSend).toHaveBeenLastCalledWith('unrelated')
+  })
+
+  it('restores the feed source on a failed send and drops it when the user clears the text', async () => {
+    const user = userEvent.setup()
+    const onSend = vi.fn().mockRejectedValueOnce(new Error('offline'))
+    const prefillDraft = { key: 2, text: 'Summarize', threadId: dm.id, sourceFeedId: 'feed-22223333' }
+    const props = { roster, messages: [], thinking: false, conversation: dm, onSend, onDecide: vi.fn() }
+    const view = render(<StrictMode><Thread {...props} prefillDraft={prefillDraft} /></StrictMode>)
+    const box = screen.getByRole('textbox')
+    expect(box).toHaveValue('Summarize')
+    await user.type(box, ' it{Enter}')
+    expect(await screen.findByText(/offline/)).toBeVisible()
+    expect(box).toHaveValue('Summarize it')
+    await user.type(box, '{Enter}')
+    expect(onSend).toHaveBeenNthCalledWith(2, 'Summarize it', undefined, undefined, 'feed-22223333')
+    view.rerender(<StrictMode><Thread {...props} prefillDraft={{ ...prefillDraft, key: 3 }} /></StrictMode>)
+    expect(box).toHaveValue('Summarize')
+    await user.clear(box)
+    await user.type(box, 'new message{Enter}')
+    expect(onSend).toHaveBeenLastCalledWith('new message')
+  })
+
   it('supports drawer variant with prefillDraft auto-focus, collapse, and full-view expansion', async () => {
     const user = userEvent.setup()
     const onCollapseDrawer = vi.fn()
@@ -690,7 +758,7 @@ describe('Thread', () => {
         messages={[]}
         thinking={false}
         variant="drawer"
-        prefillDraft={{ key: 1, text: 'Regarding "Lean 4", explain ' }}
+        prefillDraft={{ key: 1, text: 'Regarding "Lean 4", explain ', threadId: dm.id, sourceFeedId: 'feed-11112222' }}
         onCollapseDrawer={onCollapseDrawer}
         onExpandToFull={onExpandToFull}
         onSend={() => {}}

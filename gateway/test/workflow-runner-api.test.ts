@@ -337,6 +337,41 @@ describe('workflow replay API', () => {
     expect(state.db.prepare("SELECT count(*) AS n FROM messages WHERE kind = 'webhook'").get()).toMatchObject({ n: 2 })
   }, 10_000)
 
+  it('releases the workflow lane without replaying a webhook claimed by another consumer', async () => {
+    vi.useFakeTimers()
+    const state = setup({ proactivePacing: { webhookCoalesceMs: 100 } })
+    cleanups.push(async () => {
+      vi.useRealTimers()
+      await state.app.stopAll()
+      await state.pool.disposeAll()
+      state.db.close()
+      await rm(state.dataDir, { recursive: true, force: true })
+    })
+    const saved = saveWorkflowTrace(state.db, bot.id, {
+      format: 'opensuperbot.workflow', version: 1, title: 'Open form', steps: [
+        { type: 'click', target: { candidates: [{ label: 'Open' }] } },
+      ],
+    })
+    const routine = createRoutine(state.db, {
+      botId: bot.id, name: 'Queued workflow webhook', cron: '', webhook: true, instructions: '', workflowId: saved.id,
+    })
+    const deliver = (body: string) => state.app.app.request(`/hooks/routines/${routine.id}`, {
+      method: 'POST', headers: { 'x-opensuperbot-key': routine.webhook_key! }, body,
+    })
+    expect((await deliver('first')).status).toBe(202)
+    state.db.prepare('UPDATE webhook_inbox SET payload = NULL').run()
+    await vi.advanceTimersByTimeAsync(101)
+    expect(state.db.prepare('SELECT last_run_at FROM routines WHERE id = ?').get(routine.id)).toMatchObject({ last_run_at: null })
+    expect(state.app.isBusy(bot.id)).toBe(false)
+    expect(state.pageCalls.pinned).toEqual([])
+    vi.useRealTimers()
+    expect((await deliver('next')).status).toBe(202)
+    await vi.waitFor(() => {
+      expect(state.pageCalls.pinned).toEqual(['click:Open'])
+      expect(state.app.isBusy(bot.id)).toBe(false)
+    })
+  })
+
   it('keeps a coalesced workflow webhook while a background task owns the browser', async () => {
     let signalBrowserLease!: () => void
     const browserLeaseHeld = new Promise<void>((resolve) => { signalBrowserLease = resolve })

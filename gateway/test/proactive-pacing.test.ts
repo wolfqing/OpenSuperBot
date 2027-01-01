@@ -112,6 +112,107 @@ describe('webhook coalescer busy retries', () => {
 })
 
 describe('Dimension 1 — 60s multi-event webhook coalescing', () => {
+  it.each(['stop', 'shutdown'])('handles a queued webhook on %s without replaying cancelled work', async (action) => {
+    const db = openDb(':memory:')
+    upsertBot(db, scout)
+    const tid = ensureDmThread(db, scout.id)
+    const routine = createRoutine(db, { botId: scout.id, name: 'Inbox', cron: '', webhook: true, instructions: 'Summarize.' })
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const chat = vi.fn<LLM['chat']>(async () => {
+      await gate
+      return { content: 'Done.', toolCalls: [], raw: { role: 'assistant', content: 'Done.' } }
+    })
+    const gw = createApp({ db, llm: { chat } })
+    const pending = () => db.prepare('SELECT COUNT(*) FROM webhook_inbox WHERE payload IS NOT NULL').pluck().get()
+    try {
+      await gw.app.request(`/api/threads/${tid}/messages`, {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ text: 'Wait.' }),
+      })
+      await vi.waitFor(() => expect(chat).toHaveBeenCalledTimes(1))
+      expect((await gw.app.request(`/hooks/routines/${routine.id}`, {
+        method: 'POST', headers: { 'x-opensuperbot-key': routine.webhook_key! }, body: 'Queued',
+      })).status).toBe(202)
+      expect(pending()).toBe(1)
+      if (action === 'stop') await gw.app.request(`/api/threads/${tid}/stop`, { method: 'POST' })
+      await gw.stopAll()
+      expect(pending()).toBe(action === 'stop' ? 0 : 1)
+      expect(listMessages(db, tid).some((m) => m.kind === 'webhook')).toBe(false)
+    } finally {
+      release()
+      await vi.waitFor(() => expect(gw.isBusy(scout.id)).toBe(false))
+      db.close()
+    }
+  })
+
+  it('only posts unclaimed events when another consumer settled part of a pending batch', async () => {
+    vi.useFakeTimers()
+    const db = openDb(':memory:')
+    upsertBot(db, scout)
+    const tid = ensureDmThread(db, scout.id)
+    const routine = createRoutine(db, { botId: scout.id, name: 'Inbox', cron: '', webhook: true, instructions: 'Summarize.' })
+    const chat = vi.fn<LLM['chat']>(async () => ({ content: 'Done.', toolCalls: [], raw: { role: 'assistant', content: 'Done.' } }))
+    const gw = createApp({ db, llm: { chat }, proactivePacing: { webhookCoalesceMs: 100 } })
+    try {
+      for (const body of ['already processed', 'still pending']) {
+        expect((await gw.app.request(`/hooks/routines/${routine.id}`, {
+          method: 'POST', headers: { 'x-opensuperbot-key': routine.webhook_key! }, body,
+        })).status).toBe(202)
+      }
+      db.prepare('UPDATE webhook_inbox SET payload = NULL WHERE id = (SELECT MIN(id) FROM webhook_inbox)').run()
+      await vi.advanceTimersByTimeAsync(101)
+      expect(chat).toHaveBeenCalledTimes(1)
+      const cards = listMessages(db, tid).filter((m) => m.kind === 'webhook')
+      expect(cards).toHaveLength(1)
+      expect(cards[0]!.payload).toMatchObject({ body: 'still pending' })
+      expect(db.prepare('SELECT id FROM webhook_inbox WHERE payload IS NOT NULL').get()).toBeUndefined()
+    } finally {
+      await gw.stopAll()
+      db.close()
+    }
+  })
+
+  it('recovers an accepted batch once and deduplicates deliveries after another restart', async () => {
+    const path = join(makeTempDir(), 'inbox.db')
+    let db = openDb(path)
+    upsertBot(db, scout)
+    const tid = ensureDmThread(db, scout.id)
+    const routine = createRoutine(db, { botId: scout.id, name: 'Inbox', cron: '', webhook: true, instructions: 'Summarize.' })
+    const chat = vi.fn<LLM['chat']>(async () => ({ content: 'Done.', toolCalls: [], raw: { role: 'assistant', content: 'Done.' } }))
+    const start = (ms: number) => createApp({ db, llm: { chat }, proactivePacing: { webhookCoalesceMs: ms } })
+    let gw = start(60_000)
+    const send = (id: string) => gw.app.request(`/hooks/routines/${routine.id}`, {
+      method: 'POST', headers: { 'x-opensuperbot-key': routine.webhook_key!, 'x-github-delivery': id },
+      body: `review: ${id}`,
+    })
+    const restart = async () => {
+      await gw.stopAll()
+      db.close()
+      db = openDb(path)
+      gw = start(40)
+    }
+    expect((await send('first')).status).toBe(202)
+    expect((await send('second')).status).toBe(202)
+    expect(chat).not.toHaveBeenCalled()
+    await restart()
+    expect(await (await send('second')).json()).toMatchObject({ duplicate: true })
+    await vi.waitFor(() => expect(chat).toHaveBeenCalledTimes(1))
+    const cards = listMessages(db, tid).filter((m) => m.kind === 'webhook')
+    expect(cards).toHaveLength(1)
+    expect((cards[0]!.payload as { body: string }).body).toMatch(/first[\s\S]*second/)
+    expect(db.prepare('SELECT COUNT(*) AS n FROM webhook_inbox WHERE payload IS NOT NULL').get()).toEqual({ n: 0 })
+    await restart()
+    expect(await (await send('first')).json()).toMatchObject({ duplicate: true })
+    expect(chat).toHaveBeenCalledTimes(1)
+    expect((await send('third')).status).toBe(202)
+    await gw.app.request(`/api/routines/${routine.id}`, {
+      method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ enabled: false }),
+    })
+    expect(db.prepare('SELECT COUNT(*) AS n FROM webhook_inbox WHERE payload IS NOT NULL').get()).toEqual({ n: 0 })
+    await gw.stopAll()
+    db.close()
+  })
+
   it('coalesces 3 rapid webhook POSTs within 60s into 1 routine run and queues bursts arriving while running instead of returning 409', async () => {
     vi.useFakeTimers()
     const baseTime = new Date('2026-11-25T10:00:00Z')

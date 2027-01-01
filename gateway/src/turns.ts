@@ -5,14 +5,19 @@
 export type TurnJob = (signal: AbortSignal) => Promise<void>
 export type TurnState = 'thinking' | 'idle'
 
+type QueueOptions = {
+  coalesceKey?: string
+  /** Explicitly cancelled before starting. Gateway shutdown leaves durable work pending. */
+  onCancelQueued?: () => void
+}
+
 type Entry = {
   threadId: string
   job: TurnJob
   controller: AbortController
   resolve: () => void
   done: Promise<void>
-  coalesceKey?: string
-}
+} & QueueOptions
 type Lane = { running: Entry | null; waiting: Entry[]; held: boolean }
 
 export type TurnQueue = {
@@ -20,7 +25,7 @@ export type TurnQueue = {
    * 排队执行；回合结束（或被停掉）时兑现。回合自己负责把错误变成线程里的消息。
    * 带 coalesceKey 时，若已有同 key 的回合还在排队（没开跑），就并进去：它开跑时会看到所有已落库的消息。
    */
-  run(laneId: string, threadId: string, job: TurnJob, opts?: { coalesceKey?: string }): Promise<void>
+  run(laneId: string, threadId: string, job: TurnJob, opts?: QueueOptions): Promise<void>
   /** 停掉某个线程的工作：正在跑的收到 abort，排着队的直接丢弃。返回受影响的回合数。 */
   stopThread(threadId: string): number
   /** 网关退出时停掉全部正在跑和排着队的回合 */
@@ -67,7 +72,7 @@ export function createTurnQueue(onStatus: (laneId: string, state: TurnState) => 
       if (twin) return twin.done
       let resolve!: () => void
       const done = new Promise<void>((r) => { resolve = r })
-      const entry: Entry = { threadId, job, controller: new AbortController(), resolve, done, coalesceKey: opts.coalesceKey }
+      const entry: Entry = { threadId, job, controller: new AbortController(), resolve, done, ...opts }
       if (lane) {
         lane.waiting.push(entry)
       } else {
@@ -87,6 +92,7 @@ export function createTurnQueue(onStatus: (laneId: string, state: TurnState) => 
         const keep: Entry[] = []
         for (const entry of lane.waiting) {
           if (entry.threadId === threadId) {
+            entry.onCancelQueued?.()
             entry.resolve()
             stopped++
           } else {

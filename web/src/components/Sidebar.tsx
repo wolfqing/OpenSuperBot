@@ -191,6 +191,7 @@ export function Sidebar({
 }) {
   const t = useT()
   useEscape(open ? onClose : undefined)
+  const shortcut = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘K' : 'Ctrl K'
   const stateText = (state: BotStatus) => { const key = STATE_TEXT[state]; return key ? t(key) : undefined }
   const now = new Date()
   const dms = conversations.filter((c) => c.kind === 'dm')
@@ -275,11 +276,11 @@ export function Sidebar({
               className="sidebar-search-btn"
               onClick={() => { onClose?.(); onSearch() }}
               aria-label={t('sidebar.searchAria')}
-              title={`${t('sidebar.searchAria')} (⌘K)`}
+              title={`${t('sidebar.searchAria')} (${shortcut})`}
             >
               <SearchIcon size={13} />
-              <span className="sidebar-search-placeholder">{t('sidebar.search')}</span>
-              <kbd className="sidebar-search-kbd">⌘K</kbd>
+              <span className="sidebar-search-placeholder">{t('work.quick')}</span>
+              <kbd className="sidebar-search-kbd">{shortcut}</kbd>
             </button>
           </div>
         ) : null}

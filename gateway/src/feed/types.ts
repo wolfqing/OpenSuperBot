@@ -134,7 +134,13 @@ export type TodoRow = {
   updatedAt: number
 }
 
+export type WorkCard = { messageId: number; threadId: string; botId: string } & (
+  | { kind: 'background_task'; payload: import('../background-tasks.js').BackgroundTaskPayload }
+  | { kind: 'dispatch_plan'; payload: import('../dispatch-plans.js').DispatchPlanPayload }
+)
+
 export type FeedSnapshot = {
+  work: WorkCard[]
   needsYou: NeedsYouItem[]
   items: FeedItemRow[]
   ideas: IdeaRow[]

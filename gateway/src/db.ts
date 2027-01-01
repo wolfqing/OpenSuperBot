@@ -53,6 +53,12 @@ export type MessageRow = {
   created_at: number
 }
 
+export function hasOutsideData(message: Pick<MessageRow, 'kind' | 'payload'>): boolean {
+  if (message.kind === 'webhook') return true
+  if (message.kind !== 'text' && message.kind !== 'bot_ref') return false
+  return (message.payload as { tainted?: unknown } | null)?.tainted === true
+}
+
 export type ThreadCheckpointRow = {
   id: number
   thread_id: string
@@ -860,6 +866,23 @@ const MIGRATIONS: Migration[] = [
       db.exec('ALTER TABLE routines ADD COLUMN workflow_id TEXT;')
     }
   },
+  // v31 已用于开发分支，保留版本号，确保旧库也能执行下面的收件箱迁移。
+  () => {},
+  // v32：在回 202 前记录 webhook；载荷和对话中的 webhook 消息只在一处保留。
+  (db) => db.exec(`
+    CREATE TABLE IF NOT EXISTS webhook_inbox (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      routine_id INTEGER NOT NULL REFERENCES routines(id) ON DELETE CASCADE,
+      delivery_hash TEXT,
+      signature_hash TEXT,
+      payload TEXT,
+      received_at INTEGER NOT NULL,
+      UNIQUE(routine_id, delivery_hash),
+      UNIQUE(routine_id, signature_hash)
+    );
+    CREATE INDEX IF NOT EXISTS idx_webhook_inbox_routine ON webhook_inbox(routine_id, id);
+    CREATE INDEX IF NOT EXISTS idx_webhook_inbox_pending ON webhook_inbox(id) WHERE payload IS NOT NULL;
+  `),
 ]
 
 export const SCHEMA_VERSION = MIGRATIONS.length
@@ -1179,13 +1202,22 @@ function lastMessageOf(db: Db, threadId: string): MessageRow | null {
   return row ? parseRow(row) : null
 }
 
-/** 每个线程里等着人的东西：没拍板的审批 + 没回答的问题卡片 */
+// The latest unanswered request per teammate and thread is the actionable login.
+export const OPEN_LOGIN_SQL = `lr.kind = 'login_request'
+  AND lr.id = (SELECT MAX(lr2.id) FROM messages lr2
+    WHERE lr2.thread_id = lr.thread_id AND lr2.sender = lr.sender AND lr2.kind = 'login_request')
+  AND NOT EXISTS (SELECT 1 FROM messages u
+    WHERE u.thread_id = lr.thread_id AND u.sender = 'user' AND u.id > lr.id)`
+
+/** 每个线程里等着人的审批、问题和登录请求 */
 function pendingByThread(db: Db): Map<string, number> {
   const rows = db.prepare(
     `SELECT thread_id, COUNT(*) AS n FROM (
        SELECT thread_id FROM approvals WHERE status = 'pending'
        UNION ALL
        SELECT thread_id FROM messages WHERE kind = 'question' AND json_extract(payload, '$.status') = 'open'
+       UNION ALL
+       SELECT lr.thread_id FROM messages lr WHERE ${OPEN_LOGIN_SQL}
      ) GROUP BY thread_id`,
   ).all() as { thread_id: string; n: number }[]
   return new Map(rows.map((r) => [r.thread_id, r.n]))
@@ -1207,9 +1239,7 @@ export function waitsOnOperator(db: Db, botId: string): boolean {
   ).get(botId)
   if (asked) return true
   const login = db.prepare(
-    `SELECT 1 FROM messages lr WHERE lr.kind = 'login_request' AND lr.sender = ?
-       AND NOT EXISTS (SELECT 1 FROM messages u WHERE u.thread_id = lr.thread_id AND u.sender = 'user' AND u.id > lr.id)
-     LIMIT 1`,
+    `SELECT 1 FROM messages lr WHERE lr.sender = ? AND ${OPEN_LOGIN_SQL} LIMIT 1`,
   ).get(botId)
   return Boolean(login)
 }

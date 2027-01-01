@@ -53,7 +53,7 @@ export type ProactiveDreamDeps = {
   dataDir?: string
   hub?: Hub
   llm: LLM
-  llmForBot?: (botId: string) => LLM
+  llmForBot?: (botId: string, threadId: string) => LLM
   isThreadBusy?: (threadId: string) => boolean
   isStopping?: () => boolean
   signal?: AbortSignal
@@ -1188,7 +1188,7 @@ async function runSingleDreamPass(
     const memoryRules = deps.dataDir ? await listMemoryRules(deps.dataDir, exchange.botId) : []
     if (shouldStop()) break
     const existingClues = listProactiveClues(db, exchange.botId)
-    const botLlm = deps.llmForBot ? deps.llmForBot(exchange.botId) : deps.llm
+    const botLlm = deps.llmForBot ? deps.llmForBot(exchange.botId, exchange.threadId) : deps.llm
     const userPrompt = buildDreamUserPrompt(exchange, memoryRules, existingClues)
 
     let replyContent: string | null = null

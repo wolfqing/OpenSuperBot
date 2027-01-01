@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto'
 import { recordAction } from './actions.js'
+import { resolveApproval } from './approvals.js'
 import { getMessage, insertMessage, updateMessagePayload, type Db, type MessageRow } from './db.js'
 import type { Hub } from './hub.js'
 
@@ -147,6 +148,7 @@ export type DispatchPlanManagerOptions = {
   hub?: Hub
   now?: () => number
   runStep: (ctx: DispatchStepRunContext) => Promise<DispatchStepRunResult>
+  onCancel?: (plan: DispatchPlanView) => void
 }
 
 export type DispatchPlanManager = {
@@ -723,6 +725,36 @@ function generatePlanId(db: Db): string {
   return `dp-${randomBytes(8).toString('hex')}`
 }
 
+/** Close only the cards owned by these steps, in the same transaction as cancellation. */
+export function retireDispatchWait(
+  db: Db,
+  wait: { approvalId?: number | null; questionId?: number | null; messageId?: number },
+  at: number,
+): MessageRow | null {
+  const approval = wait.approvalId == null ? null : resolveApproval(db, wait.approvalId, 'discard', { now: at })
+  // A late card can arrive after cancellation, before its approval is linked to the message.
+  const id = approval ? approval.message_id ?? wait.messageId : wait.questionId
+  if (id == null) return null
+  const card = getMessage(db, id)
+  if (!card) return null
+  const payload = card.payload as { status?: string }
+  if (approval ? card.kind !== 'approval_request' : card.kind !== 'question' || payload?.status !== 'open') return null
+  updateMessagePayload(db, id, { ...payload, status: approval ? 'discarded' : 'skipped' })
+  return getMessage(db, id)
+}
+
+function retireWaits(db: Db, steps: DispatchPlanStepRow[], at: number): MessageRow[] {
+  const changed: MessageRow[] = []
+  for (const step of steps) {
+    const card = retireDispatchWait(db, {
+      approvalId: step.waiting_approval_id,
+      questionId: step.waiting_question_id,
+    }, at)
+    if (card) changed.push(card)
+  }
+  return changed
+}
+
 /**
  * Reconcile leftover `running` and wedged `paused` dispatch plans after a gateway restart:
  * - For `running` plans: marks `running` steps as `cancelled` with STALE_PIPELINE_RESTART_ERROR,
@@ -791,6 +823,7 @@ export function reconcileStaleDispatchPlans(db: Db, opts?: { now?: number }): nu
     let count = 0
     for (const planRow of staleRunningPlans) {
       const steps = getPlanStepRows(db, planRow.id)
+      retireWaits(db, steps, at)
       const runningStepIds = steps
         .filter((s) => normalizeStepStatus(s.status) === 'running')
         .map((s) => s.step_id)
@@ -1149,6 +1182,18 @@ export function createDispatchPlanManager(opts: DispatchPlanManagerOptions): Dis
         const stepRow = db.prepare(
           'SELECT * FROM dispatch_plan_steps WHERE plan_id = ? AND step_id = ?',
         ).get(planId, stepId) as DispatchPlanStepRow | undefined
+        // The card can be answered and rebound before the original model returns.
+        // Its trailing text may annotate the same wait, never settle or replace it.
+        if (stepRow?.status === 'waiting_approval') {
+          if (result.status === 'waiting_approval'
+            && stepRow.waiting_approval_id === (result.approvalId ?? null)
+            && stepRow.waiting_question_id === (result.questionId ?? null)) {
+            db.prepare(`UPDATE dispatch_plan_steps SET output = ?, output_tainted = MAX(output_tainted, ?)
+              WHERE plan_id = ? AND step_id = ?`).run(
+              clampText(result.output, MAX_STEP_OUTPUT_CHARS), result.tainted ? 1 : 0, planId, stepId)
+          }
+          return pumpAndRecomputeInTx(planId, at, !stopping)
+        }
         if (!stepRow || normalizeStepStatus(stepRow.status) !== 'running') {
           return null
         }
@@ -1478,7 +1523,7 @@ export function createDispatchPlanManager(opts: DispatchPlanManagerOptions): Dis
     type CancelTxResult =
       | { kind: 'not_found' }
       | { kind: 'settled'; status: DispatchPlanStatus }
-      | { kind: 'ok'; view: DispatchPlanView; patchedMessage: MessageRow | null }
+      | { kind: 'ok'; view: DispatchPlanView; patchedMessage: MessageRow | null; retired: MessageRow[] }
 
     const txResult = db.transaction((): CancelTxResult => {
       const existing = getPlanRow(db, planId)
@@ -1498,6 +1543,7 @@ export function createDispatchPlanManager(opts: DispatchPlanManagerOptions): Dis
         return { kind: 'settled', status: refreshed ? normalizePlanStatus(refreshed.status) : status }
       }
 
+      const retired = retireWaits(db, getPlanStepRows(db, planId), at)
       db.prepare(
         `UPDATE dispatch_plan_steps
          SET status = 'cancelled',
@@ -1520,7 +1566,7 @@ export function createDispatchPlanManager(opts: DispatchPlanManagerOptions): Dis
         at,
       })
 
-      return { kind: 'ok', view, patchedMessage }
+      return { kind: 'ok', view, patchedMessage, retired }
     })()
 
     if (txResult.kind === 'not_found') {
@@ -1543,6 +1589,11 @@ export function createDispatchPlanManager(opts: DispatchPlanManagerOptions): Dis
       }
     }
 
+    for (const message of txResult.retired) {
+      hub?.broadcast({ type: 'message', threadId: message.thread_id, message })
+    }
+    if (txResult.retired.length) hub?.broadcast({ type: 'feed_changed' })
+    opts.onCancel?.(txResult.view)
     broadcastUpdate(hub, txResult.view, txResult.patchedMessage)
 
     for (const controller of controllers) {

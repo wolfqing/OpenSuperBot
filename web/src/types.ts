@@ -1044,7 +1044,13 @@ export type IdeaItem = {
   updatedAt: number
 }
 
+export type WorkCard = { messageId: number; threadId: string; botId: string } & (
+  | { kind: 'background_task'; payload: BackgroundTaskPayload }
+  | { kind: 'dispatch_plan'; payload: DispatchPlanPayload }
+)
+
 export type FeedSnapshot = {
+  work?: WorkCard[]
   needsYou: NeedsYouItem[]
   items: FeedItem[]
   ideas: IdeaItem[]

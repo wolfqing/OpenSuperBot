@@ -14,7 +14,7 @@ import { AttachmentChip } from './AttachmentChip'
 import { BackgroundTaskChip } from './BackgroundTaskChip'
 import { BotAvatar, conversationSeed } from './BotAvatar'
 import { BotRefChip } from './BotRefChip'
-import { PendingFiles, usePendingFiles, type FilesIO } from './ComposerFiles'
+import { PendingFiles, usePendingFiles, type FilesIO, type PendingFile } from './ComposerFiles'
 import { ConfirmDialog } from './ConfirmDialog'
 import { DispatchPlanChip } from './DispatchPlanChip'
 import { GoalChip } from './GoalChip'
@@ -61,6 +61,13 @@ const timeLabel = (ts: number, locale: string | undefined) => {
 }
 
 type Mention = { id: string; name: string; emoji: string }
+type Draft = { draft: string; picked: Mention[]; sourceFeedId?: string }
+export type ThreadPrefill = { key: number; text: string; threadId: string; sourceFeedId: string }
+export type ThreadDrafts = {
+  saved: Map<string, Draft>
+  lastPrefillKey?: number
+  active?: { threadId: string; restore: (failed: Draft, files: PendingFile[], message: string) => void }
+}
 
 /** 单条消息独立 memo：底部输入框每次敲键盘、挪光标都不再把上面 ~200 条 Markdown 重新编译一遍 */
 const ThreadMessageRow = memo(function ThreadMessageRow({
@@ -213,11 +220,13 @@ const stillMentioned = (text: string, name: string) =>
 const carriesFiles = (e: DragEvent) => Array.from(e.dataTransfer?.types ?? []).includes('Files')
 
 export function Thread({
+  drafts,
   conversation, messages, thinking, onSend, onDecide, onAnswer, onResolveRuleProposal,
   onSteerBackgroundTask, onCancelBackgroundTask, onStartDispatchPlan, onCancelDispatchPlan, roster,
   onOpenScreen, onToggleScreen, panelOpen, onStop, headerExtra, banner, files,
-  variant = 'full', prefillDraft, onCollapseDrawer, onExpandToFull, onToggleSidebar,
+  variant = 'full', prefillDraft, onPrefillConsumed, onCollapseDrawer, onExpandToFull, onToggleSidebar,
 }: {
+  drafts?: ThreadDrafts
   conversation: Conversation
   messages: Message[]
   thinking: boolean
@@ -225,7 +234,7 @@ export function Thread({
    * mentions：群里点了名的同事 id，没点名就是整个群；attachments：一起发的文件（上传得到的 id）。
    * 回一个 Promise 的话，它失败了就把字和文件放回输入框，并说明没发出去。
    */
-  onSend: (text: string, mentions?: string[], attachments?: string[]) => void | Promise<void>
+  onSend: (text: string, mentions?: string[], attachments?: string[], sourceFeedId?: string) => void | Promise<void>
   onDecide: (approvalId: number, decision: 'approve' | 'discard', remember?: RuleDuration, items?: number[], edit?: ApprovalEditInput) => void | Promise<void>
   /** 问题卡片上点了选项 */
   onAnswer?: (messageId: number, choices: string[]) => void | Promise<void>
@@ -253,7 +262,8 @@ export function Thread({
   /** 渲染模式：'full' 为全宽独立对话页，'drawer' 为三栏右侧伴随对话抽屉 */
   variant?: 'full' | 'drawer'
   /** 跨栏追问 / 简报联动：注入预设草稿并自动聚焦输入框 */
-  prefillDraft?: { key: number; text: string } | null
+  prefillDraft?: ThreadPrefill | null
+  onPrefillConsumed?: (key: number) => void
   /** 抽屉模式：收起右侧对话抽屉 */
   onCollapseDrawer?: () => void
   /** 抽屉模式：展开为全宽对话视图 */
@@ -262,7 +272,9 @@ export function Thread({
   onToggleSidebar?: () => void
 }) {
   const t = useT()
+  const [store] = useState<ThreadDrafts>(() => drafts ?? { saved: new Map() })
   const [draft, setDraft] = useState('')
+  const [sourceFeedId, setSourceFeedId] = useState<string>()
   const pending = usePendingFiles(conversation.id, files)
   const pickerRef = useRef<HTMLInputElement>(null)
   const [dropping, setDropping] = useState(false)
@@ -284,27 +296,48 @@ export function Thread({
   const menuId = useId()
 
   // 每个对话记住自己打了一半的草稿和 @点名，切换对话不串台，回来还在
-  const draftsRef = useRef(new Map<string, { draft: string; picked: Mention[] }>())
   const convIdRef = useRef(conversation.id)
   convIdRef.current = conversation.id
-  const latestDraftRef = useRef({ draft, picked })
-  latestDraftRef.current = { draft, picked }
-  const prevConvIdRef = useRef(conversation.id)
+  const latestDraftRef = useRef<Draft>({ draft, picked, sourceFeedId })
+  latestDraftRef.current = { draft, picked, sourceFeedId }
+  const replaceDraft = useCallback((next: Draft) => {
+    // StrictMode 会在下一次渲染前清理输入框，此时也要存下刚预填的来源和正文。
+    latestDraftRef.current = next
+    setDraft(next.draft)
+    setPicked(next.picked)
+    setSourceFeedId(next.sourceFeedId)
+  }, [])
 
-  useEffect(() => {
-    const prevId = prevConvIdRef.current
-    if (prevId !== conversation.id) {
-      const prevState = latestDraftRef.current
-      if (prevState.draft || prevState.picked.length) draftsRef.current.set(prevId, prevState)
-      else draftsRef.current.delete(prevId)
-      const saved = draftsRef.current.get(conversation.id)
-      setDraft(saved?.draft ?? '')
-      setPicked(saved?.picked ?? [])
-      setCaret((saved?.draft ?? '').length)
-      setActive(0)
-      setDismissedAt(null)
-      prevConvIdRef.current = conversation.id
+  const restoreFiles = pending.restore
+  useLayoutEffect(() => {
+    convIdRef.current = conversation.id
+    // 切到今日再回来时，发消息的旧组件已卸载，失败后要通知现在的输入框。
+    store.active = {
+      threadId: conversation.id,
+      restore(failed, taken, message) {
+        if (!latestDraftRef.current.draft && !latestDraftRef.current.picked.length) {
+          replaceDraft(failed)
+        }
+        restoreFiles(taken)
+        setSendError(message)
+      },
     }
+    return () => {
+      convIdRef.current = ''
+      delete store.active
+      const state = latestDraftRef.current
+      if (state.draft || state.picked.length) store.saved.set(conversation.id, state)
+      else store.saved.delete(conversation.id)
+    }
+  }, [conversation.id, replaceDraft, restoreFiles, store])
+
+  useLayoutEffect(() => {
+    // 抽屉和全屏切换时，旧输入框在新组件首次渲染之后才保存草稿。
+    const saved = store.saved.get(conversation.id) ?? { draft: '', picked: [] }
+    replaceDraft(saved)
+    setCaret(saved.draft.length)
+    setActive(0)
+    setDismissedAt(null)
     setSendError(null)
     setDropping(false)
     setLightbox(null)
@@ -313,20 +346,19 @@ export function Thread({
     setHasNewBelow(false)
     scrollingToBottom.current = false
     prevMsgCount.current = 0
-  }, [conversation.id])
+  }, [conversation.id, replaceDraft, store])
 
-  const lastPrefillKeyRef = useRef<number | null>(null)
-  useEffect(() => {
-    if (!prefillDraft || prefillDraft.key === lastPrefillKeyRef.current) return
-    lastPrefillKeyRef.current = prefillDraft.key
-    setDraft(prefillDraft.text)
-    setPicked([])
+  useLayoutEffect(() => {
+    if (!prefillDraft || prefillDraft.threadId !== conversation.id || prefillDraft.key === store.lastPrefillKey) return
+    store.lastPrefillKey = prefillDraft.key
+    replaceDraft({ draft: prefillDraft.text, picked: [], sourceFeedId: prefillDraft.sourceFeedId })
     setCaret(prefillDraft.text.length)
     caretAfterPick.current = prefillDraft.text.length
     setActive(0)
     setDismissedAt(null)
     boxRef.current?.focus()
-  }, [prefillDraft])
+    onPrefillConsumed?.(prefillDraft.key)
+  }, [conversation.id, prefillDraft, onPrefillConsumed, replaceDraft, store])
 
   // 拖文件按了 Esc 或移出窗口之外时不会冒 main 的 dragleave：全局兜底清掉遮罩
   useEffect(() => {
@@ -419,28 +451,27 @@ export function Thread({
     const mentions = named.filter((m) => stillMentioned(text, m.name)).map((m) => m.id)
     const taken = pending.take()
     const ids = taken.flatMap((f) => (f.upload ? [f.upload.id] : []))
-    draftsRef.current.delete(sentConvId)
-    setDraft('')
-    setPicked([])
+    store.saved.delete(sentConvId)
+    replaceDraft({ draft: '', picked: [] })
     setDismissedAt(null)
     setSendError(null)
     pinned.current = true
     setUnpinned(false)
     setHasNewBelow(false)
-    const result = ids.length ? onSend(text, mentions.length ? mentions : undefined, ids)
-      : mentions.length ? onSend(text, mentions) : onSend(text)
+    const namedIds = mentions.length ? mentions : undefined
+    const result = sourceFeedId ? onSend(text, namedIds, ids.length ? ids : undefined, sourceFeedId)
+      : ids.length ? onSend(text, namedIds, ids)
+        : namedIds ? onSend(text, namedIds) : onSend(text)
     // 没发出去：如果还在这个对话里就把字、点过的名和文件放回来；已经切走就存回原对话的草稿，绝不灌进当前新对话
     void Promise.resolve(result).catch((err: unknown) => {
-      if (convIdRef.current !== sentConvId) {
-        if (text || named.length) draftsRef.current.set(sentConvId, { draft: text, picked: named })
+      const failed = { draft: text, picked: named, sourceFeedId }
+      if (store.active?.threadId !== sentConvId) {
+        if ((text || named.length) && !store.saved.has(sentConvId)) store.saved.set(sentConvId, failed)
         for (const item of taken) if (item.upload) files?.discard(item.upload.id)
         return
       }
-      setDraft((now) => now || text)
-      setPicked((now) => (now.length ? now : named))
-      pending.restore(taken)
       const reason = err instanceof ApiError ? errorText(t, err) : err instanceof Error ? err.message : String(err)
-      setSendError(t('thread.notSent', { reason }))
+      store.active.restore(failed, taken, t('thread.notSent', { reason }))
     })
   }
 
@@ -757,6 +788,7 @@ export function Thread({
             value={draft}
             onChange={(e) => {
               setDraft(e.target.value)
+              if (!e.target.value.trim()) setSourceFeedId(undefined)
               setCaret(e.target.selectionStart ?? e.target.value.length)
               setActive(0)
             }}

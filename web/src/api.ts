@@ -189,11 +189,12 @@ export const fetchMessages = (threadId: string) => getJson<Message[]>(`/api/thre
 export const fetchComputer = (botId: string) => getJson<ComputerInfo>(`/api/bots/${encodeURIComponent(botId)}/computer`)
 
 /** mentions：群里点名的同事 id，只叫他们作答，不传就是整个群；attachments：一起发的文件（uploadFile 回的 id） */
-export async function sendMessage(threadId: string, text: string, mentions?: string[], attachments?: string[]): Promise<void> {
+export async function sendMessage(threadId: string, text: string, mentions?: string[], attachments?: string[], sourceFeedId?: string): Promise<void> {
   await send('POST', `/api/threads/${encodeURIComponent(threadId)}/messages`, {
     text,
     ...(mentions?.length ? { mentions } : {}),
     ...(attachments?.length ? { attachments: attachments.map((id) => ({ id })) } : {}),
+    ...(sourceFeedId ? { sourceFeedId } : {}),
   }, { strict: true })
 }
 
